@@ -5660,27 +5660,18 @@ async function startServer() {
         username: string;
       } {
     const idLower = String(identifierRaw || "").trim().toLowerCase();
-    const idDigits = idLower.replace(/\D/g, "");
     const hotelsList: any[] = Array.isArray(currentState.hotels) ? currentState.hotels : [];
     const staffList: any[] = Array.isArray(currentState.staff) ? currentState.staff : [];
     const mode = String(portalMode || "").toLowerCase();
 
-    // 1. SuperAdmin match
+    // 1. SuperAdmin match (strictly by username "superadmin")
     const saEmail = String(
       currentState.superAdminEmail ||
         process.env.SUPERADMIN_ALERT_EMAIL ||
         getEmailProviderConfig().smtpUser ||
         "mail@directstay.online"
     ).trim();
-    if (
-      mode !== "admin" &&
-      mode !== "hotelowner" &&
-      (idLower === "superadmin" ||
-        idLower === saEmail.toLowerCase() ||
-        idLower === "mail@directstay.online" ||
-        idLower === "contact@directstay.online" ||
-        idLower === "raghunathpanigrahi4@gmail.com")
-    ) {
+    if (mode !== "admin" && mode !== "hotelowner" && mode !== "mobile" && idLower === "superadmin") {
       return {
         found: true,
         accountType: "superadmin",
@@ -5691,26 +5682,19 @@ async function startServer() {
       };
     }
 
-    // 2. Hotel Admin / Hotel Owner match
+    // 2. Hotel Admin / Hotel Owner match (STRICTLY by registered Username — NEVER accept arbitrary email)
     const matchedHotel = hotelsList.find((h: any) => {
       if (!h) return false;
       const hUser = String(h.username || "").trim().toLowerCase();
       const hOwner = String(h.ownerUsername || (h.username ? `${h.username}_owner` : "")).trim().toLowerCase();
-      const hEmail = String(h.email || h.emailAddress || "").trim().toLowerCase();
-      const hPhone = String(h.phoneNumber || h.phone || "").replace(/\D/g, "");
-      return (
-        (hUser && idLower === hUser) ||
-        (hOwner && idLower === hOwner) ||
-        (hEmail && idLower === hEmail) ||
-        (idDigits.length >= 10 && hPhone && hPhone.endsWith(idDigits.slice(-10)))
-      );
+      return (hUser && idLower === hUser) || (hOwner && idLower === hOwner);
     });
     if (matchedHotel) {
       const hEmail = String(matchedHotel.emailAddress || matchedHotel.email || "").trim();
       if (!hEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(hEmail)) {
         return {
           found: false,
-          error: `No valid email address is registered for hotel "${matchedHotel.name || matchedHotel.username}". Please contact DirectStay Support.`,
+          error: `No valid registered email address is on file for hotel "${matchedHotel.name || matchedHotel.username}". Please contact DirectStay Support.`,
         };
       }
       return {
@@ -5720,21 +5704,15 @@ async function startServer() {
         hotelId: String(matchedHotel.id),
         email: hEmail,
         displayName: String(matchedHotel.ownerName || matchedHotel.name || "Hotel Admin"),
-        username: String(matchedHotel.username || hEmail),
+        username: String(matchedHotel.username || matchedHotel.ownerUsername || idLower),
       };
     }
 
-    // 3. Staff Member match
+    // 3. Staff Member match (STRICTLY by registered Staff Username)
     const matchedStaff = staffList.find((s: any) => {
       if (!s) return false;
       const sUser = String(s.username || "").trim().toLowerCase();
-      const sEmail = String(s.email || "").trim().toLowerCase();
-      const sPhone = String(s.phone || s.mobile || "").replace(/\D/g, "");
-      return (
-        (sUser && idLower === sUser) ||
-        (sEmail && idLower === sEmail) ||
-        (idDigits.length >= 10 && sPhone && sPhone.endsWith(idDigits.slice(-10)))
-      );
+      return Boolean(sUser && idLower === sUser);
     });
     if (matchedStaff) {
       const sEmail = String(matchedStaff.email || "").trim();
@@ -5762,7 +5740,7 @@ async function startServer() {
 
     return {
       found: false,
-      error: "No account found matching that Username, Email, or Mobile number.",
+      error: "No account found with that Login Username. Please enter your exact registered Username.",
     };
   }
 
@@ -5776,12 +5754,12 @@ async function startServer() {
       });
     }
 
-    const { identifier, username, email, portalMode } = req.body || {};
-    const cleanId = String(identifier || username || email || "").trim();
+    const { identifier, username, portalMode } = req.body || {};
+    const cleanId = String(username || identifier || "").trim();
     if (!cleanId) {
       return res.status(400).json({
         success: false,
-        error: "Please enter your registered Username, Email, or Mobile number.",
+        error: "Please enter your registered Login Username.",
       });
     }
 
@@ -6015,8 +5993,16 @@ async function startServer() {
     }
   });
 
-  // Server-side password recovery endpoint (verifies registered username + email on server without exposing hotels[])
-  app.post("/api/auth/recover-password", async (req, res) => {
+  // Legacy unverified password recovery endpoint disabled — OTP verification is mandatory
+  app.post("/api/auth/recover-password", async (_req, res) => {
+    return res.status(400).json({
+      success: false,
+      error: "Direct password reset is disabled for security. Please use Forgot Password with 6-digit Email OTP sent to your registered email.",
+    });
+  });
+
+  // Unused legacy recovery handler removed (replaced by Email OTP flow above)
+  if (false) app.post("/api/auth/recover-password-disabled", async (req, res) => {
     const rateKey = `recover_${String(req.ip || "global")}`;
     if (isRateLimited(rateKey, 10, 60_000)) {
       return res.status(429).json({

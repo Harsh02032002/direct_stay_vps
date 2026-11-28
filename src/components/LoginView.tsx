@@ -521,7 +521,7 @@ export default function LoginView({
     setRecoveryResult(null);
     const input = recoveryInput.trim();
     if (!input) {
-      setRecoveryResult({ success: false, message: 'Please enter your registered Username, Email, or Mobile number.' });
+      setRecoveryResult({ success: false, message: 'Please enter your Login Username.' });
       return;
     }
     setRecoveryLoading(true);
@@ -1089,8 +1089,8 @@ export default function LoginView({
                 </h3>
                 <p className="text-[#e2d5c5]/65 text-xs">
                   {forgotStep === 'request'
-                    ? 'Enter your registered Username, Email, or Mobile number. We will email a 6-digit OTP to your registered address.'
-                    : `Enter the 6-digit OTP sent to ${recoveryMaskedEmail || 'your email'} and choose a new password.`}
+                    ? 'Enter your Login Username only. A 6-digit OTP will be sent strictly to the registered email saved on your account.'
+                    : `Enter the 6-digit OTP sent to your registered email (${recoveryMaskedEmail || 'on file'}) and choose a new password.`}
                 </p>
               </div>
 
@@ -1108,17 +1108,20 @@ export default function LoginView({
               <form onSubmit={handleForgotPasswordSubmit} className="space-y-4">
                 <div className="space-y-1.5">
                   <label className="text-xs font-mono uppercase text-luxury-gold-300 font-semibold tracking-wider block">
-                    Registered Username, Email, or Mobile *
+                    Login Username *
                   </label>
                   <input
                     type="text"
                     required
                     disabled={forgotStep === 'verify'}
-                    placeholder="Username, Email, or Mobile"
+                    placeholder="Enter your Hotel Admin / Owner / Staff Username"
                     value={recoveryInput}
                     onChange={(e) => setRecoveryInput(e.target.value)}
                     className="w-full text-sm bg-black/40 border border-[#8C7355]/30 rounded-xl px-4 py-2.5 text-white placeholder-luxury-brown-300/40 focus:ring-1 focus:ring-luxury-gold-500 focus:outline-none focus:border-luxury-gold-500 transition-colors disabled:opacity-65"
                   />
+                  <p className="text-[11px] text-luxury-gold-300/75">
+                    🔒 OTP automatically goes ONLY to your account&apos;s registered email — custom email entry is not allowed.
+                  </p>
                 </div>
 
                 {forgotStep === 'verify' && (
