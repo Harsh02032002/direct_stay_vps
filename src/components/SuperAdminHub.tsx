@@ -14,6 +14,12 @@ import {
   Edit, Eye, EyeOff, RefreshCw, Sliders, Shield, CheckSquare, UserCheck, UserX, UserCog, UserPlus, Search, Key, Lock, Link, Unlink, User, Package, Check, AlertTriangle, FileText, Image as ImageIcon, BookOpen
 } from 'lucide-react';
 import { showToast } from '../utils/toast';
+import {
+  sendHotelActivatedEmail,
+  sendTrialWarningEmail,
+  sendSubscriptionExpiredEmail,
+  sendRenewalReceiptEmail,
+} from '../utils/pmsEmailDispatcher';
 import { syncAllToSupabase } from '../utils/supabaseClient';
 import { getConversionEventsLog, runSiteSeoAudit, DIRECTSTAY_DOMAIN, PUBLIC_SEO_PAGES, PublicSeoPageKey } from '../utils/seoManager';
 
@@ -259,6 +265,29 @@ export default function SuperAdminHub({
     const waDigits = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
     if (waDigits.length >= 10) {
       window.open(`https://wa.me/${waDigits}?text=${encodeURIComponent(messageTemplate)}`, '_blank', 'noopener,noreferrer');
+    }
+    const leadEmail = String(leadObj.email || '').trim();
+    if (leadEmail && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(leadEmail)) {
+      const isExpiredStage = /expired/i.test(stageLabel) || leadObj.subscriptionStatus === 'Trial Expired';
+      const daysLeft = leadObj.trialExpiryDate
+        ? Math.max(0, Math.ceil((new Date(`${leadObj.trialExpiryDate}T23:59:59`).getTime() - Date.now()) / 86_400_000))
+        : 3;
+      if (isExpiredStage) {
+        void sendSubscriptionExpiredEmail({
+          name: leadObj.hotelName || 'DirectStay Hotel',
+          ownerName: leadObj.ownerName || 'Hotel Owner',
+          renewalUrl: 'https://directstay.online/hotelowner/subscription',
+          recipientEmail: leadEmail,
+        });
+      } else {
+        void sendTrialWarningEmail({
+          name: leadObj.hotelName || 'DirectStay Hotel',
+          ownerName: leadObj.ownerName || 'Hotel Owner',
+          daysRemaining: daysLeft,
+          renewalUrl: 'https://directstay.online/hotelowner/subscription',
+          recipientEmail: leadEmail,
+        });
+      }
     }
   };
 
@@ -815,6 +844,16 @@ export default function SuperAdminHub({
       showToast(msg, 'success', 'Property Approved');
       setUserActionToast(msg);
       setTimeout(() => setUserActionToast(null), 5000);
+      if (targetHotel?.emailAddress) {
+        void sendHotelActivatedEmail({
+          name: targetHotel.name || 'DirectStay Hotel',
+          ownerName: targetHotel.ownerName || 'Hotel Owner',
+          loginUrl: `${window.location.origin}/admin`,
+          username: targetHotel.username || targetHotel.emailAddress,
+          planName: targetHotel.subscriptionPlan || 'DirectStay SaaS Plan',
+          recipientEmail: targetHotel.emailAddress,
+        });
+      }
     } else if (newStatus === 'Suspended') {
       const msg = `Hotel "${targetHotel?.name || 'Property'}" has been suspended.`;
       showToast(msg, 'warning', 'Property Suspended');
@@ -843,6 +882,18 @@ export default function SuperAdminHub({
     if (onUpdateHotels) {
       onUpdateHotels(updated);
     }
+    pendingHotels.forEach((h) => {
+      if (h.emailAddress) {
+        void sendHotelActivatedEmail({
+          name: h.name || 'DirectStay Hotel',
+          ownerName: h.ownerName || 'Hotel Owner',
+          loginUrl: `${window.location.origin}/admin`,
+          username: h.username || h.emailAddress,
+          planName: h.subscriptionPlan || 'DirectStay SaaS Plan',
+          recipientEmail: h.emailAddress,
+        });
+      }
+    });
     const msg = `✓ All ${pendingHotels.length} pending hotel properties have been approved!`;
     showToast(msg, 'success', 'Bulk Approval Complete');
     setUserActionToast(msg);
@@ -850,6 +901,7 @@ export default function SuperAdminHub({
   };
 
   const handleActivate = (hotelId: string) => {
+    const targetHotel = hotels.find((h) => h.id === hotelId);
     const updated = hotels.map(h => {
       if (h.id === hotelId) {
         return { ...h, status: 'Approved' as const, subscriptionStatus: 'Active' as const };
@@ -858,6 +910,16 @@ export default function SuperAdminHub({
     });
     if (onUpdateHotels) {
       onUpdateHotels(updated);
+    }
+    if (targetHotel?.emailAddress) {
+      void sendHotelActivatedEmail({
+        name: targetHotel.name || 'DirectStay Hotel',
+        ownerName: targetHotel.ownerName || 'Hotel Owner',
+        loginUrl: `${window.location.origin}/admin`,
+        username: targetHotel.username || targetHotel.emailAddress,
+        planName: targetHotel.subscriptionPlan || 'DirectStay SaaS Plan',
+        recipientEmail: targetHotel.emailAddress,
+      });
     }
   };
 
@@ -1060,6 +1122,25 @@ export default function SuperAdminHub({
 
     if (onUpdateHotels) {
       onUpdateHotels(updatedHotels);
+    }
+
+    if (renewalModalHotel.emailAddress) {
+      void sendRenewalReceiptEmail({
+        hotelId: renewalModalHotel.id,
+        hotelName: renewalModalHotel.name,
+        ownerName: renewalModalHotel.ownerName || 'Property Owner',
+        invoiceNumber: newSubInvoice.invoiceNumber,
+        packageName: renewalSelectedPkgName,
+        validFrom: validFromStr,
+        validUntil: validUntilStr,
+        baseAmount: baseAmt,
+        cgstAmount: cgstAmt,
+        sgstAmount: sgstAmt,
+        totalAmount: totalAmt,
+        paymentMethod: renewalPaymentMethod,
+        transactionReference: newSubInvoice.transactionReference,
+        recipientEmail: renewalModalHotel.emailAddress,
+      });
     }
 
     const msg = `✓ Renewal approved for "${renewalModalHotel.name}" (${renewalSelectedPkgName}) & Invoice #${newSubInvoice.invoiceNumber} generated!`;

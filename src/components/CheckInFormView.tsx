@@ -22,6 +22,8 @@ import { collectStayCharges } from '../utils/folioCollector';
 import { defaultGrcTerms, renderGrcHtml } from '../utils/printTemplates';
 import { openPrintWindow } from '../utils/printDocument';
 import { getPmsData } from '../utils/dummyData';
+import { sendCheckInWelcomeEmail } from '../utils/pmsEmailDispatcher';
+import { isValidEmailAddress } from '../utils/bookingEmailService';
 import {
   useHotelPaymentModes,
   buildPaymentOptions,
@@ -4230,11 +4232,31 @@ export default function CheckInFormView({
     }
 
     // Save check-in (replace if same ID existed, otherwise append)
+    const isBrandNewCheckIn = !checkins.some(c => c.id === newCheckIn.id);
     const updatedCheckinsList = [
       ...checkins.filter(c => c.id !== newCheckIn.id),
       newCheckIn
     ];
     onUpdateCheckins(updatedCheckinsList);
+
+    if (isBrandNewCheckIn && isValidEmailAddress((newCheckIn as any).email)) {
+      void sendCheckInWelcomeEmail({
+        hotelId: hotelSettings?.id,
+        bookingId: newCheckIn.id,
+        hotelName: hotelSettings?.name || 'DirectStay Hotel',
+        hotelPhone: hotelSettings?.phoneNumber || (hotelSettings as any)?.phone || '',
+        hotelAddress: hotelSettings?.address || '',
+        guestName: newCheckIn.guestName,
+        roomNumber: newCheckIn.roomNumber,
+        roomType: newCheckIn.roomType,
+        checkInDate: newCheckIn.checkInDate,
+        checkOutDate: newCheckIn.checkOutDate,
+        checkOutTime: String((hotelSettings as any)?.checkOutTime || '11:00 AM'),
+        wifiName: String((hotelSettings as any)?.wifiName || ''),
+        wifiPassword: String((hotelSettings as any)?.wifiPassword || ''),
+        recipientEmail: String((newCheckIn as any).email),
+      });
+    }
 
     // Generate or update GST Tax Invoice / Folio immediately for this check-in
     // STRICT RULE: If an invoice was ALREADY generated for this booking with a different GST/No-GST mode,

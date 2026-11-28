@@ -82,6 +82,7 @@ export const StaffModule: React.FC<StaffModuleProps> = ({
   const [department, setDepartment] = useState<StaffMemberRecord['department']>('Front Office');
   const [shift, setShift] = useState('Morning (7AM–3PM)');
   const [mobile, setMobile] = useState('');
+  const [email, setEmail] = useState('');
   const [salary, setSalary] = useState(22000);
   const [customUsername, setCustomUsername] = useState('');
   const [customPassword, setCustomPassword] = useState('');
@@ -168,6 +169,7 @@ export const StaffModule: React.FC<StaffModuleProps> = ({
       role,
       department,
       mobile: mobile.trim(),
+      email: email.trim() || undefined,
       username: derivedUsername,
       password: derivedPassword,
       shift,
@@ -188,6 +190,7 @@ export const StaffModule: React.FC<StaffModuleProps> = ({
 
     setName('');
     setMobile('');
+    setEmail('');
     setCustomUsername('');
     setCustomPassword('');
   };
@@ -413,6 +416,18 @@ export const StaffModule: React.FC<StaffModuleProps> = ({
                     className="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold"
                   />
                 </div>
+              </div>
+              <div>
+                <label className="block font-bold text-slate-600 mb-1">
+                  Staff Email <span className="text-slate-400 font-normal">(for Login Credentials, Payslip &amp; Password OTP)</span>
+                </label>
+                <input
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="staff@hotel.com"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold"
+                />
               </div>
 
               {/* Portal Login Username & Password */}

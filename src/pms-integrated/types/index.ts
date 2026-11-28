@@ -848,6 +848,7 @@ export interface StaffMemberRecord {
   role: 'Admin' | 'Manager' | 'Receptionist' | 'Housekeeping' | 'Accounts' | 'Kitchen Chef' | 'Security';
   department: 'Front Office' | 'Housekeeping' | 'Accounts' | 'F&B Kitchen' | 'Management' | 'Security';
   mobile: string;
+  email?: string;
   username: string;
   password?: string;
   shift: 'Morning (7AM–3PM)' | 'Evening (3PM–11PM)' | 'Night Audit (11PM–7AM)' | string;

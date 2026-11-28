@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { X, Printer, Download, Phone, Lock, FilePlus2 } from 'lucide-react';
+import { X, Printer, Download, Phone, Lock, FilePlus2, Mail } from 'lucide-react';
 import { BookingRecord, InvoiceRecord, InvoiceScope } from '../types';
 import { openWhatsAppChat } from '../utils/formatters';
+import { sendGuestInvoiceEmail } from '../../utils/pmsEmailDispatcher';
+import { showToast } from '../../utils/toast';
 import { useHotelTaxSettings } from '../utils/taxSettings';
 import {
   amountToIndianWords,
@@ -355,6 +357,7 @@ export default function InvoicePreviewModal({
   const [taxSettings] = useHotelTaxSettings();
   const settings = billSettings || normalizeBillSettings(taxSettings, hotelSettings);
   const [activeScope, setActiveScope] = useState<InvoiceScope>(invoiceScope);
+  const [sendingEmail, setSendingEmail] = useState(false);
 
   const isSavedIssuedInvoice = Boolean(invoiceRecord && !invoiceRecord.id.startsWith('FOLIO-'));
   const isViewingSuperseded = Boolean(invoiceRecord && !isActiveInvoice(invoiceRecord));
@@ -785,6 +788,66 @@ export default function InvoicePreviewModal({
             >
               <Phone className="w-3.5 h-3.5 text-emerald-600" />
               WhatsApp Invoice
+            </button>
+            <button
+              type="button"
+              disabled={sendingEmail}
+              onClick={async () => {
+                const defaultEmail = String(
+                  booking.email || (rawBooking as any)?.email || (rawCheckin as any)?.email || ''
+                ).trim();
+                const targetEmail =
+                  defaultEmail ||
+                  String(
+                    window.prompt(
+                      `Enter guest email address to send Invoice ${displayInvoiceNumber}:`,
+                      ''
+                    ) || ''
+                  ).trim();
+                if (!targetEmail) return;
+                setSendingEmail(true);
+                const res = await sendGuestInvoiceEmail({
+                  hotelId: String((hotelSettings as any)?.id || (hotelProfile as any)?.id || ''),
+                  hotelName: String(hotelSettings?.name || hotelProfile?.name || 'DirectStay Hotel'),
+                  hotelGstin: String(hotelSettings?.gstNumber || hotelProfile?.gstNumber || ''),
+                  hotelAddress: String(hotelSettings?.address || hotelProfile?.address || ''),
+                  hotelPhone: String(hotelSettings?.phoneNumber || hotelSettings?.phone || hotelProfile?.phone || ''),
+                  guestName: booking.customerName,
+                  invoiceNumber: displayInvoiceNumber,
+                  roomNumber: (booking.roomNumbers || []).join(', ') || '101',
+                  checkInDate: booking.checkInDate,
+                  checkOutDate: booking.checkOutDate,
+                  tariffAmount: bill.legacy.roomCharges,
+                  foodCharges: bill.legacy.foodCharges,
+                  otherCharges: r2(
+                    bill.legacy.waterCharges +
+                      bill.legacy.laundryCharges +
+                      bill.legacy.serviceCharges +
+                      bill.legacy.otherCharges +
+                      bill.legacy.fineCharges
+                  ),
+                  discount: bill.discount,
+                  cgst: bill.cgst,
+                  sgst: bill.sgst,
+                  totalAmount: bill.grandTotal,
+                  amountPaid: bill.receipts,
+                  balanceDue: bill.balance,
+                  isWithoutGst: !bill.isGstInvoice,
+                  paymentMode: String(invoiceRecord?.paymentMethod || booking.payments?.[0]?.paymentMethod || 'UPI'),
+                  recipientEmail: targetEmail,
+                  forceResend: true,
+                });
+                setSendingEmail(false);
+                if (res.delivered) {
+                  showToast(`Invoice ${displayInvoiceNumber} emailed to ${targetEmail}`, 'success');
+                } else {
+                  showToast(res.error || res.reason || 'Failed to email invoice.', 'error');
+                }
+              }}
+              className="px-4 py-2.5 rounded-xl border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-60 text-indigo-800 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+            >
+              <Mail className="w-3.5 h-3.5 text-indigo-600" />
+              {sendingEmail ? 'Sending...' : 'Email Invoice'}
             </button>
           </div>
 

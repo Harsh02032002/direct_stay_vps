@@ -7,7 +7,8 @@ import {
 } from 'lucide-react';
 import { SaaSPackage, SystemWebsiteConfig, UserRole } from '../types';
 import { getPmsData, savePmsData } from '../utils/dummyData';
-import { isBackendServerActive, waitForPendingSyncs, recoverPasswordApi } from '../utils/supabaseClient';
+import { isBackendServerActive, waitForPendingSyncs } from '../utils/supabaseClient';
+import { requestForgotPasswordOtp, verifyForgotPasswordOtpAndReset } from '../utils/pmsEmailDispatcher';
 import { sha256 } from '../utils/crypto';
 import { showToast } from '../utils/toast';
 import MembershipRenewalCheckout from './MembershipRenewalCheckout';
@@ -270,9 +271,13 @@ export default function LoginView({
     };
   }, [blockedHotel, blockType, username, password, portalMode]);
 
-  // Forgot password / secure password reset mode states
+  // Forgot password / secure Email-OTP password reset mode states
   const [isForgotMode, setIsForgotMode] = useState(false);
+  const [forgotStep, setForgotStep] = useState<'request' | 'verify'>('request');
   const [recoveryInput, setRecoveryInput] = useState('');
+  const [recoveryOtp, setRecoveryOtp] = useState('');
+  const [recoveryMaskedEmail, setRecoveryMaskedEmail] = useState('');
+  const [recoveryLoading, setRecoveryLoading] = useState(false);
   const [resetNewPassword, setResetNewPassword] = useState('');
   const [resetConfirmPassword, setResetConfirmPassword] = useState('');
   const [recoveryResult, setRecoveryResult] = useState<{ success: boolean; message: string } | null>(null);
@@ -511,172 +516,114 @@ export default function LoginView({
     }, 500);
   };
 
+  const handleRequestForgotOtp = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setRecoveryResult(null);
+    const input = recoveryInput.trim();
+    if (!input) {
+      setRecoveryResult({ success: false, message: 'Please enter your registered Username, Email, or Mobile number.' });
+      return;
+    }
+    setRecoveryLoading(true);
+    const res = await requestForgotPasswordOtp({
+      identifier: input,
+      portalMode: portalMode || 'admin',
+    });
+    setRecoveryLoading(false);
+    if (!res.success) {
+      setRecoveryResult({ success: false, message: res.error || 'Could not send verification OTP.' });
+      return;
+    }
+    setRecoveryMaskedEmail(res.maskedEmail || '');
+    setForgotStep('verify');
+    setRecoveryOtp('');
+    setRecoveryResult({
+      success: true,
+      message: res.message || `6-digit verification OTP sent to ${res.maskedEmail}. Check your inbox (or Spam).`,
+    });
+    showToast(`OTP sent to ${res.maskedEmail || 'your email'}`, 'success');
+  };
+
   const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setRecoveryResult(null);
-
-    const input = recoveryInput.trim();
-    const newPass = resetNewPassword.trim();
-    const confirmPass = resetConfirmPassword.trim();
-
-    if (!input || !newPass || !confirmPass) {
-      setRecoveryResult({ success: false, message: 'Please fill in your registered identifier and new passcode.' });
+    if (forgotStep === 'request') {
+      await handleRequestForgotOtp();
       return;
     }
 
+    setRecoveryResult(null);
+    const input = recoveryInput.trim();
+    const cleanOtp = recoveryOtp.trim();
+    const newPass = resetNewPassword.trim();
+    const confirmPass = resetConfirmPassword.trim();
+
+    if (!cleanOtp || cleanOtp.length !== 6) {
+      setRecoveryResult({ success: false, message: 'Please enter the 6-digit OTP sent to your email.' });
+      return;
+    }
+    if (!newPass || !confirmPass) {
+      setRecoveryResult({ success: false, message: 'Please enter and confirm your new password.' });
+      return;
+    }
     if (newPass.length < 6) {
       setRecoveryResult({ success: false, message: 'New security passcode must be at least 6 characters long.' });
       return;
     }
-
     if (newPass !== confirmPass) {
       setRecoveryResult({ success: false, message: 'New passcodes do not match.' });
       return;
     }
 
-    const inputLower = input.toLowerCase();
-    const hashed = sha256(newPass);
-    const { hotels = [], staff = [], auditLogs = [], notifications = [] } = getPmsData();
-
-    // Check SuperAdmin reset
-    if (inputLower === 'superadmin' || inputLower === 'contact@directstay.online' || inputLower === 'raghunathpanigrahi4@gmail.com') {
-      if (isBackendServerActive()) {
-        await recoverPasswordApi({
-          username: 'superadmin',
-          email: 'superadmin@hotelpms.com',
-          newPassword: newPass,
-        }).catch(() => {});
-      }
-      setRecoveryResult({
-        success: true,
-        message: 'Super Admin security passcode has been securely reset and encrypted (SHA-256). You may now sign in.'
-      });
-      setResetNewPassword('');
-      setResetConfirmPassword('');
-      return;
-    }
-
-    // Check Hotel Admin / Owner account reset
-    const matchedHotel = hotels.find(
-      h =>
-        (h.username && h.username.toLowerCase() === inputLower) ||
-        (h.ownerUsername && h.ownerUsername.toLowerCase() === inputLower) ||
-        (h.emailAddress && h.emailAddress.toLowerCase() === inputLower)
-    );
-
-    if (isBackendServerActive()) {
-      const apiRes = await recoverPasswordApi({
-        username: matchedHotel?.username || input,
-        email: matchedHotel?.emailAddress || input,
-        newPassword: newPass,
-      });
-      if (apiRes.success && !matchedHotel) {
-        setRecoveryResult({
-          success: true,
-          message: 'Passcode has been securely reset and encrypted on the server. You can now sign in with your new passcode.'
-        });
-        setResetNewPassword('');
-        setResetConfirmPassword('');
-        return;
-      }
-    }
-
-    if (matchedHotel) {
-      const isOwnerReset = matchedHotel.ownerUsername && matchedHotel.ownerUsername.toLowerCase() === inputLower;
-      const updatedHotels = hotels.map(h =>
-        h.id === matchedHotel.id
-          ? { ...h, password: hashed, ownerPassword: hashed }
-          : h
-      );
-      const actorRoleLabel = isOwnerReset ? 'Owner' : 'Admin';
-      const actorNameLabel = isOwnerReset ? (matchedHotel.ownerName || matchedHotel.name) : `${matchedHotel.name} Admin`;
-      const newLog = {
-        id: `AUD-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
-        hotelId: matchedHotel.id,
-        action: 'Password Reset',
-        performedBy: `${actorNameLabel} (${actorRoleLabel})`,
-        actorId: matchedHotel.id,
-        actorUsername: actorNameLabel,
-        actorRole: actorRoleLabel,
-        entityType: 'Hotel',
-        entityId: matchedHotel.id,
-        outcome: 'success' as const,
-        details: `Security passcode securely rotated (SHA-256) for ${matchedHotel.name} (${actorRoleLabel}).`,
-        dateTime: new Date().toISOString()
-      };
-      const newNotif = {
-        id: `notif-${Date.now()}`,
-        hotelId: matchedHotel.id,
-        recipientRole: 'All' as const,
-        title: 'Security Alert: Passcode Rotated',
-        message: `Account passcode for "${input}" at ${matchedHotel.name} was reset via Security Recovery.`,
-        type: 'security' as const,
-        severity: 'warning' as const,
-        isRead: false,
-        createdAt: new Date().toISOString(),
-        linkPath: '/admin/auditLogs'
-      };
-      savePmsData({
-        hotels: updatedHotels,
-        auditLogs: [newLog, ...auditLogs],
-        notifications: [newNotif, ...notifications]
-      });
-      onAddAuditLog?.(
-        'Password Reset',
-        `Security passcode securely rotated (SHA-256) for ${matchedHotel.name} (${actorRoleLabel}).`
-      );
-      setRecoveryResult({
-        success: true,
-        message: `Passcode for "${matchedHotel.name}" has been securely reset and encrypted. You can now sign in with your new passcode.`
-      });
-      setResetNewPassword('');
-      setResetConfirmPassword('');
-      return;
-    }
-
-    // Check Staff account reset
-    const matchedStaff = staff.find(
-      s => (s.username && s.username.toLowerCase() === inputLower) || s.mobile === input
-    );
-    if (matchedStaff) {
-      const updatedStaff = staff.map(s => (s.id === matchedStaff.id ? { ...s, password: hashed } : s));
-      const staffRoleLabel = matchedStaff.role || matchedStaff.department || 'Staff';
-      const staffLog = {
-        id: `AUD-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
-        hotelId: matchedStaff.hotelId || 'hotel-1',
-        action: 'Staff Password Reset',
-        performedBy: `${matchedStaff.name} (${staffRoleLabel})`,
-        actorId: matchedStaff.id,
-        actorUsername: matchedStaff.name,
-        actorRole: staffRoleLabel,
-        entityType: 'Staff',
-        entityId: matchedStaff.id,
-        outcome: 'success' as const,
-        details: `Security passcode securely rotated (SHA-256) for staff member ${matchedStaff.name} (${staffRoleLabel}).`,
-        dateTime: new Date().toISOString()
-      };
-      savePmsData({
-        staff: updatedStaff,
-        auditLogs: [staffLog, ...auditLogs]
-      });
-      onAddAuditLog?.(
-        'Staff Password Reset',
-        `Security passcode securely rotated (SHA-256) for staff member ${matchedStaff.name} (${staffRoleLabel}).`
-      );
-      setRecoveryResult({
-        success: true,
-        message: `Passcode for staff member "${matchedStaff.name}" has been securely reset. You can now sign in.`
-      });
-      setResetNewPassword('');
-      setResetConfirmPassword('');
-      return;
-    }
-
-    // No match
-    setRecoveryResult({
-      success: false,
-      message: 'No registered hotel, owner, staff profile, or Super Admin account found matching that identifier.'
+    setRecoveryLoading(true);
+    const apiRes = await verifyForgotPasswordOtpAndReset({
+      identifier: input,
+      otp: cleanOtp,
+      newPassword: newPass,
     });
+    setRecoveryLoading(false);
+
+    if (!apiRes.success) {
+      setRecoveryResult({ success: false, message: apiRes.error || 'OTP verification failed.' });
+      return;
+    }
+
+    // Keep local cache synchronized if the account exists in localStorage cache
+    try {
+      const inputLower = input.toLowerCase();
+      const hashed = sha256(newPass);
+      const { hotels = [], staff = [] } = getPmsData();
+      const matchedHotel = hotels.find(
+        (h) =>
+          (h.username && h.username.toLowerCase() === inputLower) ||
+          (h.ownerUsername && h.ownerUsername.toLowerCase() === inputLower) ||
+          (h.emailAddress && h.emailAddress.toLowerCase() === inputLower)
+      );
+      if (matchedHotel) {
+        savePmsData({
+          hotels: hotels.map((h) => (h.id === matchedHotel.id ? { ...h, password: hashed, ownerPassword: hashed } : h)),
+        });
+      } else {
+        const matchedStaff = staff.find(
+          (s) => (s.username && s.username.toLowerCase() === inputLower) || s.mobile === input
+        );
+        if (matchedStaff) {
+          savePmsData({
+            staff: staff.map((s) => (s.id === matchedStaff.id ? { ...s, password: hashed } : s)),
+          });
+        }
+      }
+    } catch {}
+
+    onAddAuditLog?.('Password Reset (Email OTP)', `Security passcode reset via Email OTP for "${input}".`);
+    setRecoveryResult({
+      success: true,
+      message: apiRes.message || 'Password reset successfully! You can now sign in with your new password.',
+    });
+    showToast('Password updated successfully!', 'success');
+    setRecoveryOtp('');
+    setResetNewPassword('');
+    setResetConfirmPassword('');
+    setForgotStep('request');
   };
 
   if (blockedHotel && blockType === 'Pending') {
@@ -1134,24 +1081,26 @@ export default function LoginView({
               </form>
             </>
           ) : (
-            /* Secure Password Reset view (Phase 7 - No plaintext exposure) */
+            /* Secure Email-OTP Password Reset view */
             <div className="space-y-5">
               <div className="space-y-1">
                 <h3 className="text-md font-serif font-bold text-white flex items-center gap-2">
-                  <ShieldCheck className="w-5 h-5 text-luxury-gold-400" /> Secure Passcode Rotation
+                  <ShieldCheck className="w-5 h-5 text-luxury-gold-400" /> Email OTP Password Reset
                 </h3>
-                <p className="text-[#e2d5c5]/60 text-xs">
-                  Verify your registered Username, Hotel Email, or Mobile Number and set a new SHA-256 encrypted security passcode.
+                <p className="text-[#e2d5c5]/65 text-xs">
+                  {forgotStep === 'request'
+                    ? 'Enter your registered Username, Email, or Mobile number. We will email a 6-digit OTP to your registered address.'
+                    : `Enter the 6-digit OTP sent to ${recoveryMaskedEmail || 'your email'} and choose a new password.`}
                 </p>
               </div>
 
               {recoveryResult && (
                 <div className={`p-4 rounded-xl text-xs border ${
-                  recoveryResult.success 
-                    ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-300' 
+                  recoveryResult.success
+                    ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-300'
                     : 'bg-rose-950/40 border-rose-500/30 text-rose-300'
                 }`}>
-                  <p className="font-semibold mb-1">{recoveryResult.success ? 'Passcode Updated' : 'Reset Blocked'}</p>
+                  <p className="font-semibold mb-1">{recoveryResult.success ? 'Success' : 'Action Required'}</p>
                   <p className="leading-normal">{recoveryResult.message}</p>
                 </div>
               )}
@@ -1159,64 +1108,106 @@ export default function LoginView({
               <form onSubmit={handleForgotPasswordSubmit} className="space-y-4">
                 <div className="space-y-1.5">
                   <label className="text-xs font-mono uppercase text-luxury-gold-300 font-semibold tracking-wider block">
-                    Registered Identifier *
+                    Registered Username, Email, or Mobile *
                   </label>
                   <input
                     type="text"
                     required
+                    disabled={forgotStep === 'verify'}
                     placeholder="Username, Email, or Mobile"
                     value={recoveryInput}
                     onChange={(e) => setRecoveryInput(e.target.value)}
-                    className="w-full text-sm bg-black/40 border border-[#8C7355]/30 rounded-xl px-4 py-2.5 text-white placeholder-luxury-brown-300/40 focus:ring-1 focus:ring-luxury-gold-500 focus:outline-none focus:border-luxury-gold-500 transition-colors"
+                    className="w-full text-sm bg-black/40 border border-[#8C7355]/30 rounded-xl px-4 py-2.5 text-white placeholder-luxury-brown-300/40 focus:ring-1 focus:ring-luxury-gold-500 focus:outline-none focus:border-luxury-gold-500 transition-colors disabled:opacity-65"
                   />
                 </div>
 
-                <div className="space-y-1.5">
-                  <label className="text-xs font-mono uppercase text-luxury-gold-300 font-semibold tracking-wider block">
-                    New Security Passcode *
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    placeholder="Minimum 6 characters"
-                    value={resetNewPassword}
-                    onChange={(e) => setResetNewPassword(e.target.value)}
-                    className="w-full text-sm bg-black/40 border border-[#8C7355]/30 rounded-xl px-4 py-2.5 text-white placeholder-luxury-brown-300/40 focus:ring-1 focus:ring-luxury-gold-500 focus:outline-none focus:border-luxury-gold-500 transition-colors"
-                  />
-                </div>
+                {forgotStep === 'verify' && (
+                  <>
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label className="text-xs font-mono uppercase text-luxury-gold-300 font-semibold tracking-wider">
+                          6-Digit Email OTP *
+                        </label>
+                        <button
+                          type="button"
+                          disabled={recoveryLoading}
+                          onClick={() => void handleRequestForgotOtp()}
+                          className="text-[11px] font-bold text-luxury-gold-400 hover:underline cursor-pointer disabled:opacity-50"
+                        >
+                          Resend OTP
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        required
+                        placeholder="Enter 6-digit OTP"
+                        value={recoveryOtp}
+                        onChange={(e) => setRecoveryOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        className="w-full text-center tracking-[0.4em] font-mono text-base font-bold bg-black/40 border border-luxury-gold-500/50 rounded-xl px-4 py-2.5 text-luxury-gold-300 placeholder-luxury-brown-300/40 focus:ring-1 focus:ring-luxury-gold-500 focus:outline-none"
+                      />
+                    </div>
 
-                <div className="space-y-1.5">
-                  <label className="text-xs font-mono uppercase text-luxury-gold-300 font-semibold tracking-wider block">
-                    Confirm New Passcode *
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    placeholder="Repeat new passcode"
-                    value={resetConfirmPassword}
-                    onChange={(e) => setResetConfirmPassword(e.target.value)}
-                    className="w-full text-sm bg-black/40 border border-[#8C7355]/30 rounded-xl px-4 py-2.5 text-white placeholder-luxury-brown-300/40 focus:ring-1 focus:ring-luxury-gold-500 focus:outline-none focus:border-luxury-gold-500 transition-colors"
-                  />
-                </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-mono uppercase text-luxury-gold-300 font-semibold tracking-wider block">
+                        New Password *
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        minLength={6}
+                        placeholder="Minimum 6 characters"
+                        value={resetNewPassword}
+                        onChange={(e) => setResetNewPassword(e.target.value)}
+                        className="w-full text-sm bg-black/40 border border-[#8C7355]/30 rounded-xl px-4 py-2.5 text-white placeholder-luxury-brown-300/40 focus:ring-1 focus:ring-luxury-gold-500 focus:outline-none focus:border-luxury-gold-500 transition-colors"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-mono uppercase text-luxury-gold-300 font-semibold tracking-wider block">
+                        Confirm New Password *
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        minLength={6}
+                        placeholder="Repeat new password"
+                        value={resetConfirmPassword}
+                        onChange={(e) => setResetConfirmPassword(e.target.value)}
+                        className="w-full text-sm bg-black/40 border border-[#8C7355]/30 rounded-xl px-4 py-2.5 text-white placeholder-luxury-brown-300/40 focus:ring-1 focus:ring-luxury-gold-500 focus:outline-none focus:border-luxury-gold-500 transition-colors"
+                      />
+                    </div>
+                  </>
+                )}
 
                 <div className="flex gap-3">
                   <button
                     type="button"
                     onClick={() => {
-                      setIsForgotMode(false);
-                      setRecoveryResult(null);
+                      if (forgotStep === 'verify') {
+                        setForgotStep('request');
+                        setRecoveryOtp('');
+                        setRecoveryResult(null);
+                      } else {
+                        setIsForgotMode(false);
+                        setRecoveryResult(null);
+                      }
                     }}
                     className="flex-1 py-3 border border-[#8C7355]/30 hover:bg-[#8C7355]/10 text-luxury-gold-300 font-mono text-xs rounded-xl transition-all flex items-center justify-center gap-1 cursor-pointer"
                   >
-                    <ArrowLeft className="w-3.5 h-3.5" /> Back to Login
+                    <ArrowLeft className="w-3.5 h-3.5" /> {forgotStep === 'verify' ? 'Change ID' : 'Back to Login'}
                   </button>
                   <button
                     type="submit"
-                    className="flex-1 py-3 bg-gradient-to-r from-luxury-gold-500 to-[#8C7355] hover:opacity-90 text-luxury-brown-950 font-serif font-bold text-xs rounded-xl transition-all shadow-md cursor-pointer"
+                    disabled={recoveryLoading}
+                    className="flex-1 py-3 bg-gradient-to-r from-luxury-gold-500 to-[#8C7355] hover:opacity-90 disabled:opacity-60 text-luxury-brown-950 font-serif font-bold text-xs rounded-xl transition-all shadow-md cursor-pointer"
                   >
-                    Reset Passcode
+                    {recoveryLoading
+                      ? 'Please wait...'
+                      : forgotStep === 'request'
+                      ? 'Send Email OTP'
+                      : 'Verify OTP & Reset'}
                   </button>
                 </div>
               </form>

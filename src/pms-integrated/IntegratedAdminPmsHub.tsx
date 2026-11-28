@@ -29,6 +29,14 @@ import { PublicBookingModule } from './modules/PublicBookingModule';
 import CalendarBookingView from '../components/CalendarBookingView';
 import { openStandalonePosInNewTab } from '../utils/posConfigHelpers';
 import { triggerBookingEmail, isValidEmailAddress } from '../utils/bookingEmailService';
+import {
+  sendCheckInWelcomeEmail,
+  sendGuestInvoiceEmail,
+  sendCheckoutThankYouEmail,
+  sendStaffCredentialsEmail,
+  sendSalaryPayslipEmail,
+  sendNightAuditSummaryEmail,
+} from '../utils/pmsEmailDispatcher';
 import RoomManagementView from '../components/RoomManagementView';
 import {
   useRbacMatrix,
@@ -2280,6 +2288,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           role: (s.designation as any) || (s.role as any) || 'Receptionist',
           department: (s.department as any) || 'Front Office',
           mobile: s.mobile || anyS.phone || '',
+          email: anyS.email || '',
           username: s.username || s.name.toLowerCase().replace(/\s+/g, '.'),
           password: s.plainPassword || s.password || `${s.name.split(' ')[0]}@123`,
           shift: (anyS.shift || s.shiftTiming || 'Morning (7AM–3PM)') as any,
@@ -3138,6 +3147,24 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         `Checked in ${tb.customerName} (${verifiedGuests.length} guests verified) into Room(s) ${tb.roomNumbers.join(', ')}.`,
         'success'
       );
+      if (isValidEmailAddress(tb.email)) {
+        void sendCheckInWelcomeEmail({
+          hotelId: selectedHotelId,
+          bookingId: tb.id,
+          hotelName: hotelName || hotelSettings?.name || 'DirectStay Hotel',
+          hotelPhone: hotelPhone || hotelSettings?.phone || '',
+          hotelAddress: hotelAddress || hotelSettings?.address || '',
+          guestName: tb.customerName,
+          roomNumber: tb.roomNumbers.join(', '),
+          roomType: tb.roomCategorySummary,
+          checkInDate: tb.checkInDate,
+          checkOutDate: tb.checkOutDate,
+          checkOutTime: String((hotelSettings as any)?.checkOutTime || '11:00 AM'),
+          wifiName: String((hotelSettings as any)?.wifiName || ''),
+          wifiPassword: String((hotelSettings as any)?.wifiPassword || ''),
+          recipientEmail: tb.email,
+        });
+      }
     }
     setCheckInBooking(null);
   };
@@ -3579,6 +3606,59 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       `Completed checkout for ${updatedBooking.customerName} (Room ${safeRoomNums.join(', ')}). Generated Invoice ${resolvedInvNumber}, marked room Dirty & redirected to Invoice Center.`,
       'success'
     );
+
+    // Auto-dispatch #6 Guest Tax Invoice Email & #9 Checkout Thank You Email (non-blocking)
+    const guestEmail = String(updatedBooking.email || (linkedCheckin as any)?.email || '').trim();
+    if (isValidEmailAddress(guestEmail)) {
+      const resolvedHotelNm = hotelName || hotelSettings?.name || 'DirectStay Hotel';
+      const resolvedHotelPh = hotelPhone || hotelSettings?.phone || '';
+      const resolvedHotelAddr = hotelAddress || hotelSettings?.address || '';
+      void sendGuestInvoiceEmail({
+        hotelId: selectedHotelId,
+        hotelName: resolvedHotelNm,
+        hotelGstin: hotelGst || hotelSettings?.gstNumber || '',
+        hotelAddress: resolvedHotelAddr,
+        hotelPhone: resolvedHotelPh,
+        guestName: updatedBooking.customerName,
+        invoiceNumber: resolvedInvNumber,
+        roomNumber: safeRoomNums.join(', '),
+        checkInDate: updatedBooking.checkInDate,
+        checkOutDate: updatedBooking.checkOutDate,
+        tariffAmount: roomSubtotal,
+        foodCharges: bill.legacy.foodCharges,
+        otherCharges: r2(
+          bill.legacy.waterCharges +
+            bill.legacy.laundryCharges +
+            bill.legacy.serviceCharges +
+            bill.legacy.otherCharges +
+            bill.legacy.fineCharges
+        ),
+        discount: bill.discount,
+        cgst: bill.cgst,
+        sgst: bill.sgst,
+        totalAmount: bill.grandTotal,
+        amountPaid: bill.receipts,
+        balanceDue: bill.balance,
+        isWithoutGst: !bill.isGstInvoice,
+        paymentMode: effectivePayMethod,
+        recipientEmail: guestEmail,
+      });
+      void sendCheckoutThankYouEmail({
+        hotelId: selectedHotelId,
+        bookingId: updatedBooking.id,
+        hotelName: resolvedHotelNm,
+        hotelPhone: resolvedHotelPh,
+        hotelAddress: resolvedHotelAddr,
+        guestName: updatedBooking.customerName,
+        roomNumber: safeRoomNums.join(', '),
+        checkInDate: updatedBooking.checkInDate,
+        checkOutDate: updatedBooking.checkOutDate,
+        invoiceNumber: resolvedInvNumber,
+        totalAmount: bill.grandTotal,
+        reviewUrl: String((hotelSettings as any)?.googleReviewUrl || ''),
+        recipientEmail: guestEmail,
+      });
+    }
   };
 
   // 4. 12:00 PM Daily Stay Continuation / Extend Stay (+1 Night — preserves extra bed / extra person charges via buildStayBill, fixes H10!)
@@ -6236,6 +6316,40 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
               `Closed shift for ${entry.date}. Expected: ₹${entry.expectedClosing}, Physical: ₹${entry.physicalCounted} (${entry.status}).`,
               entry.discrepancy === 0 ? 'success' : 'warning'
             );
+
+            // Auto-dispatch #12 Daily Night Audit / Shift Closing Summary Email to Hotel Owner / GM
+            const ownerTargetEmail = String(
+              hotelEmail || hotelSettings?.email || (hotelSettings as any)?.emailAddress || ''
+            ).trim();
+            if (isValidEmailAddress(ownerTargetEmail)) {
+              const occupiedCnt = rooms.filter((r) => r.status === 'Occupied').length;
+              const totalRmCnt = Math.max(1, rooms.length);
+              const occPct = Math.round((occupiedCnt / totalRmCnt) * 100);
+              const pendingDuesSum = r2(
+                bookings
+                  .filter((b) => b.status === 'Checked In' || b.status === 'Confirmed')
+                  .reduce((acc, b) => acc + Math.max(0, Number(b.dueAmount || 0)), 0)
+              );
+              void sendNightAuditSummaryEmail({
+                hotelId: selectedHotelId,
+                hotelName: hotelName || hotelSettings?.name || 'DirectStay Hotel',
+                date: entry.date,
+                closedBy: entry.closedBy,
+                occupancyPct: occPct,
+                occupiedRooms: occupiedCnt,
+                totalRooms: rooms.length,
+                openingCash: entry.openingCash,
+                roomCashIn: entry.roomCashIn,
+                posCashIn: entry.posCashIn,
+                cashExpensesOut: entry.cashExpensesOut,
+                expectedClosing: entry.expectedClosing,
+                physicalCounted: entry.physicalCounted,
+                discrepancy: entry.discrepancy,
+                pendingDues: pendingDuesSum,
+                status: entry.status,
+                recipientEmail: ownerTargetEmail,
+              });
+            }
           }}
           onAddVendorBill={(bill) => {
             const newId = `VB-${Date.now()}`;
@@ -6402,7 +6516,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
                 department: m.department as any,
                 phone: m.mobile,
                 mobile: m.mobile,
-                email: '',
+                email: m.email || '',
                 shift: (m.shift.startsWith('Morning') ? 'Morning' : m.shift.startsWith('Evening') ? 'Evening' : 'Night') as any,
                 status: 'Active',
                 salary: m.salary,
@@ -6413,6 +6527,22 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
                 plainPassword: m.password || 'Staff@123',
               } as any;
               onUpdateStaff([dbStaff, ...appStaff]);
+            }
+            // Auto-dispatch #10 New Staff Login Credentials Email
+            if (m.email && isValidEmailAddress(m.email)) {
+              void sendStaffCredentialsEmail({
+                hotelId: selectedHotelId,
+                hotelName: hotelName || hotelSettings?.name || 'DirectStay Hotel',
+                staffName: m.name,
+                role: m.role,
+                department: m.department,
+                shift: m.shift,
+                joiningDate: m.joiningDate,
+                loginUrl: `${window.location.origin}/admin`,
+                username: m.username,
+                password: m.password || 'Staff@123',
+                recipientEmail: m.email,
+              });
             }
           }}
           onUpdateStaffMember={(id, updates) => {
@@ -6451,7 +6581,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
               onUpdateStaff(appStaff.filter((s) => s.id !== id));
             }
           }}
-          onDisburseSalary={({ staffName, role, month, netAmount, paymentMethod }) => {
+          onDisburseSalary={({ staffId, staffName, role, month, netAmount, paymentMethod }) => {
             const todayStr = new Date().toISOString().slice(0, 10);
             const newExpId = `EXP-SAL-${Date.now()}`;
             const expNo = `EXP-SAL-${Date.now().toString().slice(-4)}`;
@@ -6526,6 +6656,25 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
                 },
                 ...appVouchers,
               ]);
+            }
+            // Auto-dispatch #11 Staff Monthly Salary Payslip Email
+            const matchedStf =
+              staff.find((s) => s.id === staffId) ||
+              (appStaff.find((s) => s.id === staffId) as any);
+            const stfEmail = String(matchedStf?.email || '').trim();
+            if (isValidEmailAddress(stfEmail)) {
+              void sendSalaryPayslipEmail({
+                hotelId: selectedHotelId,
+                hotelName: hotelName || hotelSettings?.name || 'DirectStay Hotel',
+                staffName,
+                role,
+                month,
+                baseSalary: Number(matchedStf?.salary || netAmount),
+                netAmount,
+                paymentMethod,
+                paidDate: todayStr,
+                recipientEmail: stfEmail,
+              });
             }
           }}
         />

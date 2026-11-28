@@ -9,11 +9,20 @@ import { GoogleGenAI } from "@google/genai";
 import { MongoClient, Db } from "mongodb";
 import dotenv from "dotenv";
 import {
+  getSuperAdminOnboardingAlertEmail,
   getHotelOnboardingEmail,
   getHotelProfileActivatedEmail,
   getTrialExpiryWarningEmail,
   getSubscriptionExpiredEmail,
   getGuestTaxInvoiceEmail,
+  getGuestBookingConfirmationEmail,
+  getGuestCheckInWelcomeEmail,
+  getGuestCheckoutThankYouEmail,
+  getStaffLoginCredentialsEmail,
+  getStaffSalaryPayslipEmail,
+  getDailyNightAuditSummaryEmail,
+  getSaaSRenewalReceiptEmail,
+  getPasswordResetOtpEmail,
 } from "./src/utils/emailService";
 import {
   computeHotelFinancialSummary,
@@ -4511,19 +4520,58 @@ async function startServer() {
         );
       }
 
-      // Non-blocking transactional email dispatch (if email provider is configured)
+      // Non-blocking transactional email dispatch: #2 Hotel Owner Welcome + #1 SuperAdmin Onboarding Alert
       const recipientEmail = String(newHotel.emailAddress || newHotel.email || "").trim();
-      const emailStatusPromise = recipientEmail
+      const saAlertEmail = String(
+        process.env.SUPERADMIN_ALERT_EMAIL || getEmailProviderConfig().smtpUser || "mail@directstay.online"
+      ).trim();
+
+      const ownerEmailPayload = getHotelOnboardingEmail({
+        name: String(name || "DirectStay Hotel"),
+        ownerName: String(newHotel.ownerName || newHotel.contactPerson || "Hotel Owner"),
+        phone: String(newHotel.phoneNumber || newHotel.phone || ""),
+        email: recipientEmail,
+        city: String(newHotel.city || newHotel.address || "India"),
+        roomsCount: taggedRooms.length || 10,
+        planName: String(normalizedPlan || "Trial"),
+      });
+
+      const saAlertPayload = getSuperAdminOnboardingAlertEmail({
+        name: String(name || "DirectStay Hotel"),
+        ownerName: String(newHotel.ownerName || newHotel.contactPerson || "Hotel Owner"),
+        phone: String(newHotel.phoneNumber || newHotel.phone || ""),
+        email: recipientEmail || "Not provided",
+        city: String(newHotel.city || newHotel.address || "India"),
+        roomsCount: taggedRooms.length || 10,
+        planName: String(normalizedPlan || "Trial"),
+        superAdminUrl: "https://directstay.online/superadmin",
+      });
+
+      const ownerEmailPromise = recipientEmail
         ? dispatchEmailNotification({
-            eventType: "hotel_registration",
+            hotelId,
+            eventType: "hotel_onboarding",
             recipientEmail,
-            subject: `DirectStay PMS Registration Received — ${name}`,
-            textBody: `Hello ${name},\n\nYour property registration on the ${normalizedPlan} plan has been received and persisted. Status: ${newHotel.status}.`,
+            subject: ownerEmailPayload.subject,
+            textBody: ownerEmailPayload.text,
+            htmlBody: ownerEmailPayload.html,
             dedupeKey: `email:registration:${hotelId}`,
           })
         : Promise.resolve({ delivered: false, status: "skipped_unconfigured" });
 
-      const emailResult = await emailStatusPromise;
+      const saAlertPromise = saAlertEmail
+        ? dispatchEmailNotification({
+            hotelId,
+            eventType: "superadmin_onboarding_alert",
+            recipientEmail: saAlertEmail,
+            subject: saAlertPayload.subject,
+            textBody: saAlertPayload.text,
+            htmlBody: saAlertPayload.html,
+            dedupeKey: `email:sa-registration:${hotelId}`,
+          })
+        : Promise.resolve({ delivered: false, status: "skipped_unconfigured" });
+
+      const [emailResult] = await Promise.all([ownerEmailPromise, saAlertPromise]);
 
       const { password: _pw, ownerPassword: _opw, ...sanitizedHotel } = newHotel;
       return res.status(201).json({
@@ -5568,6 +5616,403 @@ async function startServer() {
       role: entry.role,
       hotelId: entry.hotelId,
     });
+  });
+
+  // =========================================================================
+  // SECURE EMAIL-OTP FORGOT PASSWORD (WEB PORTAL + /ADMIN MOBILE APP)
+  // =========================================================================
+  interface PasswordResetOtpRecord {
+    otp: string;
+    expiresAt: number;
+    attempts: number;
+    accountType: "superadmin" | "hotel" | "staff";
+    targetId: string;
+    hotelId?: string;
+    email: string;
+    displayName: string;
+    username: string;
+  }
+  const passwordResetOtpStore = new Map<string, PasswordResetOtpRecord>();
+
+  function maskEmailAddress(raw: string): string {
+    const clean = String(raw || "").trim();
+    const at = clean.indexOf("@");
+    if (at <= 1) return clean;
+    const local = clean.slice(0, at);
+    const domain = clean.slice(at);
+    const vis = Math.min(2, local.length);
+    return `${local.slice(0, vis)}***${domain}`;
+  }
+
+  function lookupAccountForPasswordReset(
+    currentState: any,
+    identifierRaw: string,
+    portalMode?: string
+  ):
+    | { found: false; error: string }
+    | {
+        found: true;
+        accountType: "superadmin" | "hotel" | "staff";
+        targetId: string;
+        hotelId?: string;
+        email: string;
+        displayName: string;
+        username: string;
+      } {
+    const idLower = String(identifierRaw || "").trim().toLowerCase();
+    const idDigits = idLower.replace(/\D/g, "");
+    const hotelsList: any[] = Array.isArray(currentState.hotels) ? currentState.hotels : [];
+    const staffList: any[] = Array.isArray(currentState.staff) ? currentState.staff : [];
+    const mode = String(portalMode || "").toLowerCase();
+
+    // 1. SuperAdmin match
+    const saEmail = String(
+      currentState.superAdminEmail ||
+        process.env.SUPERADMIN_ALERT_EMAIL ||
+        getEmailProviderConfig().smtpUser ||
+        "mail@directstay.online"
+    ).trim();
+    if (
+      mode !== "admin" &&
+      mode !== "hotelowner" &&
+      (idLower === "superadmin" ||
+        idLower === saEmail.toLowerCase() ||
+        idLower === "mail@directstay.online" ||
+        idLower === "contact@directstay.online" ||
+        idLower === "raghunathpanigrahi4@gmail.com")
+    ) {
+      return {
+        found: true,
+        accountType: "superadmin",
+        targetId: "superadmin",
+        email: saEmail,
+        displayName: "DirectStay Super Admin",
+        username: "superadmin",
+      };
+    }
+
+    // 2. Hotel Admin / Hotel Owner match
+    const matchedHotel = hotelsList.find((h: any) => {
+      if (!h) return false;
+      const hUser = String(h.username || "").trim().toLowerCase();
+      const hOwner = String(h.ownerUsername || (h.username ? `${h.username}_owner` : "")).trim().toLowerCase();
+      const hEmail = String(h.email || h.emailAddress || "").trim().toLowerCase();
+      const hPhone = String(h.phoneNumber || h.phone || "").replace(/\D/g, "");
+      return (
+        (hUser && idLower === hUser) ||
+        (hOwner && idLower === hOwner) ||
+        (hEmail && idLower === hEmail) ||
+        (idDigits.length >= 10 && hPhone && hPhone.endsWith(idDigits.slice(-10)))
+      );
+    });
+    if (matchedHotel) {
+      const hEmail = String(matchedHotel.emailAddress || matchedHotel.email || "").trim();
+      if (!hEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(hEmail)) {
+        return {
+          found: false,
+          error: `No valid email address is registered for hotel "${matchedHotel.name || matchedHotel.username}". Please contact DirectStay Support.`,
+        };
+      }
+      return {
+        found: true,
+        accountType: "hotel",
+        targetId: String(matchedHotel.id),
+        hotelId: String(matchedHotel.id),
+        email: hEmail,
+        displayName: String(matchedHotel.ownerName || matchedHotel.name || "Hotel Admin"),
+        username: String(matchedHotel.username || hEmail),
+      };
+    }
+
+    // 3. Staff Member match
+    const matchedStaff = staffList.find((s: any) => {
+      if (!s) return false;
+      const sUser = String(s.username || "").trim().toLowerCase();
+      const sEmail = String(s.email || "").trim().toLowerCase();
+      const sPhone = String(s.phone || s.mobile || "").replace(/\D/g, "");
+      return (
+        (sUser && idLower === sUser) ||
+        (sEmail && idLower === sEmail) ||
+        (idDigits.length >= 10 && sPhone && sPhone.endsWith(idDigits.slice(-10)))
+      );
+    });
+    if (matchedStaff) {
+      const sEmail = String(matchedStaff.email || "").trim();
+      const parentHotel = hotelsList.find((h: any) => h && h.id === matchedStaff.hotelId);
+      const fallbackEmail =
+        sEmail && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(sEmail)
+          ? sEmail
+          : String(parentHotel?.emailAddress || parentHotel?.email || "").trim();
+      if (!fallbackEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(fallbackEmail)) {
+        return {
+          found: false,
+          error: "No registered email found for this staff account. Please ask your Hotel Admin to add your email in Staff Settings.",
+        };
+      }
+      return {
+        found: true,
+        accountType: "staff",
+        targetId: String(matchedStaff.id),
+        hotelId: String(matchedStaff.hotelId || ""),
+        email: fallbackEmail,
+        displayName: String(matchedStaff.name || matchedStaff.username || "Staff Member"),
+        username: String(matchedStaff.username || matchedStaff.name || fallbackEmail),
+      };
+    }
+
+    return {
+      found: false,
+      error: "No account found matching that Username, Email, or Mobile number.",
+    };
+  }
+
+  // Step 1: Request 6-digit Email OTP for Forgot Password (Web + Mobile App)
+  app.post("/api/auth/forgot-password/request-otp", async (req, res) => {
+    const rateKey = `fp_otp_${String(req.ip || "global")}`;
+    if (isRateLimited(rateKey, 8, 5 * 60_000)) {
+      return res.status(429).json({
+        success: false,
+        error: "Too many OTP requests. Please wait a few minutes and try again.",
+      });
+    }
+
+    const { identifier, username, email, portalMode } = req.body || {};
+    const cleanId = String(identifier || username || email || "").trim();
+    if (!cleanId) {
+      return res.status(400).json({
+        success: false,
+        error: "Please enter your registered Username, Email, or Mobile number.",
+      });
+    }
+
+    try {
+      const db = await getMongoDatabase();
+      const doc = await db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any });
+      const currentState = doc && doc.data ? doc.data : {};
+
+      const lookup = lookupAccountForPasswordReset(currentState, cleanId, portalMode);
+      if (lookup.found === false) {
+        return res.status(404).json({ success: false, error: lookup.error });
+      }
+
+      const otp = String(crypto.randomInt(100000, 1000000));
+      const expiresInMinutes = 10;
+      const portalLabel =
+        portalMode === "mobile"
+          ? "DirectStay Admin Mobile App"
+          : portalMode === "hotelowner"
+          ? "Hotel Owner Portal"
+          : portalMode === "superadmin"
+          ? "Super Admin Hub"
+          : "DirectStay Admin Portal";
+
+      const mailPayload = getPasswordResetOtpEmail({
+        displayName: lookup.displayName,
+        username: lookup.username,
+        otp,
+        expiresInMinutes,
+        portalLabel,
+      });
+
+      const sendRes = await dispatchEmailNotification({
+        hotelId: lookup.hotelId,
+        eventType: "password_reset_otp",
+        recipientEmail: lookup.email,
+        subject: mailPayload.subject,
+        textBody: mailPayload.text,
+        htmlBody: mailPayload.html,
+        forceResend: true,
+      });
+
+      if (!sendRes.delivered && !sendRes.dryRun) {
+        return res.status(502).json({
+          success: false,
+          error: sendRes.reason || "Could not deliver OTP email right now. Please try again shortly.",
+        });
+      }
+
+      const rec: PasswordResetOtpRecord = {
+        otp,
+        expiresAt: Date.now() + expiresInMinutes * 60_000,
+        attempts: 0,
+        accountType: lookup.accountType,
+        targetId: lookup.targetId,
+        hotelId: lookup.hotelId,
+        email: lookup.email,
+        displayName: lookup.displayName,
+        username: lookup.username,
+      };
+      passwordResetOtpStore.set(cleanId.toLowerCase(), rec);
+      passwordResetOtpStore.set(lookup.email.toLowerCase(), rec);
+      passwordResetOtpStore.set(lookup.username.toLowerCase(), rec);
+
+      const masked = maskEmailAddress(lookup.email);
+      return res.json({
+        success: true,
+        maskedEmail: masked,
+        expiresInMinutes,
+        message: `6-digit verification OTP sent to ${masked} (valid for ${expiresInMinutes} mins).`,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to send password reset OTP.",
+      });
+    }
+  });
+
+  // Step 2: Verify 6-digit OTP and reset password in MongoDB (Web + Mobile App)
+  app.post("/api/auth/forgot-password/verify-reset", async (req, res) => {
+    const rateKey = `fp_verify_${String(req.ip || "global")}`;
+    if (isRateLimited(rateKey, 15, 5 * 60_000)) {
+      return res.status(429).json({
+        success: false,
+        error: "Too many verification attempts. Please wait a few minutes.",
+      });
+    }
+
+    const { identifier, username, email, otp, newPassword } = req.body || {};
+    const cleanId = String(identifier || username || email || "").trim().toLowerCase();
+    const cleanOtp = String(otp || "").trim();
+    const cleanNewPass = String(newPassword || "").trim();
+
+    if (!cleanId || !cleanOtp || !cleanNewPass) {
+      return res.status(400).json({
+        success: false,
+        error: "Account identifier, 6-digit OTP, and new password are required.",
+      });
+    }
+    if (cleanNewPass.length < 6) {
+      return res.status(400).json({
+        success: false,
+        error: "New password must be at least 6 characters long.",
+      });
+    }
+
+    const rec = passwordResetOtpStore.get(cleanId);
+    if (!rec) {
+      return res.status(400).json({
+        success: false,
+        error: "OTP expired or not requested. Please request a new OTP.",
+      });
+    }
+    if (Date.now() > rec.expiresAt) {
+      passwordResetOtpStore.delete(cleanId);
+      passwordResetOtpStore.delete(rec.email.toLowerCase());
+      passwordResetOtpStore.delete(rec.username.toLowerCase());
+      return res.status(400).json({
+        success: false,
+        error: "This OTP has expired. Please request a fresh 6-digit OTP.",
+      });
+    }
+    if (rec.attempts >= 5) {
+      passwordResetOtpStore.delete(cleanId);
+      passwordResetOtpStore.delete(rec.email.toLowerCase());
+      passwordResetOtpStore.delete(rec.username.toLowerCase());
+      return res.status(429).json({
+        success: false,
+        error: "Too many incorrect OTP attempts. Please request a new OTP.",
+      });
+    }
+    if (rec.otp !== cleanOtp) {
+      rec.attempts += 1;
+      return res.status(400).json({
+        success: false,
+        error: `Invalid OTP. ${Math.max(0, 5 - rec.attempts)} attempt(s) remaining.`,
+      });
+    }
+
+    try {
+      const result = await withStateWriteLock(async () => {
+        const db = await getMongoDatabase();
+        const doc = await db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any });
+        const currentState = doc && doc.data ? doc.data : {};
+        const hashedNew = sha256(cleanNewPass);
+
+        if (rec.accountType === "superadmin") {
+          currentState.superAdminPass = hashedNew;
+          await db.collection("pms_app_state").replaceOne(
+            { _id: "FULL_PMS_BACKUP" as any },
+            { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: new Date().toISOString() },
+            { upsert: true }
+          );
+          return { status: 200, body: { success: true, message: "SuperAdmin password reset successfully." } };
+        }
+
+        if (rec.accountType === "hotel") {
+          const hotelsList: any[] = Array.isArray(currentState.hotels) ? currentState.hotels : [];
+          const idx = hotelsList.findIndex((h: any) => h && String(h.id) === rec.targetId);
+          if (idx === -1) {
+            return { status: 404, body: { success: false, error: "Hotel account no longer found." } };
+          }
+          const targetHotel = { ...hotelsList[idx], password: hashedNew, ownerPassword: hashedNew };
+          hotelsList[idx] = targetHotel;
+          currentState.hotels = hotelsList;
+
+          if (Array.isArray(currentState.staff)) {
+            currentState.staff = currentState.staff.map((s: any) => {
+              if (
+                s &&
+                s.hotelId === targetHotel.id &&
+                (s.department === "Admin" ||
+                  String(s.username || "").trim().toLowerCase() ===
+                    String(targetHotel.username || "").trim().toLowerCase())
+              ) {
+                return { ...s, password: hashedNew };
+              }
+              return s;
+            });
+          }
+
+          await db.collection("pms_app_state").replaceOne(
+            { _id: "FULL_PMS_BACKUP" as any },
+            { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: new Date().toISOString() },
+            { upsert: true }
+          );
+          await syncAllDomainCollections(db, currentState, new Set(["hotels", "staff"]));
+          return { status: 200, body: { success: true, message: "Password reset successfully! Please sign in with your new password." } };
+        }
+
+        // Staff account reset
+        const staffList: any[] = Array.isArray(currentState.staff) ? currentState.staff : [];
+        const sIdx = staffList.findIndex((s: any) => s && String(s.id) === rec.targetId);
+        if (sIdx === -1) {
+          return { status: 404, body: { success: false, error: "Staff account no longer found." } };
+        }
+        staffList[sIdx] = { ...staffList[sIdx], password: hashedNew, plainPassword: undefined };
+        currentState.staff = staffList;
+
+        await db.collection("pms_app_state").replaceOne(
+          { _id: "FULL_PMS_BACKUP" as any },
+          { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: new Date().toISOString() },
+          { upsert: true }
+        );
+        await syncAllDomainCollections(db, currentState, new Set(["staff"]));
+        return { status: 200, body: { success: true, message: "Staff password reset successfully! Please sign in with your new password." } };
+      });
+
+      if (result.status === 200) {
+        passwordResetOtpStore.delete(cleanId);
+        passwordResetOtpStore.delete(rec.email.toLowerCase());
+        passwordResetOtpStore.delete(rec.username.toLowerCase());
+        // Non-blocking security confirmation email
+        void dispatchEmailNotification({
+          hotelId: rec.hotelId,
+          eventType: "password_changed_confirmation",
+          recipientEmail: rec.email,
+          subject: "✅ DirectStay PMS Password Updated Successfully",
+          textBody: `Hello ${rec.displayName},\n\nYour DirectStay PMS password for account "${rec.username}" was successfully updated on ${new Date().toLocaleString("en-IN")}.\n\nIf you did not perform this change, contact support immediately at mail@directstay.online or WhatsApp +91 7978563771.`,
+          forceResend: true,
+        });
+      }
+
+      return res.status(result.status).json(result.body);
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to update password.",
+      });
+    }
   });
 
   // Server-side password recovery endpoint (verifies registered username + email on server without exposing hotels[])
@@ -6667,35 +7112,22 @@ async function startServer() {
     }
 
     const resolvedHotelName = String(hotelName || "DirectStay Partner Hotel").trim();
-    const eventLabel =
-      eventType === "booking_cancelled"
-        ? "Booking Cancellation"
-        : eventType === "booking_updated"
-        ? "Booking Updated"
-        : eventType === "checkin_confirmation"
-        ? "Check-In Confirmation"
-        : "Booking Confirmation";
-
-    const subject = `${resolvedHotelName} — ${eventLabel} (#${cleanBookingId})`;
-    const textBody = [
-      `Dear ${cleanGuestName},`,
-      ``,
-      `Your reservation details with ${resolvedHotelName} (${eventLabel}):`,
-      `• Booking ID: ${cleanBookingId}`,
-      `• Guest Name: ${cleanGuestName}`,
-      `• Room: ${roomNumber || "Assigned at Check-In"}${roomType ? ` (${roomType})` : ""}`,
-      `• Check-In: ${checkInDate || "TBD"}`,
-      `• Check-Out: ${checkOutDate || "Open Stay"}${nights ? ` (${nights} night(s))` : ""}`,
-      `• Total Amount: ₹${Number(totalAmount || 0).toLocaleString("en-IN")}`,
-      `• Paid / Advance: ₹${Number(advanceAmount || 0).toLocaleString("en-IN")}`,
-      `• Pending Balance: ₹${Number(pendingAmount || 0).toLocaleString("en-IN")}`,
-      status ? `• Status: ${status}` : "",
-      cancellationReason ? `• Cancellation Note: ${cancellationReason}` : "",
-      ``,
-      `Thank you for choosing ${resolvedHotelName}.`,
-    ]
-      .filter(Boolean)
-      .join("\n");
+    const bookingMailPayload = getGuestBookingConfirmationEmail({
+      hotelName: resolvedHotelName,
+      eventType: String(eventType),
+      bookingId: cleanBookingId,
+      guestName: cleanGuestName,
+      roomNumber: roomNumber ? String(roomNumber) : undefined,
+      roomType: roomType ? String(roomType) : undefined,
+      checkInDate: checkInDate ? String(checkInDate) : "TBD",
+      checkOutDate: checkOutDate ? String(checkOutDate) : undefined,
+      nights: nights !== undefined ? Number(nights) : undefined,
+      totalAmount: totalAmount !== undefined ? Number(totalAmount) : undefined,
+      advanceAmount: advanceAmount !== undefined ? Number(advanceAmount) : undefined,
+      pendingAmount: pendingAmount !== undefined ? Number(pendingAmount) : undefined,
+      status: status ? String(status) : undefined,
+      cancellationReason: cancellationReason ? String(cancellationReason) : undefined,
+    });
 
     const headerDryRun =
       String(req.headers["x-email-dry-run"] || "").toLowerCase() === "true" ||
@@ -6711,8 +7143,9 @@ async function startServer() {
       totalAmount: totalAmount !== undefined ? Number(totalAmount) : undefined,
       eventType: String(eventType),
       recipientEmail: cleanEmail,
-      subject,
-      textBody,
+      subject: bookingMailPayload.subject,
+      textBody: bookingMailPayload.text,
+      htmlBody: bookingMailPayload.html,
       dedupeKey: `bkg-email:${targetHotelId}:${cleanBookingId}:${eventType}:${cleanEmail}`,
       dryRun: Boolean(dryRun || headerDryRun),
       forceResend: Boolean(forceResend),
@@ -6777,9 +7210,16 @@ async function startServer() {
         checkInDate,
         checkOutDate,
         tariffAmount,
+        foodCharges,
+        otherCharges,
+        discount,
         cgst,
         sgst,
         totalAmount,
+        amountPaid,
+        balanceDue,
+        isWithoutGst,
+        invoiceTitle,
         paymentMode,
         recipientEmail,
         forceResend,
@@ -6792,8 +7232,8 @@ async function startServer() {
 
       const emailPayload = getGuestTaxInvoiceEmail({
         hotelName: hotelName || "DirectStay Partner Hotel",
-        hotelGstin: hotelGstin || "22AAAAA0000A1Z5",
-        hotelAddress: hotelAddress || "Commercial Hub, India",
+        hotelGstin: hotelGstin || "",
+        hotelAddress: hotelAddress || "",
         hotelPhone: hotelPhone || "+91 7978563771",
         guestName: guestName || "Valued Guest",
         invoiceNumber: invoiceNumber || `INV-${Date.now()}`,
@@ -6801,9 +7241,16 @@ async function startServer() {
         checkInDate: checkInDate || new Date().toISOString().split("T")[0],
         checkOutDate: checkOutDate || new Date().toISOString().split("T")[0],
         tariffAmount: Number(tariffAmount || 0),
+        foodCharges: foodCharges !== undefined ? Number(foodCharges) : undefined,
+        otherCharges: otherCharges !== undefined ? Number(otherCharges) : undefined,
+        discount: discount !== undefined ? Number(discount) : undefined,
         cgst: Number(cgst || 0),
         sgst: Number(sgst || 0),
         totalAmount: Number(totalAmount || 0),
+        amountPaid: amountPaid !== undefined ? Number(amountPaid) : undefined,
+        balanceDue: balanceDue !== undefined ? Number(balanceDue) : undefined,
+        isWithoutGst: Boolean(isWithoutGst),
+        invoiceTitle: invoiceTitle ? String(invoiceTitle) : undefined,
         paymentMode: paymentMode || "Cash / UPI",
       });
 
@@ -6864,10 +7311,10 @@ async function startServer() {
       const emailPayload = getHotelProfileActivatedEmail({
         name: name || "DirectStay Hotel",
         ownerName: ownerName || "Hotel Owner",
-        loginUrl: loginUrl || "https://directstay.online/login",
+        loginUrl: loginUrl || "https://directstay.online/admin",
         username: username || "hoteladmin",
-        temporaryPasscode: temporaryPasscode || "DirectStay@2026",
-        planName: planName || "Growth Suite Plan",
+        temporaryPasscode: temporaryPasscode || undefined,
+        planName: planName || "DirectStay SaaS Plan",
       });
 
       const result = await dispatchEmailNotification({
@@ -6962,6 +7409,333 @@ async function startServer() {
         smtpUser: cfg.smtpUser,
         result: testResult,
       });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // #8. Guest Check-In Welcome & WiFi Access Email
+  app.post("/api/email/checkin-welcome", async (req, res) => {
+    try {
+      const {
+        hotelId,
+        hotelName,
+        hotelPhone,
+        hotelAddress,
+        guestName,
+        roomNumber,
+        roomType,
+        checkInDate,
+        checkOutDate,
+        checkOutTime,
+        wifiName,
+        wifiPassword,
+        roomServiceExt,
+        recipientEmail,
+        bookingId,
+        forceResend,
+      } = req.body || {};
+      const cleanEmail = String(recipientEmail || "").trim();
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+        return res.status(400).json({ success: false, error: "Valid recipient email is required" });
+      }
+      const emailPayload = getGuestCheckInWelcomeEmail({
+        hotelName: hotelName || "DirectStay Partner Hotel",
+        hotelPhone,
+        hotelAddress,
+        guestName: guestName || "Valued Guest",
+        roomNumber: String(roomNumber || "Assigned"),
+        roomType,
+        checkInDate: checkInDate || new Date().toISOString().slice(0, 10),
+        checkOutDate,
+        checkOutTime,
+        wifiName,
+        wifiPassword,
+        roomServiceExt,
+      });
+      const result = await dispatchEmailNotification({
+        hotelId,
+        bookingId,
+        guestName,
+        roomNumber: String(roomNumber || ""),
+        eventType: "checkin_welcome",
+        recipientEmail: cleanEmail,
+        subject: emailPayload.subject,
+        textBody: emailPayload.text,
+        htmlBody: emailPayload.html,
+        dedupeKey: `checkin-welcome:${hotelId || "global"}:${bookingId || roomNumber}:${cleanEmail}`,
+        forceResend: Boolean(forceResend),
+      });
+      return res.json({ success: true, delivered: result.delivered, result });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // #9. Guest Checkout Thank You & Review Request Email
+  app.post("/api/email/checkout-thankyou", async (req, res) => {
+    try {
+      const {
+        hotelId,
+        hotelName,
+        hotelPhone,
+        hotelAddress,
+        guestName,
+        roomNumber,
+        checkInDate,
+        checkOutDate,
+        invoiceNumber,
+        totalAmount,
+        reviewUrl,
+        recipientEmail,
+        bookingId,
+        forceResend,
+      } = req.body || {};
+      const cleanEmail = String(recipientEmail || "").trim();
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+        return res.status(400).json({ success: false, error: "Valid recipient email is required" });
+      }
+      const emailPayload = getGuestCheckoutThankYouEmail({
+        hotelName: hotelName || "DirectStay Partner Hotel",
+        hotelPhone,
+        hotelAddress,
+        guestName: guestName || "Valued Guest",
+        roomNumber: String(roomNumber || ""),
+        checkInDate: checkInDate || "",
+        checkOutDate: checkOutDate || new Date().toISOString().slice(0, 10),
+        invoiceNumber,
+        totalAmount: totalAmount !== undefined ? Number(totalAmount) : undefined,
+        reviewUrl,
+      });
+      const result = await dispatchEmailNotification({
+        hotelId,
+        bookingId,
+        guestName,
+        eventType: "checkout_thankyou",
+        recipientEmail: cleanEmail,
+        subject: emailPayload.subject,
+        textBody: emailPayload.text,
+        htmlBody: emailPayload.html,
+        dedupeKey: `checkout-thanks:${hotelId || "global"}:${invoiceNumber || bookingId}:${cleanEmail}`,
+        forceResend: Boolean(forceResend),
+      });
+      return res.json({ success: true, delivered: result.delivered, result });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // #10. New Staff Login Credentials Email
+  app.post("/api/email/staff-credentials", async (req, res) => {
+    try {
+      const {
+        hotelId,
+        hotelName,
+        staffName,
+        role,
+        department,
+        shift,
+        joiningDate,
+        loginUrl,
+        username,
+        password,
+        recipientEmail,
+        forceResend,
+      } = req.body || {};
+      const cleanEmail = String(recipientEmail || "").trim();
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+        return res.status(400).json({ success: false, error: "Valid staff email is required" });
+      }
+      const emailPayload = getStaffLoginCredentialsEmail({
+        hotelName: hotelName || "DirectStay Partner Hotel",
+        staffName: staffName || "Team Member",
+        role: role || "Staff",
+        department,
+        shift,
+        joiningDate,
+        loginUrl: loginUrl || "https://directstay.online/admin",
+        username: username || cleanEmail,
+        password: password || "Staff@123",
+      });
+      const result = await dispatchEmailNotification({
+        hotelId,
+        eventType: "staff_credentials",
+        recipientEmail: cleanEmail,
+        subject: emailPayload.subject,
+        textBody: emailPayload.text,
+        htmlBody: emailPayload.html,
+        dedupeKey: `staff-creds:${hotelId || "global"}:${username}:${cleanEmail}`,
+        forceResend: forceResend !== false,
+      });
+      return res.json({ success: true, delivered: result.delivered, result });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // #11. Staff Monthly Salary Payslip Email
+  app.post("/api/email/salary-payslip", async (req, res) => {
+    try {
+      const {
+        hotelId,
+        hotelName,
+        staffName,
+        role,
+        month,
+        baseSalary,
+        allowances,
+        deductions,
+        netAmount,
+        paymentMethod,
+        paidDate,
+        recipientEmail,
+        forceResend,
+      } = req.body || {};
+      const cleanEmail = String(recipientEmail || "").trim();
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+        return res.status(400).json({ success: false, error: "Valid staff email is required" });
+      }
+      const emailPayload = getStaffSalaryPayslipEmail({
+        hotelName: hotelName || "DirectStay Partner Hotel",
+        staffName: staffName || "Team Member",
+        role: role || "Staff",
+        month: month || new Date().toISOString().slice(0, 7),
+        baseSalary: baseSalary !== undefined ? Number(baseSalary) : undefined,
+        allowances: allowances !== undefined ? Number(allowances) : undefined,
+        deductions: deductions !== undefined ? Number(deductions) : undefined,
+        netAmount: Number(netAmount || 0),
+        paymentMethod: paymentMethod || "UPI",
+        paidDate,
+      });
+      const result = await dispatchEmailNotification({
+        hotelId,
+        eventType: "salary_payslip",
+        recipientEmail: cleanEmail,
+        subject: emailPayload.subject,
+        textBody: emailPayload.text,
+        htmlBody: emailPayload.html,
+        dedupeKey: `payslip:${hotelId || "global"}:${staffName}:${month}:${cleanEmail}`,
+        forceResend: Boolean(forceResend),
+      });
+      return res.json({ success: true, delivered: result.delivered, result });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // #12. Daily Night Audit / Shift Closing Summary Email (To Hotel Owner / GM)
+  app.post("/api/email/night-audit", async (req, res) => {
+    try {
+      const {
+        hotelId,
+        hotelName,
+        date,
+        closedBy,
+        occupancyPct,
+        occupiedRooms,
+        totalRooms,
+        openingCash,
+        roomCashIn,
+        posCashIn,
+        cashExpensesOut,
+        expectedClosing,
+        physicalCounted,
+        discrepancy,
+        upiCollected,
+        cardCollected,
+        pendingDues,
+        status,
+        recipientEmail,
+        forceResend,
+      } = req.body || {};
+      const cleanEmail = String(recipientEmail || "").trim();
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+        return res.status(400).json({ success: false, error: "Valid Hotel Owner email is required" });
+      }
+      const emailPayload = getDailyNightAuditSummaryEmail({
+        hotelName: hotelName || "DirectStay Partner Hotel",
+        date: date || new Date().toISOString().slice(0, 10),
+        closedBy: closedBy || "Front Desk",
+        occupancyPct: occupancyPct !== undefined ? Number(occupancyPct) : undefined,
+        occupiedRooms: occupiedRooms !== undefined ? Number(occupiedRooms) : undefined,
+        totalRooms: totalRooms !== undefined ? Number(totalRooms) : undefined,
+        openingCash: Number(openingCash || 0),
+        roomCashIn: Number(roomCashIn || 0),
+        posCashIn: Number(posCashIn || 0),
+        cashExpensesOut: Number(cashExpensesOut || 0),
+        expectedClosing: Number(expectedClosing || 0),
+        physicalCounted: Number(physicalCounted || 0),
+        discrepancy: Number(discrepancy || 0),
+        upiCollected: upiCollected !== undefined ? Number(upiCollected) : undefined,
+        cardCollected: cardCollected !== undefined ? Number(cardCollected) : undefined,
+        pendingDues: pendingDues !== undefined ? Number(pendingDues) : undefined,
+        status: status || "Balanced",
+      });
+      const result = await dispatchEmailNotification({
+        hotelId,
+        eventType: "daily_night_audit",
+        recipientEmail: cleanEmail,
+        subject: emailPayload.subject,
+        textBody: emailPayload.text,
+        htmlBody: emailPayload.html,
+        dedupeKey: `night-audit:${hotelId || "global"}:${date}:${cleanEmail}:${Date.now()}`,
+        forceResend: forceResend !== false,
+      });
+      return res.json({ success: true, delivered: result.delivered, result });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // #13. SaaS Renewal Payment Receipt Email (To Hotel Owner)
+  app.post("/api/email/renewal-receipt", async (req, res) => {
+    try {
+      const {
+        hotelId,
+        hotelName,
+        ownerName,
+        invoiceNumber,
+        packageName,
+        validFrom,
+        validUntil,
+        baseAmount,
+        cgstAmount,
+        sgstAmount,
+        totalAmount,
+        paymentMethod,
+        transactionReference,
+        recipientEmail,
+        forceResend,
+      } = req.body || {};
+      const cleanEmail = String(recipientEmail || "").trim();
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+        return res.status(400).json({ success: false, error: "Valid Hotel Owner email is required" });
+      }
+      const emailPayload = getSaaSRenewalReceiptEmail({
+        hotelName: hotelName || "DirectStay Partner Hotel",
+        ownerName: ownerName || "Hotel Owner",
+        invoiceNumber: invoiceNumber || `DS-INV-${Date.now()}`,
+        packageName: packageName || "DirectStay SaaS Plan",
+        validFrom: validFrom || new Date().toISOString().slice(0, 10),
+        validUntil: validUntil || "",
+        baseAmount: Number(baseAmount || 0),
+        cgstAmount: Number(cgstAmount || 0),
+        sgstAmount: Number(sgstAmount || 0),
+        totalAmount: Number(totalAmount || 0),
+        paymentMethod: paymentMethod || "UPI",
+        transactionReference: transactionReference || "VERIFIED",
+      });
+      const result = await dispatchEmailNotification({
+        hotelId,
+        eventType: "saas_renewal_receipt",
+        recipientEmail: cleanEmail,
+        subject: emailPayload.subject,
+        textBody: emailPayload.text,
+        htmlBody: emailPayload.html,
+        dedupeKey: `saas-receipt:${invoiceNumber}:${cleanEmail}`,
+        forceResend: Boolean(forceResend),
+      });
+      return res.json({ success: true, delivered: result.delivered, result });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message });
     }
@@ -12577,6 +13351,70 @@ An error occurred while connecting to the Gemini engines: *"${err.message}"*.
     .then((db) => db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any }))
     .then(() => console.log("Pre-warmed in-memory PMS state cache from MongoDB Atlas."))
     .catch((err) => console.warn("Initial pre-warm warning:", err?.message || err));
+
+  // Automated Daily Trial Expiry Warning (#4) & Subscription Expired (#5) Email Checker (Strictly Read-Only, Production Only)
+  const runScheduledSubscriptionEmailAlerts = async () => {
+    if (process.env.PMS_LOCAL_READONLY_SANDBOX === "true") return;
+    if (process.env.NODE_ENV !== "production" && process.env.ENABLE_AUTO_SUBSCRIPTION_EMAILS !== "true") return;
+    if (!getEmailProviderConfig().configured) return;
+    try {
+      const db = await getMongoDatabase();
+      const doc = await db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any });
+      const hotelsList: any[] = Array.isArray(doc?.data?.hotels) ? doc!.data.hotels : [];
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const todayMs = new Date(`${todayIso}T00:00:00Z`).getTime();
+
+      for (const h of hotelsList) {
+        if (!h || !h.id) continue;
+        const email = String(h.emailAddress || h.email || "").trim();
+        if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) || isReservedSafeTestEmail(email)) continue;
+        const endStr = String(h.subscriptionEndDate || "").slice(0, 10);
+        if (!endStr) continue;
+        const endMs = new Date(`${endStr}T00:00:00Z`).getTime();
+        if (!Number.isFinite(endMs)) continue;
+        const daysLeft = Math.ceil((endMs - todayMs) / 86_400_000);
+        const plan = String(h.subscriptionPlan || "Trial");
+        const status = String(h.subscriptionStatus || "Active");
+
+        if (plan === "Trial" && daysLeft >= 0 && daysLeft <= 3) {
+          const payload = getTrialExpiryWarningEmail({
+            name: String(h.name || "DirectStay Hotel"),
+            ownerName: String(h.ownerName || "Hotel Owner"),
+            daysRemaining: daysLeft,
+            renewalUrl: "https://directstay.online/hotelowner/subscription",
+          });
+          await dispatchEmailNotification({
+            hotelId: h.id,
+            eventType: "trial_warning_auto",
+            recipientEmail: email,
+            subject: payload.subject,
+            textBody: payload.text,
+            htmlBody: payload.html,
+            dedupeKey: `auto-trial-warn:${h.id}:${todayIso}`,
+          });
+        } else if (daysLeft < 0 || status === "Expired") {
+          const payload = getSubscriptionExpiredEmail({
+            name: String(h.name || "DirectStay Hotel"),
+            ownerName: String(h.ownerName || "Hotel Owner"),
+            renewalUrl: "https://directstay.online/hotelowner/subscription",
+          });
+          await dispatchEmailNotification({
+            hotelId: h.id,
+            eventType: "subscription_expired_auto",
+            recipientEmail: email,
+            subject: payload.subject,
+            textBody: payload.text,
+            htmlBody: payload.html,
+            dedupeKey: `auto-sub-expired:${h.id}:${todayIso}`,
+          });
+        }
+      }
+    } catch (err: any) {
+      console.warn("[Auto Subscription Emails] Check warning:", err?.message || err);
+    }
+  };
+  setTimeout(() => void runScheduledSubscriptionEmailAlerts(), 45_000);
+  setInterval(() => void runScheduledSubscriptionEmailAlerts(), 6 * 60 * 60 * 1000);
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
