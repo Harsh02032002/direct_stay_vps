@@ -524,13 +524,13 @@ export function computeDailyCollectionSheet(input: DailyCollectionReportInput) {
 
     const addPaymentRecord = (modeRaw: string, amtRaw: number, payDateRaw?: string) => {
       const amt = r2(Number(amtRaw) || 0);
-      if (amt <= 0) return;
+      if (amt === 0) return;
       const pYmd = toLocalYmd(payDateRaw || '') || fallbackPayDate;
-      // Cumulative stay payment includes any payment made on or before selectedDate
+      // Cumulative stay payment includes any payment (or explicit refund) made on or before selectedDate
       if (!pYmd || pYmd <= selectedDate) {
         cumulativeRoomPaid = r2(cumulativeRoomPaid + amt);
       }
-      // Daily collection inflow ONLY counts payments actually received on selectedDate
+      // Daily collection inflow/refund ONLY counts transactions actually recorded on selectedDate
       if (pYmd && pYmd !== selectedDate) return;
       const bucket = normalizeModeBucket(modeRaw);
       if (bucket === 'cash') cashPay = r2(cashPay + amt);
@@ -984,7 +984,7 @@ export function computeAuthoritativeOpeningCash(params: {
 
   const recordRolledCash = (idRaw: any, modeRaw: any, amtRaw: any, dateRaw: any) => {
     const amt = r2(Number(amtRaw) || 0);
-    if (amt <= 0) return;
+    if (amt === 0) return;
     if (!isCashModeStr(String(modeRaw || ''))) return;
     const ymd = toLocalYmd(String(dateRaw || ''));
     if (!inRollWindow(ymd)) return;

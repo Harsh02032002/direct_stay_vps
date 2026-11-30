@@ -270,8 +270,29 @@ export function computeFinanceHubBillingSummary(params: {
       return;
     }
 
-    // No active primary/stay invoice yet -> BookingRecord live folio already includes stay + room-billed POS
-    stayActiveInvoices.forEach((inv) => handledInvoiceIds.add(inv.id));
+    // No active primary/stay invoice yet -> BookingRecord live folio covers room + uninvoiced services.
+    // If an active separate food-only invoice (e.g. INV/2/2026-27-F) already billed & settled food
+    // that was excluded from the reopened Room Folio, include that food invoice once here.
+    const bookingHasFoodInServices =
+      Array.isArray(b.otherServices) &&
+      b.otherServices.some(
+        (sv) =>
+          sv &&
+          (sv.serviceType === 'POS_FOOD' ||
+            String(sv.serviceType || '').toLowerCase().includes('food') ||
+            String(sv.serviceType || '').toLowerCase().includes('room service'))
+      );
+
+    stayActiveInvoices.forEach((inv) => {
+      handledInvoiceIds.add(inv.id);
+      if (isFoodOnlyFinanceHubInvoice(inv) && !bookingHasFoodInServices) {
+        const parts = resolveInvoiceBillingParts(inv);
+        roomAddOnsPreTax = r2(roomAddOnsPreTax + parts.preTaxTotal);
+        outputTaxable = r2(outputTaxable + parts.taxableBase);
+        outputCgst = r2(outputCgst + parts.cgst);
+        outputSgst = r2(outputSgst + parts.sgst);
+      }
+    });
 
     const rm = Number(b.roomSubtotal) || 0;
     const srv = Number(b.otherServicesTotal) || 0;

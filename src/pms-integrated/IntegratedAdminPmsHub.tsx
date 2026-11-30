@@ -106,6 +106,7 @@ import {
   allocateInvoiceNumber,
   buildInvoiceRecord,
   buildStayBill,
+  formatIstTime12h,
   isActiveInvoice,
   isSeparateFoodOnlyInvoiceRecord,
   reconcileScopedStayInvoice,
@@ -115,6 +116,10 @@ import {
   ROOM_ONLY_CHARGE_KINDS,
   toGrcPrintData,
 } from '../utils/stayBilling';
+import {
+  getSettledFoodInvoiceSummaryForStay,
+  isFoodSettlementPayment,
+} from '../utils/undoCheckoutLifecycle';
 import { extractDetailedFoodLinesForStay } from '../utils/pdfDownload';
 import { renderGrcHtml } from '../utils/printTemplates';
 import { openPrintWindow } from '../utils/printDocument';
@@ -1648,6 +1653,12 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
             c.guestName === b.customerName)
       );
 
+      const settledFoodForMapped = getSettledFoodInvoiceSummaryForStay(appInvoices, [
+        b.id,
+        b.bookingNo,
+        linkedCheckin?.id,
+      ]);
+
       const { folio, bill } = buildStayBill({
         booking: rawAppBkg || b,
         checkin: linkedCheckin || null,
@@ -1656,6 +1667,14 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         waterBottles: appWaterBottles,
         rooms: appRooms,
         settings: billSettings,
+        ...(settledFoodForMapped.hasSettledFoodInvoice
+          ? {
+              excludeFoodOrderNumbers: settledFoodForMapped.billedPosOrderNumbers,
+              excludeAllPriorFood: settledFoodForMapped.billedPosOrderNumbers.length === 0,
+              excludeFoodSettlementPayments: true,
+              excludePaymentIds: settledFoodForMapped.settledFoodPaymentIds,
+            }
+          : {}),
       });
 
       const roomStayKinds = new Set<string>([
@@ -3348,6 +3367,12 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         c.id === targetBkg.bookingNo
     );
 
+    const settledFoodForCo = getSettledFoodInvoiceSummaryForStay(appInvoices, [
+      targetBkg.id,
+      targetBkg.bookingNo,
+      linkedCheckin?.id,
+    ]);
+
     const { folio, bill } = buildStayBill({
       booking: rawAppBkg || targetBkg,
       checkin: linkedCheckin || null,
@@ -3363,6 +3388,14 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       additionalPayments,
       gstEnabledOverride: effectiveGstEnabled,
       discountOverride: payload.updatedDiscount,
+      ...(settledFoodForCo.hasSettledFoodInvoice
+        ? {
+            excludeFoodOrderNumbers: settledFoodForCo.billedPosOrderNumbers,
+            excludeAllPriorFood: settledFoodForCo.billedPosOrderNumbers.length === 0,
+            excludeFoodSettlementPayments: true,
+            excludePaymentIds: settledFoodForCo.settledFoodPaymentIds,
+          }
+        : {}),
     });
 
     const roomSubtotal = r2(
@@ -3512,8 +3545,19 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
     );
 
     if (onUpdateInvoices) {
+      const nowCoIso = new Date().toISOString();
+      const coTimeLabel = formatIstTime12h(nowCoIso);
+      const coArrTime = String((linkedCheckin as any)?.arrivalTime || targetBkg.checkInTime || '').trim();
+      const settledFoodPayIds = new Set(settledFoodForCo.settledFoodPaymentIds || []);
+      const isRoomOnlyPostFood = Boolean(settledFoodForCo.hasSettledFoodInvoice && bill.legacy.foodCharges <= 0);
       const checkoutPaymentHistory = (updatedBooking.payments || [])
-        .filter((p) => p && Number(p.amount) > 0)
+        .filter((p) => {
+          if (!p || Number(p.amount) === 0) return false;
+          if (isRoomOnlyPostFood && (settledFoodPayIds.has(String(p.id || '')) || isFoodSettlementPayment(p))) {
+            return false;
+          }
+          return true;
+        })
         .map((p) => ({
           id: p.id,
           amount: r2(p.amount),
@@ -3542,17 +3586,27 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         paymentMethod: effectivePayMethod,
         isSeparateInvoice: false,
         invoiceScope:
-          updatedOtherServicesTotal > 0 ? 'Booking + Other Services' : 'Only Booking',
+          isRoomOnlyPostFood
+            ? ('room_only' as any)
+            : updatedOtherServicesTotal > 0
+            ? 'Booking + Other Services'
+            : 'Only Booking',
         dateCreated: existingPrimaryInv?.createdAt || todayStr,
         invoiceStatus: 'Finalized',
         extra: {
           bookingNo: updatedBooking.bookingNo,
           isFinalInvoice: true,
+          ...(coArrTime ? { arrivalTime: coArrTime } : {}),
+          ...(coTimeLabel ? { departureTime: coTimeLabel, checkOutTime: coTimeLabel } : {}),
+          checkedOutDateTime: nowCoIso,
+          ...(targetBkg.checkOutDate && targetBkg.checkOutDate !== updatedBooking.checkOutDate
+            ? { plannedCheckOutDate: targetBkg.checkOutDate, isEarlyCheckOut: true }
+            : {}),
           ...(updatedBooking.nationality ? { nationality: updatedBooking.nationality } : {}),
           ...(updatedBooking.comingFrom ? { comingFrom: updatedBooking.comingFrom } : {}),
           ...(updatedBooking.goingTo ? { goingTo: updatedBooking.goingTo } : {}),
           ...(updatedBooking.tourNo || updatedBooking.voucherNumber ? { tourNo: updatedBooking.tourNo || updatedBooking.voucherNumber, voucherNumber: updatedBooking.voucherNumber || updatedBooking.tourNo } : {}),
-          isFoodRoomSplitSettled: Boolean(payload.isFoodRoomSplitSettled),
+          isFoodRoomSplitSettled: Boolean(payload.isFoodRoomSplitSettled || isRoomOnlyPostFood),
           ...(checkoutPaymentHistory.length > 0 ? { paymentHistory: checkoutPaymentHistory } : {}),
         },
       }) as Invoice;
@@ -6966,6 +7020,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         hotelId={(hotelSettings as any)?.id}
         paymentModes={(hotelSettings as any)?.paymentModes}
         existingInvoice={findPrimaryInvoiceForBooking(checkoutClearanceBooking) || null}
+        allInvoices={invoices}
         billSettings={billSettings}
         rawBooking={
           checkoutClearanceBooking

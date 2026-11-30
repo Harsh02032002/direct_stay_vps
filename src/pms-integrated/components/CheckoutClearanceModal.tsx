@@ -25,7 +25,8 @@ import {
   normalizeBillSettings,
   r2,
 } from '../../utils/billCalculator';
-import { buildStayBill } from '../../utils/stayBilling';
+import { buildStayBill, isActiveInvoice, isSeparateFoodOnlyInvoiceRecord } from '../../utils/stayBilling';
+import { getSettledFoodInvoiceSummaryForStay } from '../../utils/undoCheckoutLifecycle';
 import { extractDetailedFoodLinesForStay } from '../../utils/pdfDownload';
 import {
   useHotelPaymentModes,
@@ -45,6 +46,7 @@ interface CheckoutClearanceModalProps {
   hotelId?: string;
   paymentModes?: any[];
   existingInvoice?: InvoiceRecord | null;
+  allInvoices?: InvoiceRecord[];
   billSettings?: BillSettings;
   rawBooking?: Record<string, any> | null;
   rawCheckin?: Record<string, any> | null;
@@ -96,6 +98,7 @@ export default function CheckoutClearanceModal({
   hotelId,
   paymentModes,
   existingInvoice,
+  allInvoices = [],
   billSettings,
   rawBooking,
   rawCheckin,
@@ -174,7 +177,16 @@ export default function CheckoutClearanceModal({
   const settings = billSettings || normalizeBillSettings(taxSettings);
   const configuredRoomGst = settings.roomGstRate;
 
-  const isGstLockedByExistingInvoice = Boolean(existingInvoice && !existingInvoice.id.startsWith('FOLIO-'));
+  const isGstLockedByExistingInvoice = Boolean(
+    existingInvoice &&
+      !existingInvoice.id.startsWith('FOLIO-') &&
+      isActiveInvoice(existingInvoice) &&
+      !isSeparateFoodOnlyInvoiceRecord(existingInvoice)
+  );
+  const settledFood = useMemo(
+    () => getSettledFoodInvoiceSummaryForStay(allInvoices, [booking.id, booking.bookingNo]),
+    [allInvoices, booking.id, booking.bookingNo]
+  );
   const existingInvHasGst = existingInvoice
     ? existingInvoice.isWithoutGst === true
       ? false
@@ -215,6 +227,7 @@ export default function CheckoutClearanceModal({
   >([]);
 
   const [refundAmount, setRefundAmount] = useState<number>(0);
+  const [confirmExplicitRefund, setConfirmExplicitRefund] = useState<boolean>(false);
   const [allowCreditCheckout, setAllowCreditCheckout] = useState<boolean>(false);
   const [splitFoodRoomBill, setSplitFoodRoomBill] = useState<boolean>(false);
   // Independent Settlement state for Split Room Bill & Split Food Bill (each supports Hybrid / Split Payment!)
@@ -290,6 +303,14 @@ export default function CheckoutClearanceModal({
         additionalCharges: additionalBillCharges,
         gstEnabledOverride: isGstEnabled,
         discountOverride: discount,
+        ...(settledFood.hasSettledFoodInvoice
+          ? {
+              excludeFoodOrderNumbers: settledFood.billedPosOrderNumbers,
+              excludeAllPriorFood: settledFood.billedPosOrderNumbers.length === 0,
+              excludeFoodSettlementPayments: true,
+              excludePaymentIds: settledFood.settledFoodPaymentIds,
+            }
+          : {}),
       }),
     [
       rawBooking,
@@ -304,6 +325,7 @@ export default function CheckoutClearanceModal({
       isGstEnabled,
       isInclusiveGst,
       discount,
+      settledFood,
     ]
   );
 
@@ -369,8 +391,8 @@ export default function CheckoutClearanceModal({
       );
       setCoMarkPaid(currentEntered >= r2(netOutstanding));
     }
-    setRefundAmount(refundableExcess);
-  }, [netOutstanding, refundableExcess, isSplitPayment, coMarkPaid, payInputsTouched, extraSplitSum]);
+    setRefundAmount(confirmExplicitRefund ? refundableExcess : 0);
+  }, [netOutstanding, refundableExcess, isSplitPayment, coMarkPaid, payInputsTouched, extraSplitSum, confirmExplicitRefund]);
 
   const handleAddCharge = (
     descOverride?: string,
@@ -1481,20 +1503,41 @@ export default function CheckoutClearanceModal({
               )}
             </div>
 
+            {settledFood.hasSettledFoodInvoice && (
+              <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl text-[11px] text-emerald-900 font-semibold flex items-center justify-between gap-2">
+                <span>
+                  ✓ Separate Food Invoice ({settledFood.invoiceNumbers.join(', ')}) already finalized &amp; paid ({formatINRDecimal(settledFood.settledFoodPaid)}) — excluded from re-billing here.
+                </span>
+              </div>
+            )}
+
             {refundableExcess > 0 ? (
-              <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-xl flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <RotateCcw className="w-4 h-4 text-indigo-700" />
-                  <div>
-                    <div className="font-bold text-indigo-950">Authorized Guest Refund Required</div>
-                    <div className="text-[11px] text-indigo-700">
-                      Guest paid {formatINRDecimal(alreadyPaid)} advance against {formatINRDecimal(grandTotal)} final bill.
+              <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-xl space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <RotateCcw className="w-4 h-4 text-indigo-700" />
+                    <div>
+                      <div className="font-bold text-indigo-950">Excess Retained Payment / Guest Credit</div>
+                      <div className="text-[11px] text-indigo-700">
+                        Guest has {formatINRDecimal(alreadyPaid)} retained payment against {formatINRDecimal(grandTotal)} final bill (excess: {formatINRDecimal(refundableExcess)}).
+                      </div>
                     </div>
                   </div>
+                  <div className="font-mono font-extrabold text-sm text-indigo-900">
+                    Excess: {formatINRDecimal(refundableExcess)}
+                  </div>
                 </div>
-                <div className="font-mono font-extrabold text-sm text-indigo-900">
-                  Refund: {formatINRDecimal(refundAmount)}
-                </div>
+                <label className="flex items-center gap-2 text-[11px] font-bold text-indigo-950 cursor-pointer pt-1 border-t border-indigo-200">
+                  <input
+                    type="checkbox"
+                    checked={confirmExplicitRefund}
+                    onChange={(e) => setConfirmExplicitRefund(e.target.checked)}
+                    className="w-4 h-4 accent-indigo-700"
+                  />
+                  <span>
+                    Issue Explicit Refund Now ({formatINRDecimal(refundableExcess)}) — leave unchecked to retain excess as guest credit without recording a cash/UPI outflow
+                  </span>
+                </label>
               </div>
             ) : netOutstanding === 0 ? (
               <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 font-bold flex items-center gap-2">

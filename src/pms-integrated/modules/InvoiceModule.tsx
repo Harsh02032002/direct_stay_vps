@@ -34,6 +34,7 @@ import {
   reconcileScopedStayInvoice,
   resolveInvoiceScope,
 } from '../../utils/stayBilling';
+import { getSettledFoodInvoiceSummaryForStay } from '../../utils/undoCheckoutLifecycle';
 import {
   invoiceRecordToPrintHtml,
   extractDetailedFoodLinesForStay,
@@ -293,6 +294,11 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
         const linkedChk = appCheckins.find(
           (c) => c.id === b.id || c.bookingId === b.id || c.id === b.bookingNo
         );
+        const settledFood = getSettledFoodInvoiceSummaryForStay(invoices, [
+          b.id,
+          b.bookingNo,
+          linkedChk?.id,
+        ]);
         const { folio, bill } = buildStayBill({
           booking: rawBkg || b,
           checkin: linkedChk || null,
@@ -301,6 +307,14 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
           waterBottles,
           rooms,
           settings,
+          ...(settledFood.hasSettledFoodInvoice
+            ? {
+                excludeFoodOrderNumbers: settledFood.billedPosOrderNumbers,
+                excludeAllPriorFood: settledFood.billedPosOrderNumbers.length === 0,
+                excludeFoodSettlementPayments: true,
+                excludePaymentIds: settledFood.settledFoodPaymentIds,
+              }
+            : {}),
         });
         const roomTotal = r2(
           bill.legacy.roomCharges +

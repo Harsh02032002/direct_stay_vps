@@ -16,6 +16,7 @@ import {
   AuditLog,
   UserRole,
 } from '../types';
+import { isFoodSettlementPayment } from './undoCheckoutLifecycle';
 
 export type PaymentMethodBucket = 'Cash' | 'UPI' | 'Card' | 'Bank Transfer' | 'Cheque' | 'Petty Cash' | 'Other';
 
@@ -358,6 +359,7 @@ export function computeHotelFinancialSummary(input: ComputeFinanceInput): HotelF
 
   // Track which bookings/check-ins already have finalized invoices to prevent double-counting
   const invoicedBookingIds = new Set<string>();
+  const foodSettledBookingIds = new Set<string>();
   const invoicedRoomNumbersWithFood = new Set<string>();
 
   let roomRevenue = 0;
@@ -425,6 +427,10 @@ export function computeHotelFinancialSummary(input: ComputeFinanceInput): HotelF
       if (inv.bookingId) invoicedBookingIds.add(inv.bookingId);
       if (inv.checkInId) invoicedBookingIds.add(inv.checkInId);
       if ((inv as any).checkinId) invoicedBookingIds.add((inv as any).checkinId);
+    } else if (Number(inv.paidAmount ?? inv.amountPaid ?? 0) > 0 || inv.isPaid || inv.paymentStatus === 'Paid') {
+      if (inv.bookingId) foodSettledBookingIds.add(inv.bookingId);
+      if (inv.checkInId) foodSettledBookingIds.add(inv.checkInId);
+      if ((inv as any).checkinId) foodSettledBookingIds.add((inv as any).checkinId);
     }
     if ((inv.foodCharges || 0) > 0 && inv.roomNumber) {
       invoicedRoomNumbersWithFood.add(`${inv.roomNumber}::${inv.bookingId || ''}`);
@@ -731,13 +737,16 @@ export function computeHotelFinancialSummary(input: ComputeFinanceInput): HotelF
       }
     }
 
-    // If the check-in is NOT yet invoiced, handle advance deposits / check-in payments & in-house folio receivables
+    // If the check-in is NOT yet invoiced, handle advance deposits / retained checkout payments & explicit refunds
     if (!isAlreadyInvoiced) {
+      const stayHasPaidFoodInv =
+        foodSettledBookingIds.has(chk.id) ||
+        Boolean((chk as any).bookingId && foodSettledBookingIds.has((chk as any).bookingId));
       const structuredChkPayments = Array.isArray(chk.payments)
         ? chk.payments.filter(
             (p: any) =>
               p &&
-              Number(p.amount || 0) > 0 &&
+              Number(p.amount || 0) !== 0 &&
               !String(p.notes || '').toLowerCase().includes('marked as due')
           )
         : [];
@@ -747,12 +756,39 @@ export function computeHotelFinancialSummary(input: ComputeFinanceInput): HotelF
         structuredChkPayments.forEach((p: any, idx: number) => {
           const txId = String(p.id || '').trim();
           if (txId && seenInvoicePaymentTxIds.has(txId)) return;
+          // If an active separate food-only invoice (e.g. INV/2/2026-27-F) already counted its food payments
+          // in Section 1, do not double-count the mirrored food settlement rows from chk.payments[].
+          if (stayHasPaidFoodInv && isFoodSettlementPayment(p)) return;
           if (txId) seenInvoicePaymentTxIds.add(txId);
-          const amt = Math.max(0, Number(p.amount || 0));
-          if (amt <= 0) return;
+          const rawAmt = Number(p.amount || 0);
+          if (rawAmt === 0) return;
+          const mBucket = normalizePaymentMethod(p.paymentMethod || (p as any).method || chk.paymentMethod || 'Cash');
+          if (rawAmt < 0) {
+            const refAmt = Math.abs(rawAmt);
+            advAmt = Math.max(0, advAmt - refAmt);
+            addMethodOutflow(mBucket, refAmt);
+            transactions.push({
+              id: txId ? `TX-REF-${txId}` : `TX-REF-CHK-${chk.id}-${idx + 1}`,
+              hotelId,
+              date: String(p.date || p.dateTime || chk.checkInDate || new Date().toISOString()).slice(0, 10),
+              type: 'Expense Payment',
+              direction: 'Outflow',
+              category: 'Guest Refund',
+              partyName: `${chk.guestName} (Room ${chk.roomNumber})`,
+              referenceNo: chk.id,
+              sourceType: 'checkin_advance',
+              sourceId: chk.id,
+              amount: refAmt,
+              taxAmount: 0,
+              paymentMethod: mBucket,
+              status: 'Paid',
+              notes: p.notes || `Explicit guest refund`,
+            });
+            return;
+          }
+          const amt = rawAmt;
           advAmt += amt;
           advanceDepositsHeld += amt;
-          const mBucket = normalizePaymentMethod(p.paymentMethod || (p as any).method || chk.paymentMethod || 'Cash');
           addMethodInflow(mBucket, amt);
           transactions.push({
             id: txId ? `TX-CHK-${txId}` : `TX-ADV-CHK-${chk.id}-${idx + 1}`,

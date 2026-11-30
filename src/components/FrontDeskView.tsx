@@ -30,6 +30,11 @@ import {
   resolveConsistentInvoiceTotals,
   toGrcPrintData,
 } from '../utils/stayBilling';
+import {
+  getSettledFoodInvoiceSummaryForStay,
+  isFoodSettlementPayment,
+  mergeRetainedPaymentsOnUndoCheckout,
+} from '../utils/undoCheckoutLifecycle';
 import { defaultGrcTerms, renderGrcHtml } from '../utils/printTemplates';
 import { openPrintWindow } from '../utils/printDocument';
 import { invoiceRecordToPrintHtml, extractDetailedFoodLinesForStay } from '../utils/pdfDownload';
@@ -848,10 +853,16 @@ export default function FrontDeskView({
       inv =>
         isActiveInvoice(inv) &&
         !inv.isSeparateInvoice &&
+        !isSeparateFoodOnlyInvoiceRecord(inv) &&
         (inv.bookingId === guest.id ||
           inv.checkInId === guest.id ||
           (matchedBooking && inv.bookingId === matchedBooking.id))
     );
+    const settledFood = getSettledFoodInvoiceSummaryForStay(invoices, [
+      guest.id,
+      (guest as any).bookingId,
+      matchedBooking?.id,
+    ]);
 
     const guestDefaultGst =
       guest.isWithoutGst === true || (guest.gstRate !== undefined && Number(guest.gstRate) <= 0)
@@ -914,7 +925,7 @@ export default function FrontDeskView({
           : fallbackRate,
       payments: Array.isArray(guest.payments)
         ? guest.payments.filter(
-            p => p && Number(p.amount) > 0 && !String(p.notes || '').toLowerCase().includes('marked as due')
+            p => p && Number(p.amount) !== 0 && !String(p.notes || '').toLowerCase().includes('marked as due')
           )
         : undefined,
     };
@@ -958,6 +969,14 @@ export default function FrontDeskView({
       additionalPayments: extraPaymentsNow,
       gstEnabledOverride: gstEnabled,
       discountOverride: ovDiscount !== undefined ? Math.max(0, ovDiscount) : undefined,
+      ...(settledFood.hasSettledFoodInvoice
+        ? {
+            excludeFoodOrderNumbers: settledFood.billedPosOrderNumbers,
+            excludeAllPriorFood: settledFood.billedPosOrderNumbers.length === 0,
+            excludeFoodSettlementPayments: true,
+            excludePaymentIds: settledFood.settledFoodPaymentIds,
+          }
+        : {}),
     });
 
     const ovRoom = coOvNum(ov, 'room');
@@ -1119,6 +1138,8 @@ export default function FrontDeskView({
       grandTotal,
       alreadyPaid,
       balanceDue,
+      refundDue: finalBill.refundDue,
+      settledFood,
       bill: finalBill,
       charges: finalCharges,
       payments: finalPayments,
@@ -1669,15 +1690,33 @@ export default function FrontDeskView({
       } as Invoice);
 
     // Attach structured paymentHistory when multiple payment records exist so Finance / Reports credit each mode separately
-    // Also snapshot check-in/check-out times onto finalized invoices so Undo Checkout never mutates historical snapshots
+    // Also snapshot check-in/check-out times onto finalized invoices so Undo Checkout never mutates historical snapshots.
+    // When a separate food invoice (e.g. INV/2/2026-27-F) was already finalized & paid, keep its food payments
+    // separate from this Room Invoice's paymentHistory so room & food ledgers reconcile 1:1.
+    const roomOnlySettledFoodFlag = Boolean(calc.settledFood?.hasSettledFoodInvoice && calc.foodSum <= 0);
+    const settledFoodPayIdSet = new Set(calc.settledFood?.settledFoodPaymentIds || []);
+    const invoiceRelevantPayments = nextPayments.filter((p) => {
+      if (!p || Number(p.amount) === 0) return false;
+      if (roomOnlySettledFoodFlag && (settledFoodPayIdSet.has(String(p.id || '')) || isFoodSettlementPayment(p))) {
+        return false;
+      }
+      return true;
+    });
     const finalInvoice: Invoice = {
       ...rawFinalInvoice,
       ...(snapshotScheduleExtra as any),
-      paymentMethod: resolvedSummaryMethod as any,
-      ...(nextPayments.length >= 1
+      ...(roomOnlySettledFoodFlag
         ? {
-            paymentHistory: nextPayments
-              .filter(p => p && Number(p.amount) > 0)
+            isFoodRoomSplitSettled: true,
+            invoiceScope: 'room_only' as any,
+            foodCharges: 0,
+          }
+        : {}),
+      paymentMethod: resolvedSummaryMethod as any,
+      ...(invoiceRelevantPayments.length >= 1
+        ? {
+            paymentHistory: invoiceRelevantPayments
+              .filter(p => p && Number(p.amount) !== 0)
               .map(p => {
                 const rawDt = String(p.dateTime || '').trim();
                 let localDate = todayStr;
@@ -2087,37 +2126,6 @@ export default function FrontDeskView({
       ...rest
     } = guest as any;
 
-    const restoredPayments: PaymentRecord[] = Array.isArray(snap?.guest?.payments)
-      ? snap.guest.payments
-      : (guest.payments || []).filter(p => !String((p as any).id || '').startsWith('PAY-CO-'));
-    const restoredExtraCharges: ExtraCharge[] = Array.isArray(snap?.guest?.extraCharges)
-      ? snap.guest.extraCharges
-      : (guest.extraCharges || []).filter(ec => !String(ec?.id || '').startsWith('EC-FINE-'));
-    const restoredDiscount =
-      snap?.guest?.discount !== undefined
-        ? Math.max(0, Number(snap.guest.discount) || 0)
-        : Math.max(0, Number(guest.discount ?? guest.discountAmount ?? 0) || 0);
-
-    // Recompute all scalar payment totals strictly from the restored payments[] array (prevents stale checkout UPI/Cash)
-    const positiveRestoredPayments = restoredPayments.filter(
-      p => p && Number(p.amount) > 0 && !String(p.notes || '').toLowerCase().includes('marked as due')
-    );
-    const restoredCashPaid = r2(
-      positiveRestoredPayments
-        .filter(p => String(p.paymentMethod || '').toLowerCase().includes('cash'))
-        .reduce((s, p) => s + (Number(p.amount) || 0), 0)
-    );
-    const restoredOnlinePaid = r2(
-      positiveRestoredPayments
-        .filter(p => !String(p.paymentMethod || '').toLowerCase().includes('cash'))
-        .reduce((s, p) => s + (Number(p.amount) || 0), 0)
-    );
-    const restoredAdvanceDeposit = r2(
-      positiveRestoredPayments
-        .filter(p => p.paymentType === 'Advance Deposit')
-        .reduce((s, p) => s + (Number(p.amount) || 0), 0)
-    );
-
     const matchedUndoBooking =
       bookings.find(
         b =>
@@ -2126,7 +2134,51 @@ export default function FrontDeskView({
           (snap?.booking?.id && b.id === snap.booking.id)
       ) || null;
 
-    // Recalculate authoritative pre-checkout bill totals from restored charges + payments via buildStayBill()
+    // P0 FINANCIAL RULE: Separate Invoice Reversal (Credit Note) from Cash/UPI Refunds!
+    // Undo Check-Out reverses the finalized Room Tax Invoice via CN/..., NOT the guest's cash/UPI payments.
+    // Preserve ALL actual collected payment transactions intact unless an explicit refund is recorded.
+    const restoredPayments: PaymentRecord[] = mergeRetainedPaymentsOnUndoCheckout({
+      guestPayments: guest.payments,
+      snapPayments: snap?.guest?.payments,
+      bookingPayments: (matchedUndoBooking as any)?.payments,
+    }) as PaymentRecord[];
+    const restoredExtraCharges: ExtraCharge[] = Array.isArray(snap?.guest?.extraCharges)
+      ? snap.guest.extraCharges
+      : (guest.extraCharges || []).filter(ec => !String(ec?.id || '').startsWith('EC-FINE-'));
+    const restoredDiscount =
+      snap?.guest?.discount !== undefined
+        ? Math.max(0, Number(snap.guest.discount) || 0)
+        : Math.max(0, Number(guest.discount ?? guest.discountAmount ?? 0) || 0);
+
+    // Recompute all scalar payment totals strictly from the retained payments[] array (preserving Cash & UPI receipts)
+    const activeRetainedPayments = restoredPayments.filter(
+      p => p && Number(p.amount) !== 0 && !String(p.notes || '').toLowerCase().includes('marked as due')
+    );
+    const restoredCashPaid = r2(
+      activeRetainedPayments
+        .filter(p => String(p.paymentMethod || '').toLowerCase().includes('cash'))
+        .reduce((s, p) => s + (Number(p.amount) || 0), 0)
+    );
+    const restoredOnlinePaid = r2(
+      activeRetainedPayments
+        .filter(p => !String(p.paymentMethod || '').toLowerCase().includes('cash'))
+        .reduce((s, p) => s + (Number(p.amount) || 0), 0)
+    );
+    const restoredAdvanceDeposit = r2(
+      activeRetainedPayments
+        .filter(p => p.paymentType === 'Advance Deposit')
+        .reduce((s, p) => s + (Number(p.amount) || 0), 0)
+    );
+    const totalRetainedCashAndOnline = r2(restoredCashPaid + restoredOnlinePaid);
+
+    // Exclude already-finalized & paid separate Food Invoice (e.g. INV/2/2026-27-F) from the reopened Room Folio balance
+    const undoSettledFood = getSettledFoodInvoiceSummaryForStay(invoices, [
+      guest.id,
+      (guest as any).bookingId,
+      matchedUndoBooking?.id,
+    ]);
+
+    // Recalculate authoritative reopened Room Folio totals from restored charges + retained room payments via buildStayBill()
     const restoredDraftCheckin: GuestCheckIn = {
       ...rest,
       checkOutDate: snap?.guest?.checkOutDate || rest.checkOutDate,
@@ -2136,7 +2188,7 @@ export default function FrontDeskView({
       extraCharges: restoredExtraCharges,
       discount: restoredDiscount,
       discountAmount: restoredDiscount,
-      advanceAmount: restoredAdvanceDeposit,
+      advanceAmount: restoredAdvanceDeposit > 0 ? restoredAdvanceDeposit : totalRetainedCashAndOnline,
       cashAmountPaid: restoredCashPaid,
       onlineAmountPaid: restoredOnlinePaid,
     } as GuestCheckIn;
@@ -2147,7 +2199,7 @@ export default function FrontDeskView({
         ? {
             ...matchedUndoBooking,
             payments: restoredPayments as any,
-            advanceAmount: restoredAdvanceDeposit,
+            advanceAmount: totalRetainedCashAndOnline,
           }
         : null,
       checkin: restoredDraftCheckin,
@@ -2156,12 +2208,21 @@ export default function FrontDeskView({
       rooms,
       settings: restoredBillSettings,
       discountOverride: restoredDiscount,
+      ...(undoSettledFood.hasSettledFoodInvoice
+        ? {
+            excludeFoodOrderNumbers: undoSettledFood.billedPosOrderNumbers,
+            excludeAllPriorFood: undoSettledFood.billedPosOrderNumbers.length === 0,
+            excludeFoodSettlementPayments: true,
+            excludePaymentIds: undoSettledFood.settledFoodPaymentIds,
+          }
+        : {}),
     });
 
     const restoredTotal = restoredStayBill.bill.grandTotal;
     const restoredGst = restoredStayBill.bill.totalTax;
     const restoredPaidSum = restoredStayBill.bill.receipts;
     const restoredPending = restoredStayBill.bill.balance;
+    const restoredRefundDue = restoredStayBill.bill.refundDue;
     const restoredPaymentStatus: Booking['paymentStatus'] =
       restoredTotal > 0 && restoredPending <= 0
         ? 'Fully Paid'
@@ -2175,6 +2236,7 @@ export default function FrontDeskView({
       finalAmount: restoredTotal,
       gstAmount: restoredGst,
       pendingAmount: restoredPending,
+      ...({ refundDue: restoredRefundDue } as any),
       checkoutUndoneAt: nowIso,
       checkoutUndoneBy: undoActor,
     } as GuestCheckIn;
@@ -2219,8 +2281,8 @@ export default function FrontDeskView({
             date: String((p as any).date || p.dateTime || undoDateStr).slice(0, 10),
             notes: p.notes,
           })),
-          advanceAmount: restoredPaidSum,
-          amountPaid: restoredPaidSum,
+          advanceAmount: totalRetainedCashAndOnline,
+          amountPaid: totalRetainedCashAndOnline,
           dueAmount: restoredPending,
           totalAmount: restoredTotal,
           paymentStatus: restoredPaymentStatus,
@@ -8239,7 +8301,9 @@ export default function FrontDeskView({
                 {(() => {
                   const existingStayInv = invoices.find(
                     inv =>
+                      isActiveInvoice(inv) &&
                       !inv.isSeparateInvoice &&
+                      !isSeparateFoodOnlyInvoiceRecord(inv) &&
                       (inv.bookingId === checkoutConfirmGuest.id || inv.checkInId === checkoutConfirmGuest.id)
                   );
                   return (
@@ -8776,6 +8840,17 @@ export default function FrontDeskView({
                       <span>Less: Advance / Already Paid:</span>
                       <span>-₹{effectiveAlreadyPaidPreview.toLocaleString('en-IN')}</span>
                     </div>
+                    {calc.settledFood?.hasSettledFoodInvoice && (
+                      <div className="px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] font-sans font-semibold text-emerald-900">
+                        ✓ Separate Food Invoice ({calc.settledFood.invoiceNumbers.join(', ')}) already finalized &amp; paid (₹{calc.settledFood.settledFoodPaid.toLocaleString('en-IN')}) — excluded from re-billing.
+                      </div>
+                    )}
+                    {calc.refundDue > 0 && (
+                      <div className="flex justify-between text-xs font-extrabold text-indigo-800 bg-indigo-50 border border-indigo-200 px-2.5 py-1.5 rounded-lg">
+                        <span>Excess Retained Payment (Guest Credit / Refundable):</span>
+                        <span>₹{calc.refundDue.toLocaleString('en-IN')}</span>
+                      </div>
+                    )}
                     <div className="flex justify-between text-xs font-bold border-t border-[#E6D9B3] pt-1.5 text-[#8B691E]">
                       <span>Outstanding Before Settlement:</span>
                       <span>₹{effectiveBalanceBeforeSettle.toLocaleString('en-IN')}</span>

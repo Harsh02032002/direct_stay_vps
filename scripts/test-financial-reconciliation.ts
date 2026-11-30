@@ -18,6 +18,10 @@ import {
 } from '../src/utils/stayBilling';
 import { renderInvoiceHtml } from '../src/utils/printTemplates';
 import { computeFinanceHubBillingSummary } from '../src/utils/financeHubBilling';
+import {
+  getSettledFoodInvoiceSummaryForStay,
+  mergeRetainedPaymentsOnUndoCheckout,
+} from '../src/utils/undoCheckoutLifecycle';
 
 // ---------------------------------------------------------------------------
 // Realistic fixture mirroring Booking GP-BKG-491033 (Room 101, Rahul Verma)
@@ -1075,4 +1079,235 @@ assert.equal(isSeparateFoodOnlyInvoiceRecord(hubActiveFoodInv), true, 'Mapped In
 assert.equal(isSeparateFoodOnlyInvoiceRecord(roomSplitWithHotel), false, 'Room invoice INV/1/2026-27 MUST NOT be classified as food-only');
 assert.equal(isSeparateFoodOnlyInvoiceRecord(rawReissuedRoomInv), false, 'Reissued room invoice INV/2/2026-27 MUST NOT be classified as food-only');
 
-console.log('✅ ALL REGRESSION TESTS PASSED (FIX #1–#6): Room Bill ₹19,925, Food Bill ₹378 (itemized qty=1), Combined ₹20,303, DCS = Finance Hub = ₹20,303, Reissued Sync ₹21,443.53, Historical Snapshot Immutability (10:36 PM preserved, zero 11:00 AM leak) & Post-Undo Room Folio isolation!');
+// ===========================================================================
+// TEST 7: P0 UNDO CHECKOUT & RE-CHECKOUT PAYMENT LIFECYCLE (TASK B)
+//   Before Undo: 5 payments totaling ₹20,303 (Cash ₹9,151.50, UPI ₹11,151.50)
+//   After Undo (NO explicit refund):
+//     - ALL 5 payments preserved on reopened checkin & booking (NOT reverted to ₹2,000!)
+//     - Collection Report, Finance Hub, Daybook, Cash/UPI Counters & Next-Day Opening Cash
+//       ALL show Cash ₹9,151.50, UPI ₹11,151.50, Total ₹20,303, Closing Cash ₹9,151.50!
+//     - Already-paid Food Invoice INV/2/2026-27-F (₹378) excluded from Re-Checkout Room Folio
+//     - Re-Checkout recognizes ₹19,925 retained room payments (₹0 due, ₹500 excess if no fine;
+//       ₹0 due / ₹0 excess if ₹500 fine re-applied) — Folio Balanced validation passes!
+//     - Brand-new POS order after Undo IS billed normally while POS-63394 stays excluded
+//     - Explicit Cash refund (-₹500) reduces net cash to ₹8,651.50 across DCS & financeEngine
+// ===========================================================================
+
+// 7A. mergeRetainedPaymentsOnUndoCheckout preserves all 5 real transactions (never drops PAY-CO-*)
+const retainedAfterUndo = mergeRetainedPaymentsOnUndoCheckout({
+  guestPayments: checkinWithHotel.payments,
+  snapPayments: [{ id: 'PAY-GP-BKG-491033-checkin', amount: 2000, paymentMethod: 'UPI', paymentType: 'Advance Deposit', dateTime: '2026-11-30T15:11:00Z' }],
+  bookingPayments: [{ id: 'PAY-GP-BKG-491033-checkin', amount: 2000, paymentMethod: 'UPI', date: '2026-11-30' }],
+});
+assert.equal(retainedAfterUndo.length, 5, 'Undo Checkout MUST preserve all 5 collected payment transactions');
+const retainedSum = r2(retainedAfterUndo.reduce((s, p) => s + Number(p.amount || 0), 0));
+const retainedCash = r2(retainedAfterUndo.filter((p) => String(p.paymentMethod).toLowerCase().includes('cash')).reduce((s, p) => s + Number(p.amount || 0), 0));
+const retainedUpi = r2(retainedAfterUndo.filter((p) => !String(p.paymentMethod).toLowerCase().includes('cash')).reduce((s, p) => s + Number(p.amount || 0), 0));
+assert.equal(retainedSum, 20303, 'Retained payment total after Undo MUST be ₹20,303');
+assert.equal(retainedCash, 9151.5, 'Retained Cash after Undo MUST be ₹9,151.50');
+assert.equal(retainedUpi, 11151.5, 'Retained UPI after Undo MUST be ₹11,151.50');
+
+// 7B. Cross-module Post-Undo Reconciliation (DCS + Opening Cash + financeEngine + Finance Hub)
+const postUndoRetainedCheckin: any = {
+  ...reopenedCheckinAfterUndo,
+  payments: retainedAfterUndo,
+  cashAmountPaid: retainedCash,
+  onlineAmountPaid: retainedUpi,
+  advanceAmount: 2000,
+  extraCharges: [
+    { id: 'EC-POS-pos-1796053345619', category: 'Food', sourceType: 'pos_order', sourceId: 'pos-1796053345619', description: 'POS Room Service #POS-63394', amount: 378, dateTime: '2026-11-30T15:41:00Z' },
+  ],
+};
+const postUndoRetainedBooking: any = {
+  ...reopenedBookingAfterUndo,
+  payments: retainedAfterUndo.map((p) => ({
+    id: p.id,
+    bookingId: 'GP-BKG-491033',
+    amount: p.amount,
+    paymentMethod: p.paymentMethod,
+    date: String(p.date || p.dateTime || '2026-11-30').slice(0, 10),
+    notes: p.notes,
+  })),
+  amountPaid: retainedSum,
+  advanceAmount: retainedSum,
+};
+const postUndoInvoices = [supersededRoomInv1, { ...rawReissuedRoomInv, isSuperseded: true, invoiceStatus: 'Superseded' }, creditNotePostUndo, foodSplitWithHotel];
+
+const dcsRetainedUndo = computeDailyCollectionSheet({
+  selectedDate: '2026-11-30',
+  bookings: [postUndoRetainedBooking],
+  checkins: [postUndoRetainedCheckin],
+  invoices: postUndoInvoices,
+  posOrders: [posWithHotel],
+  hotelSettings: sampleHotel as any,
+  todayYmdOverride: '2026-11-30',
+});
+assert.equal(dcsRetainedUndo.totals.cash, 9151.5, 'Post-Undo Collection Report Cash MUST be ₹9,151.50');
+assert.equal(dcsRetainedUndo.totals.upi, 11151.5, 'Post-Undo Collection Report UPI MUST be ₹11,151.50');
+assert.equal(dcsRetainedUndo.totals.totalPayment, 20303, 'Post-Undo Collection Report Total MUST be ₹20,303');
+
+const nextDayOpeningPostUndo = computeAuthoritativeOpeningCash({
+  selectedDate: '2026-12-01',
+  bookings: [postUndoRetainedBooking],
+  checkins: [postUndoRetainedCheckin],
+  invoices: postUndoInvoices,
+  posOrders: [posWithHotel],
+  expenses: [],
+  dailyClosings: [],
+});
+assert.equal(nextDayOpeningPostUndo.openingCash, 9151.5, 'Next-day Opening Cash after Undo MUST preserve ₹9,151.50');
+
+const finRetainedUndo = computeHotelFinancialSummary({
+  hotelId: 'hotel-test-1',
+  bookings: [postUndoRetainedBooking],
+  checkins: [postUndoRetainedCheckin],
+  invoices: postUndoInvoices,
+  posOrders: [posWithHotel],
+});
+assert.equal(r2(finRetainedUndo.cashAndBank.byMethod.Cash.inflow), 9151.5, 'Post-Undo financeEngine Cash MUST be ₹9,151.50 (zero food double-count)');
+assert.equal(r2(finRetainedUndo.cashAndBank.byMethod.UPI.inflow), 11151.5, 'Post-Undo financeEngine UPI MUST be ₹11,151.50 (zero food double-count)');
+assert.equal(r2(finRetainedUndo.profitability.totalOperatingCashInflow), 20303, 'Post-Undo financeEngine Total MUST be ₹20,303');
+
+// 7C. Settled food invoice exclusion on Re-Checkout Room Folio (INV/2/2026-27-F excluded, ₹19,925 room retained)
+const settledFoodSummary = getSettledFoodInvoiceSummaryForStay(postUndoInvoices, ['GP-BKG-491033']);
+assert.equal(settledFoodSummary.hasSettledFoodInvoice, true, 'Must detect active finalized INV/2/2026-27-F');
+assert.ok(settledFoodSummary.billedPosOrderNumbers.includes('POS-63394'), 'Must extract already-billed POS-63394 from INV/2/2026-27-F');
+assert.equal(settledFoodSummary.settledFoodPaid, 378, 'Settled food paid must be ₹378');
+
+const reCheckoutNoFine = buildStayBill({
+  booking: postUndoRetainedBooking,
+  checkin: postUndoRetainedCheckin,
+  posOrders: [posWithHotel],
+  rooms: [{ number: '101', category: 'Deluxe', rate: 8000, baseOccupancy: 2, extraPersonCharge: 500 }],
+  settings: DEFAULT_BILL_SETTINGS,
+  excludeFoodOrderNumbers: settledFoodSummary.billedPosOrderNumbers,
+  excludeFoodSettlementPayments: true,
+  excludePaymentIds: settledFoodSummary.settledFoodPaymentIds,
+});
+assert.equal(reCheckoutNoFine.bill.legacy.foodCharges, 0, 'Re-Checkout Room Folio MUST NOT re-bill already-paid POS-63394');
+assert.equal(reCheckoutNoFine.bill.grandTotal, 19425, 'Re-Checkout Room Folio (without ₹500 fine) MUST be ₹19,425');
+assert.equal(reCheckoutNoFine.bill.receipts, 19925, 'Re-Checkout Room Folio MUST carry forward ₹19,925 retained room payments');
+assert.equal(reCheckoutNoFine.bill.balance, 0, 'Re-Checkout Balance Due MUST be ₹0 (Folio Balanced passes!)');
+assert.equal(reCheckoutNoFine.bill.refundDue, 500, 'Re-Checkout Excess Retained Payment MUST be ₹500');
+
+const reCheckoutWithFine = buildStayBill({
+  booking: postUndoRetainedBooking,
+  checkin: postUndoRetainedCheckin,
+  posOrders: [posWithHotel],
+  rooms: [{ number: '101', category: 'Deluxe', rate: 8000, baseOccupancy: 2, extraPersonCharge: 500 }],
+  settings: DEFAULT_BILL_SETTINGS,
+  additionalCharges: [{ id: 'fine-re', kind: 'fine', description: 'Damage Fine', amount: 500, roomNumber: '101' }],
+  excludeFoodOrderNumbers: settledFoodSummary.billedPosOrderNumbers,
+  excludeFoodSettlementPayments: true,
+  excludePaymentIds: settledFoodSummary.settledFoodPaymentIds,
+});
+assert.equal(reCheckoutWithFine.bill.grandTotal, 19925, 'Re-Checkout Room Folio (with ₹500 fine) MUST be ₹19,925');
+assert.equal(reCheckoutWithFine.bill.receipts, 19925, 'Re-Checkout Room Folio receipts MUST be ₹19,925');
+assert.equal(reCheckoutWithFine.bill.balance, 0, 'Re-Checkout Balance Due with ₹500 fine MUST be ₹0');
+assert.equal(reCheckoutWithFine.bill.refundDue, 0, 'Re-Checkout Excess with ₹500 fine MUST be ₹0');
+
+// Finance Hub Billing Summary after Undo Checkout (reopened room folio ₹19,425 + active paid food invoice ₹378 = ₹19,803, zero CN double-reversal)
+const reopenedHubBooking: any = {
+  ...staleHubBookingRecord,
+  status: 'Checked In',
+  isCheckedOut: false,
+  roomSubtotal: 19000,
+  otherServices: [],
+  otherServicesTotal: 0,
+  discountAmount: 500,
+  taxAmount: 925,
+  totalPayable: 19425,
+  amountPaid: 19925,
+  dueAmount: 0,
+};
+const postUndoHubSummary = computeFinanceHubBillingSummary({
+  bookings: [reopenedHubBooking],
+  invoices: [
+    hubSupersededRoomInv,
+    { ...hubReissuedRoomInv, isSuperseded: true, invoiceStatus: 'Superseded' },
+    { ...hubReissuedRoomInv, id: 'CN-UNDO-1', invoiceNumber: 'CN/INV/2/2026-27', isCreditNote: true, invoiceType: 'Credit Note', grandTotal: -21065.53 },
+    hubActiveFoodInv,
+  ],
+  inSelectedRange: (d) => String(d || '').slice(0, 10) === '2026-11-30',
+});
+assert.equal(postUndoHubSummary.totalBillingGross, 19803, 'Post-Undo Finance Hub Total Billing MUST be ₹19,425 Room + ₹378 Food = ₹19,803 (zero CN double-reversal)');
+assert.equal(postUndoHubSummary.gstBreakdown.totalOutputGst, 943, 'Post-Undo Finance Hub GST MUST be ₹925 + ₹18 = ₹943');
+assert.equal(postUndoHubSummary.totalPendingBalanceDue, 0, 'Post-Undo Finance Hub Outstanding MUST be ₹0');
+
+// 7D. Brand-new POS order placed AFTER Undo Checkout IS billed normally while POS-63394 stays excluded
+const newPostUndoPosOrder: any = {
+  id: 'pos-new-after-undo',
+  hotelId: 'hotel-test-1',
+  orderNumber: 'POS-99999',
+  orderType: 'Room Service',
+  roomNumber: '101',
+  bookingId: 'GP-BKG-491033',
+  customerName: 'Rahul Verma',
+  items: [{ name: 'Tea', quantity: 2, price: 50, total: 100 }],
+  subtotal: 100,
+  taxAmount: 5,
+  grandTotal: 105,
+  paymentMethod: 'Room Charge',
+  paymentStatus: 'Pending',
+  postToRoomBill: true,
+  dateTime: '2026-11-30T19:00:00Z',
+};
+const reCheckoutWithNewPos = buildStayBill({
+  booking: postUndoRetainedBooking,
+  checkin: postUndoRetainedCheckin,
+  posOrders: [posWithHotel, newPostUndoPosOrder],
+  rooms: [{ number: '101', category: 'Deluxe', rate: 8000, baseOccupancy: 2, extraPersonCharge: 500 }],
+  settings: DEFAULT_BILL_SETTINGS,
+  excludeFoodOrderNumbers: settledFoodSummary.billedPosOrderNumbers,
+  excludeFoodSettlementPayments: true,
+  excludePaymentIds: settledFoodSummary.settledFoodPaymentIds,
+});
+assert.equal(reCheckoutWithNewPos.bill.legacy.foodCharges, 100, 'Brand-new POS-99999 after Undo MUST be billed (₹100 pre-tax) while POS-63394 stays excluded');
+assert.equal(reCheckoutWithNewPos.bill.grandTotal, 19530, 'Room ₹19,425 + new POS ₹105 MUST equal ₹19,530');
+
+// 7E. Explicit Cash refund (-₹500) reduces net Cash & Closing Cash consistently across DCS & financeEngine
+const explicitRefundTx = {
+  id: 'REF-CO-GP-BKG-491033',
+  amount: -500,
+  paymentMethod: 'Cash',
+  paymentType: 'Refund',
+  dateTime: '2026-11-30T18:00:00Z',
+  notes: 'Explicit Excess Refund (Cash)',
+};
+const checkinWithExplicitRefund: any = {
+  ...postUndoRetainedCheckin,
+  payments: [...retainedAfterUndo, explicitRefundTx],
+};
+const dcsWithRefund = computeDailyCollectionSheet({
+  selectedDate: '2026-11-30',
+  bookings: [postUndoRetainedBooking],
+  checkins: [checkinWithExplicitRefund],
+  invoices: postUndoInvoices,
+  posOrders: [posWithHotel],
+  hotelSettings: sampleHotel as any,
+  todayYmdOverride: '2026-11-30',
+});
+assert.equal(dcsWithRefund.totals.cash, 8651.5, 'Explicit ₹500 Cash refund MUST reduce DCS Cash from ₹9,151.50 to ₹8,651.50');
+assert.equal(dcsWithRefund.totals.totalPayment, 19803, 'Explicit ₹500 Cash refund MUST reduce DCS Total from ₹20,303 to ₹19,803');
+const nextDayOpeningWithRefund = computeAuthoritativeOpeningCash({
+  selectedDate: '2026-12-01',
+  bookings: [postUndoRetainedBooking],
+  checkins: [checkinWithExplicitRefund],
+  invoices: postUndoInvoices,
+  posOrders: [posWithHotel],
+  expenses: [],
+  dailyClosings: [],
+});
+assert.equal(nextDayOpeningWithRefund.openingCash, 8651.5, 'Explicit ₹500 Cash refund MUST reduce Closing/Next-Day Opening Cash to ₹8,651.50');
+
+const finWithRefund = computeHotelFinancialSummary({
+  hotelId: 'hotel-test-1',
+  bookings: [postUndoRetainedBooking],
+  checkins: [checkinWithExplicitRefund],
+  invoices: postUndoInvoices,
+  posOrders: [posWithHotel],
+});
+assert.equal(r2(finWithRefund.cashAndBank.byMethod.Cash.outflow), 500, 'Explicit ₹500 Cash refund MUST appear as Cash Outflow ₹500 in financeEngine');
+assert.equal(r2(finWithRefund.cashAndBank.byMethod.Cash.net), 8651.5, 'Explicit ₹500 Cash refund MUST bring net Cash to ₹8,651.50 in financeEngine');
+
+console.log('✅ ALL REGRESSION TESTS PASSED (FIX #1–#7): Baseline ₹20,303, Reissued Sync ₹21,443.53, Historical Snapshot Immutability (10:36 PM, zero 11:00 AM leak), Undo Checkout P0 Payment Retention (all 5 txs ₹20,303 across DCS/Finance Hub/financeEngine/Opening Cash), Re-Checkout Food Isolation (₹19,925 retained, zero double-billing), & Explicit Refund Accounting!');

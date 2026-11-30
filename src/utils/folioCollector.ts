@@ -32,6 +32,14 @@ export interface CollectStayInput {
   /** Force the "☑ GST Invoice" tick (true/false). Undefined => derive from booking/check-in. */
   gstEnabledOverride?: boolean;
   discountOverride?: number;
+  /** POS order numbers already billed & finalized on an active separate food-only invoice (e.g. INV/2/2026-27-F). */
+  excludeFoodOrderNumbers?: string[];
+  /** When true (and no specific order numbers are recorded on the food invoice), exclude prior food charges up to billed amount. */
+  excludeAllPriorFood?: boolean;
+  /** Exclude dedicated food-bill settlement payments from the Room Folio balance (e.g. after Undo Room Check-Out while INV/...-F stays Paid). */
+  excludeFoodSettlementPayments?: boolean;
+  /** Specific payment transaction IDs already allocated to another finalized invoice (e.g. INV/...-F). */
+  excludePaymentIds?: string[];
 }
 
 export interface CollectStayResult {
@@ -331,20 +339,34 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
     String(po?.kotStatus || '').toLowerCase() === 'cancelled' ||
     String(po?.kitchenStatus || '').toLowerCase() === 'cancelled';
 
-  // Cancelled / voided POS orders must NEVER stay billed on the room folio through a stale
-  // check-in extraCharge (EC-POS-x) or booking otherService copy of that same order.
+  // Cancelled / voided POS orders AND POS orders already billed on an active finalized separate
+  // food-only invoice (e.g. INV/2/2026-27-F) must NEVER be re-billed on the reopened Room Folio.
   const deadPosKeys = new Set<string>();
   const deadPosOrderNos: string[] = [];
+  const excludedFoodOrderNosNorm = new Set(
+    (input.excludeFoodOrderNumbers || []).map((x) => String(x || '').trim().toLowerCase()).filter(Boolean)
+  );
   (input.posOrders || []).forEach((po) => {
-    if (!po || !isCancelledPosOrder(po)) return;
+    if (!po) return;
+    const orderNoLower = String(po.orderNumber || '').trim().toLowerCase();
+    const isAlreadyInvoicedFood =
+      Boolean(input.excludeAllPriorFood) ||
+      (orderNoLower !== '' && excludedFoodOrderNosNorm.has(orderNoLower));
+    if (!isCancelledPosOrder(po) && !isAlreadyInvoicedFood) return;
     if (po.id) deadPosKeys.add(`pos:${po.id}`);
     if (po.orderNumber) {
       deadPosKeys.add(`pos:${po.orderNumber}`);
       deadPosOrderNos.push(String(po.orderNumber));
     }
   });
+  (input.excludeFoodOrderNumbers || []).forEach((no) => {
+    const clean = String(no || '').trim();
+    if (!clean) return;
+    deadPosKeys.add(`pos:${clean}`);
+    if (!deadPosOrderNos.includes(clean)) deadPosOrderNos.push(clean);
+  });
   const isDeadPosCharge = (key: string | undefined, description: unknown): boolean => {
-    if (deadPosKeys.size === 0) return false;
+    if (deadPosKeys.size === 0 && !input.excludeAllPriorFood) return false;
     if (key && deadPosKeys.has(key)) return true;
     const d = String(description || '');
     return deadPosOrderNos.some((no) => {
@@ -370,6 +392,10 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
   (input.posOrders || []).forEach((po) => {
     if (!po || isPaidAtCounter(po) || !belongsToStay(po) || po.isHeld) return;
     if (isCancelledPosOrder(po)) {
+      return;
+    }
+    const orderNoCheck = String(po.orderNumber || '').trim().toLowerCase();
+    if (input.excludeAllPriorFood || (orderNoCheck && excludedFoodOrderNosNorm.has(orderNoCheck))) {
       return;
     }
     const orderNo = String(po.orderNumber || po.id || '').trim();
@@ -494,7 +520,7 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
     const kind = kindFromLabel(ec.category, ec.sourceType, undefined, ec.description);
     const key = sourceKeyFromId(ec.id, ec.sourceType, ec.sourceId) || `id:${ec.id}`;
     if (isDeadPosCharge(key, ec.description)) return;
-    if (kind === 'food' && isAlreadyEmittedPosCharge(key, ec.description)) return;
+    if (kind === 'food' && (input.excludeAllPriorFood || isAlreadyEmittedPosCharge(key, ec.description))) return;
     const ecNoGst = Boolean(ec.isWithoutGst || ec.gstExempt || /\[GST Exempt\]/i.test(String(ec.description || '')));
     // POS folio lines carry GST-inclusive grand total unless explicitly marked GST-exempt
     const amount =
@@ -525,7 +551,7 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
       fromEc ||
       (kind === 'food' ? `pos:${id}` : kind === 'laundry' ? `laundry:${id}` : kind === 'water' ? `water:${id}` : `id:${id}`);
     if (isDeadPosCharge(key, sv.description || sv.itemsSummary)) return;
-    if (kind === 'food' && isAlreadyEmittedPosCharge(key, sv.description || sv.itemsSummary)) return;
+    if (kind === 'food' && (input.excludeAllPriorFood || isAlreadyEmittedPosCharge(key, sv.description || sv.itemsSummary))) return;
     const amount =
       kind === 'food'
         ? n(sv.taxAmount) > 0
@@ -543,8 +569,24 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
   // ---------------------------------------------------------------- 3. PAYMENTS
   const payments: BillPayment[] = [];
   const seenPay = new Set<string>();
+  const excludedPayIdsSet = new Set(
+    (input.excludePaymentIds || []).map((x) => String(x || '').trim()).filter(Boolean)
+  );
+  const isExcludedFoodPayment = (p: BillPayment): boolean => {
+    if (p.id && excludedPayIdsSet.has(p.id)) return true;
+    if (!input.excludeFoodSettlementPayments) return false;
+    const pid = String(p.id || '').toLowerCase();
+    const note = String(p.note || '').toLowerCase();
+    return (
+      pid.includes('-food-') ||
+      pid.startsWith('pay-food-') ||
+      note.includes('food bill') ||
+      note.includes('pos food')
+    );
+  };
   const addPay = (p: BillPayment) => {
     if (!p || n(p.amount) === 0) return;
+    if (isExcludedFoodPayment(p)) return;
     const key = p.id || `${p.date}|${p.amount}|${p.method}`;
     if (seenPay.has(key)) return;
     seenPay.add(key);

@@ -150,7 +150,7 @@ export function collectCanonicalStayPayments(params: {
     notesRaw?: unknown
   ) => {
     const amt = r2(Number(amtRaw) || 0);
-    if (amt <= 0) return;
+    if (amt === 0) return;
     const notesStr = String(notesRaw || '').trim();
     if (notesStr.toLowerCase().includes('marked as due')) return;
     const idStr = String(idRaw || '').trim();
@@ -184,7 +184,7 @@ export function collectCanonicalStayPayments(params: {
     ? checkin!.payments.filter(
         (p: any) =>
           p &&
-          r2(Number(p.amount) || 0) > 0 &&
+          r2(Number(p.amount) || 0) !== 0 &&
           !String(p.notes || '').toLowerCase().includes('marked as due')
       )
     : [];

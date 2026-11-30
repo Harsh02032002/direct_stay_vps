@@ -2975,7 +2975,9 @@ export default function InvoiceView({
                               const existingStayInv = activeCheckin
                                 ? invoices.find(
                                     inv =>
+                                      isActiveInvoice(inv) &&
                                       !inv.isSeparateInvoice &&
+                                      !isSeparateFoodOnlyInvoiceRecord(inv) &&
                                       (inv.bookingId === activeCheckin.id || inv.checkInId === activeCheckin.id)
                                   )
                                 : undefined;

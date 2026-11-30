@@ -25,7 +25,7 @@ import {
   normalizeBillSettings,
 } from '../utils/billCalculator';
 import { calculateCheckInExtraCharges } from '../utils/checkInExtraCharges';
-import { requestAtomicGrcNumber, toGrcPrintData } from '../utils/stayBilling';
+import { isActiveInvoice, isSeparateFoodOnlyInvoiceRecord, requestAtomicGrcNumber, toGrcPrintData } from '../utils/stayBilling';
 import { collectStayCharges } from '../utils/folioCollector';
 import { defaultGrcTerms, renderGrcHtml } from '../utils/printTemplates';
 import { openPrintWindow } from '../utils/printDocument';
@@ -1878,7 +1878,9 @@ export default function CheckInFormView({
   const existingStayPrimaryInvoice = activeStayTargetId
     ? (invoices || []).find(
         inv =>
+          isActiveInvoice(inv) &&
           !inv.isSeparateInvoice &&
+          !isSeparateFoodOnlyInvoiceRecord(inv) &&
           (inv.bookingId === activeStayTargetId || inv.checkInId === activeStayTargetId)
       )
     : undefined;
@@ -2856,7 +2858,11 @@ export default function CheckInFormView({
     }
     setWizardStep(1);
     const existingStayInv = (invoices || []).find(
-      inv => !inv.isSeparateInvoice && (inv.bookingId === c.id || inv.checkInId === c.id)
+      inv =>
+        isActiveInvoice(inv) &&
+        !inv.isSeparateInvoice &&
+        !isSeparateFoodOnlyInvoiceRecord(inv) &&
+        (inv.bookingId === c.id || inv.checkInId === c.id)
     );
     if (existingStayInv) {
       const lockedNoGst =
