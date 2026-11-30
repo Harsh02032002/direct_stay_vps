@@ -30,6 +30,7 @@ import {
   buildStayBill,
   buildInvoiceRecord,
   isActiveInvoice,
+  isSeparateFoodOnlyInvoiceRecord,
   reconcileScopedStayInvoice,
   resolveInvoiceScope,
 } from '../../utils/stayBilling';
@@ -271,7 +272,10 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
     const invoiceBookingIds = new Set<string>();
     const preservedExisting: InvoiceRecord[] = invoices.map((inv) => {
       const linked = findStrictBooking(inv.bookingId, inv.bookingNo);
-      if (linked && isActiveInvoice(inv)) {
+      // Only a primary stay invoice suppresses the live Room Folio (FOLIO-*).
+      // A finalized standalone food-only invoice (e.g. INV/2/2026-27-F) must NOT hide
+      // the reopened stay's active Room Folio after Undo Checkout.
+      if (linked && isActiveInvoice(inv) && !isSeparateFoodOnlyInvoiceRecord(inv)) {
         invoiceBookingIds.add(linked.id);
       }
       // NEVER recompute already-issued invoices! Preserve saved grandTotal, balanceDue, cgst, sgst, totalTax.
@@ -1465,68 +1469,97 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
                                         );
                                         const hasDetailed =
                                           foodL.length > 0 && foodL.some((l: any) => !isGenericFoodSummaryLine(l.description));
-                                        if (hasDetailed) {
-                                          return foodL.map((l: any, idx: number) => ({
-                                            id: `cmb-f-${idx}`,
-                                            kind: 'food' as const,
-                                            description: String(l.description || 'Food Item'),
-                                            amount: r2(Number(l.charges || 0)),
-                                            date: l.date || src.checkOutDate || src.dateCreated,
-                                            roomNumber: String(l.roomNumber || roomFallback),
-                                          }));
+                                          if (hasDetailed) {
+                                            return foodL.map((l: any, idx: number) => ({
+                                              id: `cmb-f-${idx}`,
+                                              kind: 'food' as const,
+                                              description: String(l.description || 'Food Item'),
+                                              amount: r2(Number(l.charges || 0)),
+                                              date: l.dateLabel || l.date || src.checkOutDate || src.dateCreated,
+                                              roomNumber: String(l.roomNumber || roomFallback),
+                                              ...(l.itemName ? { itemName: l.itemName } : {}),
+                                              ...(l.qty ? { quantity: Number(l.qty) } : {}),
+                                              ...(l.unitRate !== undefined ? { rate: Number(l.unitRate) } : {}),
+                                              ...(l.orderNo ? { orderNo: l.orderNo } : {}),
+                                            }));
+                                          }
+                                          const det = extractDetailedFoodLinesForStay({
+                                            invoice: src as any,
+                                            checkinRecord: rawAppCk as any,
+                                            bookingRecord: rawAppBkg as any,
+                                            posOrders,
+                                          });
+                                          if (det.length > 0) {
+                                            return det.map((it, idx) => ({
+                                              id: `cmb-fd-${idx}`,
+                                              kind: 'food' as const,
+                                              description: it.description,
+                                              amount: r2(it.amount),
+                                              date: it.dateLabel || it.dateIso || src.checkOutDate || src.dateCreated,
+                                              roomNumber: String(roomFallback),
+                                              itemName: it.itemName,
+                                              quantity: it.qty,
+                                              rate: it.rate,
+                                              orderNo: it.orderNo,
+                                            }));
+                                          }
+                                          if (foodL.length > 0) {
+                                            return foodL.map((l: any, idx: number) => ({
+                                              id: `cmb-fg-${idx}`,
+                                              kind: 'food' as const,
+                                              description: String(l.description || 'Restaurant & Food Charges'),
+                                              amount: r2(Number(l.charges || 0)),
+                                              date: l.dateLabel || l.date || src.checkOutDate || src.dateCreated,
+                                              roomNumber: String(l.roomNumber || roomFallback),
+                                            }));
+                                          }
+                                          const fa = r2(Number(src?.foodCharges || 0));
+                                          return fa > 0
+                                            ? [
+                                                {
+                                                  id: 'cmb-f-legacy',
+                                                  kind: 'food' as const,
+                                                  description: 'Restaurant & Food Charges',
+                                                  amount: fa,
+                                                  date: src.checkOutDate || src.dateCreated,
+                                                  roomNumber: String(roomFallback),
+                                                },
+                                              ]
+                                            : [];
                                         }
-                                        const det = extractDetailedFoodLinesForStay({
-                                          invoice: src as any,
-                                          checkinRecord: rawAppCk as any,
-                                          bookingRecord: rawAppBkg as any,
-                                          posOrders,
-                                        });
-                                        if (det.length > 0) {
-                                          return det.map((it, idx) => ({
-                                            id: `cmb-fd-${idx}`,
-                                            kind: 'food' as const,
-                                            description: it.description,
-                                            amount: r2(it.amount),
-                                            date: it.dateIso || src.checkOutDate || src.dateCreated,
-                                            roomNumber: String(roomFallback),
-                                          }));
+                                        if (lines.length > 0) {
+                                          const srcNights = Math.max(1, Number(src?.nights || bookingForModal.nights || 1));
+                                          return lines
+                                            .filter((l: any) => l.kind !== 'food')
+                                            .map((l: any, idx: number) => {
+                                              const k = (l.kind || 'room') as BillChargeKind;
+                                              const descStr = String(l.description || 'Room Charges');
+                                              const amtVal = r2(Number(l.charges || 0));
+                                              const roomNMatch = String(l.dateLabel || '').match(/(\d+)\s*Night/i);
+                                              const lineNights = k === 'room' ? Math.max(1, roomNMatch ? Number(roomNMatch[1]) : srcNights) : undefined;
+                                              const rateMatch = k === 'room' ? descStr.match(/@\s*(?:₹|Rs\.?\s*)?([0-9,]+(?:\.\d+)?)/i) : null;
+                                              const parsedRate = rateMatch ? Number(rateMatch[1].replace(/,/g, '')) : NaN;
+                                              const lineRate =
+                                                k === 'room'
+                                                  ? Number.isFinite(parsedRate) && parsedRate > 0
+                                                    ? parsedRate
+                                                    : r2(amtVal / (lineNights || 1))
+                                                  : l.unitRate !== undefined
+                                                  ? Number(l.unitRate)
+                                                  : undefined;
+                                              return {
+                                                id: `cmb-r-${idx}`,
+                                                kind: k,
+                                                description: descStr,
+                                                amount: amtVal,
+                                                date: l.dateLabel || l.date || src.checkInDate || src.dateCreated,
+                                                roomNumber: String(l.roomNumber || roomFallback),
+                                                ...(lineNights !== undefined ? { nights: lineNights } : {}),
+                                                ...(lineRate !== undefined ? { rate: lineRate } : {}),
+                                                ...(l.qty !== undefined ? { quantity: Number(l.qty) } : {}),
+                                              };
+                                            });
                                         }
-                                        if (foodL.length > 0) {
-                                          return foodL.map((l: any, idx: number) => ({
-                                            id: `cmb-fg-${idx}`,
-                                            kind: 'food' as const,
-                                            description: String(l.description || 'Restaurant & Food Charges'),
-                                            amount: r2(Number(l.charges || 0)),
-                                            date: l.date || src.checkOutDate || src.dateCreated,
-                                            roomNumber: String(l.roomNumber || roomFallback),
-                                          }));
-                                        }
-                                        const fa = r2(Number(src?.foodCharges || 0));
-                                        return fa > 0
-                                          ? [
-                                              {
-                                                id: 'cmb-f-legacy',
-                                                kind: 'food' as const,
-                                                description: 'Restaurant & Food Charges',
-                                                amount: fa,
-                                                date: src.checkOutDate || src.dateCreated,
-                                                roomNumber: String(roomFallback),
-                                              },
-                                            ]
-                                          : [];
-                                      }
-                                      if (lines.length > 0) {
-                                        return lines
-                                          .filter((l: any) => l.kind !== 'food')
-                                          .map((l: any, idx: number) => ({
-                                            id: `cmb-r-${idx}`,
-                                            kind: (l.kind || 'room') as BillChargeKind,
-                                            description: String(l.description || 'Room Charges'),
-                                            amount: r2(Number(l.charges || 0)),
-                                            date: l.date || src.checkInDate || src.dateCreated,
-                                            roomNumber: String(l.roomNumber || roomFallback),
-                                          }));
-                                      }
                                       const out: BillCharge[] = [];
                                       const pushIf = (kind: BillChargeKind, desc: string, amt: number) => {
                                         if (amt > 0) {

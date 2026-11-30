@@ -400,19 +400,44 @@ export function computeHotelFinancialSummary(input: ComputeFinanceInput): HotelF
   // ---------------------------------------------------------------------------
   // 1. PROCESS INVOICES (Single Source of Truth for Invoiced Stays)
   // ---------------------------------------------------------------------------
+  const seenInvoicePaymentTxIds = new Set<string>();
   for (const inv of invoices) {
-    if (inv.paymentStatus === 'Cancelled') continue;
+    if (
+      inv.paymentStatus === 'Cancelled' ||
+      inv.isSuperseded === true ||
+      (inv as any).isCreditNote === true ||
+      inv.invoiceType === 'Credit Note' ||
+      String(inv.invoiceNumber || '').toUpperCase().startsWith('CN/') ||
+      inv.invoiceStatus === 'Superseded' ||
+      inv.invoiceStatus === 'Cancelled'
+    ) {
+      continue;
+    }
 
-    if (inv.bookingId) invoicedBookingIds.add(inv.bookingId);
-    if (inv.checkInId) invoicedBookingIds.add(inv.checkInId);
-    if ((inv as any).checkinId) invoicedBookingIds.add((inv as any).checkinId);
+    const isSeparateFoodOnlyInv =
+      Boolean(
+        inv.isSeparateInvoice ||
+          String((inv as any).invoiceScope || '').toLowerCase().trim() === 'food_only' ||
+          String(inv.invoiceNumber || '').toUpperCase().endsWith('-F')
+      ) && Number(inv.roomCharges || 0) <= 0;
+
+    if (!isSeparateFoodOnlyInv) {
+      if (inv.bookingId) invoicedBookingIds.add(inv.bookingId);
+      if (inv.checkInId) invoicedBookingIds.add(inv.checkInId);
+      if ((inv as any).checkinId) invoicedBookingIds.add((inv as any).checkinId);
+    }
     if ((inv.foodCharges || 0) > 0 && inv.roomNumber) {
       invoicedRoomNumbersWithFood.add(`${inv.roomNumber}::${inv.bookingId || ''}`);
       invoicedRoomNumbersWithFood.add(inv.roomNumber);
     }
 
     const finalAmt = Math.max(0, Number(inv.finalAmount ?? inv.totalAmount ?? 0));
-    const roomChg = Math.max(0, Number(inv.roomCharges || 0)) + Math.max(0, Number(inv.extraBedCharges || 0)) + Math.max(0, Number(inv.extraPersonCharges || 0));
+    const roomChg =
+      Math.max(0, Number(inv.roomCharges || 0)) +
+      Math.max(0, Number(inv.extraBedCharges || 0)) +
+      Math.max(0, Number(inv.extraPersonCharges || 0)) +
+      Math.max(0, Number((inv as any).earlyCheckInCharges || 0)) +
+      Math.max(0, Number((inv as any).lateCheckOutCharges || 0));
     const foodChg = Math.max(0, Number(inv.foodCharges || 0));
     const serviceChg =
       Math.max(0, Number(inv.waterCharges || 0)) +
@@ -423,28 +448,46 @@ export function computeHotelFinancialSummary(input: ComputeFinanceInput): HotelF
     const gstAmt = Math.max(0, Number(inv.gst ?? (inv as any).tax ?? 0));
     const discountAmt = Math.max(0, Number(inv.discount || 0));
 
-    // Reconcile component breakdown with finalAmount
-    const rawParts = roomChg + foodChg + serviceChg + gstAmt - discountAmt;
-    const adjustment = finalAmt - rawParts;
-    roomRevenue += Math.max(0, roomChg + (adjustment > 0 && roomChg === 0 && foodChg === 0 && serviceChg === 0 ? adjustment : 0));
-    invoicedFoodRevenue += foodChg;
-    guestServicesRevenue += serviceChg;
+    // Reconcile net pre-tax component breakdown with finalAmount - gstAmt (deducting discount once)
+    const netPreTaxTarget = Math.max(0, Number((finalAmt - gstAmt).toFixed(2)));
+    const roomDisc = Math.min(roomChg, discountAmt);
+    const remDisc1 = Math.max(0, discountAmt - roomDisc);
+    const serviceDisc = Math.min(serviceChg, remDisc1);
+    const remDisc2 = Math.max(0, remDisc1 - serviceDisc);
+    const foodDisc = Math.min(foodChg, remDisc2);
+
+    const netRoomChg = Math.max(0, roomChg - roomDisc);
+    const netServiceChg = Math.max(0, serviceChg - serviceDisc);
+    const netFoodChg = Math.max(0, foodChg - foodDisc);
+    const netSum = netRoomChg + netServiceChg + netFoodChg;
+    const residual = Number((netPreTaxTarget - netSum).toFixed(2));
+
+    roomRevenue += Math.max(0, netRoomChg + (Math.abs(residual) > 0.01 && netRoomChg === 0 && netFoodChg === 0 && netServiceChg === 0 ? residual : 0));
+    invoicedFoodRevenue += netFoodChg;
+    guestServicesRevenue += netServiceChg;
+
+    const slabTaxable =
+      (inv as any).taxableAmount !== undefined && (inv as any).taxableAmount !== null
+        ? Math.max(0, Number((inv as any).taxableAmount))
+        : netPreTaxTarget;
 
     outputGstInvoices += gstAmt;
     if (inv.igst && inv.igst > 0) {
       outputIgst += Number(inv.igst);
-      recordTaxSlab(inv.gstRate || 12, inv.subtotal || finalAmt - gstAmt, gstAmt, true);
+      recordTaxSlab(inv.gstRate || 12, slabTaxable, gstAmt, true);
     } else {
       const half = gstAmt / 2;
       outputCgst += Number(inv.cgst ?? half);
       outputSgst += Number(inv.sgst ?? half);
-      recordTaxSlab(inv.gstRate || 12, inv.subtotal || finalAmt - gstAmt, gstAmt, false);
+      recordTaxSlab(inv.gstRate || 12, slabTaxable, gstAmt, false);
     }
 
     // Determine exact amount paid vs outstanding receivable (never double-counting advancePaid!)
     let paidAmt = 0;
     if (inv.amountPaid !== undefined && inv.amountPaid !== null) {
       paidAmt = Math.min(finalAmt, Math.max(0, Number(inv.amountPaid)));
+    } else if ((inv as any).paidAmount !== undefined && (inv as any).paidAmount !== null) {
+      paidAmt = Math.min(finalAmt, Math.max(0, Number((inv as any).paidAmount)));
     } else if (inv.isPaid || inv.paymentStatus === 'Paid') {
       paidAmt = finalAmt;
     } else if (inv.pendingAmount !== undefined && inv.pendingAmount !== null) {
@@ -504,6 +547,12 @@ export function computeHotelFinancialSummary(input: ComputeFinanceInput): HotelF
       inv.paymentHistory.forEach((ph, idx) => {
         const phAmt = Math.max(0, Number(ph.amount || 0));
         if (phAmt <= 0) return;
+        const stablePayId = String(ph.id || '').trim();
+        if (stablePayId && seenInvoicePaymentTxIds.has(stablePayId)) {
+          historySum += phAmt;
+          return;
+        }
+        if (stablePayId) seenInvoicePaymentTxIds.add(stablePayId);
         historySum += phAmt;
         const mBucket = normalizePaymentMethod(ph.paymentMethod);
         addMethodInflow(mBucket, phAmt);
@@ -682,36 +731,77 @@ export function computeHotelFinancialSummary(input: ComputeFinanceInput): HotelF
       }
     }
 
-    // If the check-in is NOT yet invoiced, handle advance deposits & in-house folio receivables
+    // If the check-in is NOT yet invoiced, handle advance deposits / check-in payments & in-house folio receivables
     if (!isAlreadyInvoiced) {
-      const advAmt = Math.max(0, Number(chk.advanceAmount || 0));
-      if (advAmt > 0) {
-        advanceDepositsHeld += advAmt;
-        const cashPart = Math.max(0, Number(chk.cashAmountPaid || 0));
-        const onlinePart = Math.max(0, Number(chk.onlineAmountPaid || 0));
-        if (cashPart + onlinePart === advAmt && (cashPart > 0 || onlinePart > 0)) {
-          if (cashPart > 0) addMethodInflow('Cash', cashPart);
-          if (onlinePart > 0) addMethodInflow('UPI', onlinePart);
-        } else {
-          addMethodInflow('Cash', advAmt);
-        }
-        transactions.push({
-          id: `TX-ADV-CHK-${chk.id}`,
-          hotelId,
-          date: (chk.checkInDate || new Date().toISOString()).slice(0, 10),
-          type: 'Advance Deposit',
-          direction: 'Inflow',
-          category: 'Guest Advance Deposit (Unearned)',
-          partyName: `${chk.guestName} (Room ${chk.roomNumber})`,
-          referenceNo: chk.id,
-          sourceType: 'checkin_advance',
-          sourceId: chk.id,
-          amount: advAmt,
-          taxAmount: 0,
-          paymentMethod: onlinePart > cashPart ? 'UPI' : 'Cash',
-          status: 'Paid',
-          notes: `Advance deposit held prior to checkout invoice`,
+      const structuredChkPayments = Array.isArray(chk.payments)
+        ? chk.payments.filter(
+            (p: any) =>
+              p &&
+              Number(p.amount || 0) > 0 &&
+              !String(p.notes || '').toLowerCase().includes('marked as due')
+          )
+        : [];
+      let advAmt = 0;
+
+      if (structuredChkPayments.length > 0) {
+        structuredChkPayments.forEach((p: any, idx: number) => {
+          const txId = String(p.id || '').trim();
+          if (txId && seenInvoicePaymentTxIds.has(txId)) return;
+          if (txId) seenInvoicePaymentTxIds.add(txId);
+          const amt = Math.max(0, Number(p.amount || 0));
+          if (amt <= 0) return;
+          advAmt += amt;
+          advanceDepositsHeld += amt;
+          const mBucket = normalizePaymentMethod(p.paymentMethod || (p as any).method || chk.paymentMethod || 'Cash');
+          addMethodInflow(mBucket, amt);
+          transactions.push({
+            id: txId ? `TX-CHK-${txId}` : `TX-ADV-CHK-${chk.id}-${idx + 1}`,
+            hotelId,
+            date: String(p.date || p.dateTime || chk.checkInDate || new Date().toISOString()).slice(0, 10),
+            type: 'Advance Deposit',
+            direction: 'Inflow',
+            category: 'Guest Advance Deposit (Unearned)',
+            partyName: `${chk.guestName} (Room ${chk.roomNumber})`,
+            referenceNo: chk.id,
+            sourceType: 'checkin_advance',
+            sourceId: chk.id,
+            amount: amt,
+            taxAmount: 0,
+            paymentMethod: mBucket,
+            status: 'Paid',
+            notes: p.notes || `Check-in / advance payment prior to checkout invoice`,
+          });
         });
+      } else {
+        advAmt = Math.max(0, Number(chk.advanceAmount || 0));
+        if (advAmt > 0) {
+          advanceDepositsHeld += advAmt;
+          const cashPart = Math.max(0, Number(chk.cashAmountPaid || 0));
+          const onlinePart = Math.max(0, Number(chk.onlineAmountPaid || 0));
+          if (cashPart + onlinePart === advAmt && (cashPart > 0 || onlinePart > 0)) {
+            if (cashPart > 0) addMethodInflow('Cash', cashPart);
+            if (onlinePart > 0) addMethodInflow('UPI', onlinePart);
+          } else {
+            addMethodInflow(normalizePaymentMethod(chk.paymentMethod || 'Cash'), advAmt);
+          }
+          transactions.push({
+            id: `TX-ADV-CHK-${chk.id}`,
+            hotelId,
+            date: (chk.checkInDate || new Date().toISOString()).slice(0, 10),
+            type: 'Advance Deposit',
+            direction: 'Inflow',
+            category: 'Guest Advance Deposit (Unearned)',
+            partyName: `${chk.guestName} (Room ${chk.roomNumber})`,
+            referenceNo: chk.id,
+            sourceType: 'checkin_advance',
+            sourceId: chk.id,
+            amount: advAmt,
+            taxAmount: 0,
+            paymentMethod: onlinePart > cashPart ? 'UPI' : normalizePaymentMethod(chk.paymentMethod || 'Cash'),
+            status: 'Paid',
+            notes: `Advance deposit held prior to checkout invoice`,
+          });
+        }
       }
 
       // Active in-house folio receivable (pending dues on uninvoiced active stay)

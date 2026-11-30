@@ -261,14 +261,22 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
       const ebNights = Math.max(1, n(c.extraBedNights) || nights);
       push({ id: `xbed-${c.id}`, kind: 'extra_bed', description: `Extra Bed / Mattress (${cnt} × ₹${er} × ${ebNights}N)`, amount: cnt * er * ebNights, roomNumber: primaryRoom, sourceKey: `xbed:${primaryRoom}` });
     }
-    if (c.hasExtraPerson !== false && n(c.extraPersonChargeApplied) > 0) {
-      const epCnt = n(c.extraPersonCount);
-      const epRate = n(c.extraPersonRate);
-      const epNights = n(c.extraPersonNights) || nights;
-      const desc = epCnt > 0 && epRate > 0
-        ? `Extra Person (${epCnt} × ₹${epRate} × ${epNights}N)`
+    const cEpApplied = n(c.extraPersonChargeApplied ?? c.extraPersonChargesApplied);
+    const cEpCnt = n(c.extraPersonCount);
+    const cEpRate = n(c.extraPersonRate);
+    const cEpNights = Math.max(1, n(c.extraPersonNights) || nights);
+    const cEpAmt =
+      cEpApplied > 0
+        ? cEpApplied
+        : c.hasExtraPerson === true && cEpRate > 0
+        ? r2(Math.max(1, cEpCnt || 1) * cEpRate * cEpNights)
+        : 0;
+    if (c.hasExtraPerson !== false && cEpAmt > 0) {
+      const resolvedCnt = cEpCnt > 0 ? cEpCnt : (cEpRate > 0 ? Math.max(1, Math.round(cEpAmt / (cEpRate * cEpNights))) : 1);
+      const desc = resolvedCnt > 0 && cEpRate > 0
+        ? `Extra Person (${resolvedCnt} × ₹${cEpRate} × ${cEpNights}N)`
         : 'Extra Person Charges';
-      push({ id: `xpax-${c.id}`, kind: 'extra_person', description: desc, amount: n(c.extraPersonChargeApplied), roomNumber: primaryRoom, sourceKey: `xpax:${c.id}` });
+      push({ id: `xpax-${c.id}`, kind: 'extra_person', description: desc, amount: cEpAmt, quantity: resolvedCnt, rate: cEpRate || undefined, nights: cEpNights, roomNumber: primaryRoom, sourceKey: `xpax:${c.id}` });
     }
   } else if (!c && b && (!Array.isArray(b.bookedRooms) || b.bookedRooms.length === 0) && reqs.length === 0) {
     if (b.hasExtraBed) {
@@ -277,14 +285,22 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
       const ebNights = Math.max(1, n(b.extraBedNights) || nights);
       push({ id: `xbed-${b.id}`, kind: 'extra_bed', description: `Extra Bed / Mattress (${cnt} × ₹${er} × ${ebNights}N)`, amount: cnt * er * ebNights, roomNumber: primaryRoom, sourceKey: `xbed:${primaryRoom}` });
     }
-    if (b.hasExtraPerson !== false && n(b.extraPersonChargeApplied) > 0) {
-      const epCnt = n(b.extraPersonCount);
-      const epRate = n(b.extraPersonRate);
-      const epNights = n(b.extraPersonNights) || nights;
-      const desc = epCnt > 0 && epRate > 0
-        ? `Extra Person (${epCnt} × ₹${epRate} × ${epNights}N)`
+    const bEpApplied = n(b.extraPersonChargeApplied ?? b.extraPersonChargesApplied);
+    const bEpCnt = n(b.extraPersonCount);
+    const bEpRate = n(b.extraPersonRate);
+    const bEpNights = Math.max(1, n(b.extraPersonNights) || nights);
+    const bEpAmt =
+      bEpApplied > 0
+        ? bEpApplied
+        : b.hasExtraPerson === true && bEpRate > 0
+        ? r2(Math.max(1, bEpCnt || 1) * bEpRate * bEpNights)
+        : 0;
+    if (b.hasExtraPerson !== false && bEpAmt > 0) {
+      const resolvedCnt = bEpCnt > 0 ? bEpCnt : (bEpRate > 0 ? Math.max(1, Math.round(bEpAmt / (bEpRate * bEpNights))) : 1);
+      const desc = resolvedCnt > 0 && bEpRate > 0
+        ? `Extra Person (${resolvedCnt} × ₹${bEpRate} × ${bEpNights}N)`
         : 'Extra Person Charges';
-      push({ id: `xpax-${b.id}`, kind: 'extra_person', description: desc, amount: n(b.extraPersonChargeApplied), roomNumber: primaryRoom, sourceKey: `xpax:${b.id}` });
+      push({ id: `xpax-${b.id}`, kind: 'extra_person', description: desc, amount: bEpAmt, quantity: resolvedCnt, rate: bEpRate || undefined, nights: bEpNights, roomNumber: primaryRoom, sourceKey: `xpax:${b.id}` });
     }
   }
   const early = n(c?.earlyCheckInCharge ?? b?.earlyCheckInCharge);
@@ -338,28 +354,92 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
     });
   };
 
+  const emittedPosKeys = new Set<string>();
+  const emittedPosOrderNos: string[] = [];
+  const isAlreadyEmittedPosCharge = (key: string | undefined, description: unknown): boolean => {
+    if (emittedPosKeys.size === 0) return false;
+    if (key && emittedPosKeys.has(key)) return true;
+    const d = String(description || '');
+    return emittedPosOrderNos.some((no) => {
+      if (!no) return false;
+      const esc = no.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`#${esc}(?![\\w-])`, 'i').test(d);
+    });
+  };
+
   (input.posOrders || []).forEach((po) => {
     if (!po || isPaidAtCounter(po) || !belongsToStay(po) || po.isHeld) return;
     if (isCancelledPosOrder(po)) {
       return;
     }
-    const items = Array.isArray(po.items)
-      ? po.items
-          .map((it: AnyRec) => {
-            const rawName = String(it.itemName || it.name || 'Item');
-            const v = it.selectedVariant || it.variant;
-            const label = v && !rawName.endsWith(`(${v})`) ? `${rawName} (${v})` : rawName;
-            return `${n(it.quantity ?? it.qty) || 1}x ${label}`;
-          })
-          .join(', ')
-      : '';
+    const orderNo = String(po.orderNumber || po.id || '').trim();
+    const orderPreTax = posPreTax(po, po.isWithoutGst ? 0 : s.foodGstRate);
+    if (orderPreTax <= 0) return;
+
+    if (po.id) emittedPosKeys.add(`pos:${po.id}`);
+    if (po.orderNumber) {
+      emittedPosKeys.add(`pos:${po.orderNumber}`);
+      emittedPosOrderNos.push(String(po.orderNumber));
+    }
+
+    const poDate = String(po.date || po.createdAt || po.dateTime || '').slice(0, 10);
+    const poRoom = String(po.roomNumber || primaryRoom);
+    const rawItems = Array.isArray(po.items) ? po.items.filter((it: AnyRec) => it && (it.itemName || it.name)) : [];
+
+    if (rawItems.length > 0) {
+      const parsedItems = rawItems
+        .map((it: AnyRec) => {
+          const rawName = String(it.itemName || it.name || 'Item').trim();
+          const v = it.selectedVariant || it.variant;
+          const label = v && !rawName.endsWith(`(${v})`) ? `${rawName} (${v})` : rawName;
+          const qty = Math.max(1, n(it.quantity ?? it.qty) || 1);
+          const unitRate = n(it.price ?? it.rate ?? it.unitPrice);
+          const rawTotal = n(it.total ?? it.subtotal) || (unitRate > 0 ? r2(unitRate * qty) : 0);
+          const effRate = unitRate > 0 ? unitRate : (qty > 0 ? r2(rawTotal / qty) : rawTotal);
+          return { label, qty, unitRate: effRate, rawTotal };
+        })
+        .filter((it: { rawTotal: number }) => it.rawTotal > 0);
+
+      const rawSum = r2(parsedItems.reduce((acc: number, it: { rawTotal: number }) => acc + it.rawTotal, 0));
+      if (parsedItems.length > 0 && rawSum > 0) {
+        const needsScale = Math.abs(rawSum - orderPreTax) > 0.01;
+        let allocated = 0;
+        parsedItems.forEach((it: { label: string; qty: number; unitRate: number; rawTotal: number }, idx: number) => {
+          const isLast = idx === parsedItems.length - 1;
+          const amt = !needsScale
+            ? r2(it.rawTotal)
+            : isLast
+            ? r2(Math.max(0, orderPreTax - allocated))
+            : r2((it.rawTotal / rawSum) * orderPreTax);
+          allocated = r2(allocated + amt);
+          const displayRate = needsScale && it.qty > 0 ? r2(amt / it.qty) : r2(it.unitRate);
+          push({
+            id: `${String(po.id || po.orderNumber)}-item-${idx + 1}`,
+            kind: 'food',
+            description: `${it.label} (${it.qty} × ₹${displayRate.toFixed(2)})${orderNo ? ` [Order #${orderNo}]` : ''}${po.isWithoutGst ? ' [GST Exempt]' : ''}`,
+            itemName: it.label,
+            quantity: it.qty,
+            rate: displayRate,
+            orderNo: orderNo || undefined,
+            amount: amt,
+            date: poDate,
+            roomNumber: poRoom,
+            sourceKey: `pos:${po.id || po.orderNumber}:item:${idx + 1}`,
+            gstExempt: Boolean(po.isWithoutGst),
+          });
+        });
+        return;
+      }
+    }
+
     push({
       id: String(po.id || po.orderNumber),
       kind: 'food',
-      description: `Food Bill — Order #${po.orderNumber || po.id}${po.isWithoutGst ? ' [GST Exempt]' : ''}`,
-      amount: posPreTax(po, po.isWithoutGst ? 0 : s.foodGstRate),
-      date: String(po.date || po.createdAt || po.dateTime || '').slice(0, 10),
-      roomNumber: String(po.roomNumber || primaryRoom),
+      description: `Food Bill — Order #${orderNo}${po.isWithoutGst ? ' [GST Exempt]' : ''}`,
+      orderNo: orderNo || undefined,
+      amount: orderPreTax,
+      date: poDate,
+      roomNumber: poRoom,
       sourceKey: `pos:${po.id || po.orderNumber}`,
       gstExempt: Boolean(po.isWithoutGst),
     });
@@ -414,6 +494,7 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
     const kind = kindFromLabel(ec.category, ec.sourceType, undefined, ec.description);
     const key = sourceKeyFromId(ec.id, ec.sourceType, ec.sourceId) || `id:${ec.id}`;
     if (isDeadPosCharge(key, ec.description)) return;
+    if (kind === 'food' && isAlreadyEmittedPosCharge(key, ec.description)) return;
     const ecNoGst = Boolean(ec.isWithoutGst || ec.gstExempt || /\[GST Exempt\]/i.test(String(ec.description || '')));
     // POS folio lines carry GST-inclusive grand total unless explicitly marked GST-exempt
     const amount =
@@ -444,6 +525,7 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
       fromEc ||
       (kind === 'food' ? `pos:${id}` : kind === 'laundry' ? `laundry:${id}` : kind === 'water' ? `water:${id}` : `id:${id}`);
     if (isDeadPosCharge(key, sv.description || sv.itemsSummary)) return;
+    if (kind === 'food' && isAlreadyEmittedPosCharge(key, sv.description || sv.itemsSummary)) return;
     const amount =
       kind === 'food'
         ? n(sv.taxAmount) > 0

@@ -848,10 +848,44 @@ export default function CheckInFormView({
         : 2;
 
     setExtraPersonCharge(configuredExtra);
-    setExtraPersonRateOverride(''); // Autofill newly selected room's extra pax rate
-    setExtraBedRate(configuredExtraBed); // Autofill newly selected room's extra bed rate
+    const isEditingSameRoom = Boolean(
+      editingCheckIn && String(editingCheckIn.roomNumber || '') === String(selectedRoomNumber || '')
+    );
+    const isSelectedBookingSameRoom = Boolean(
+      selectedBooking && String(selectedBooking.roomNumber || '') === String(selectedRoomNumber || '')
+    );
+    if (isEditingSameRoom) {
+      if (editingCheckIn?.extraPersonRate !== undefined && Number(editingCheckIn.extraPersonRate) >= 0) {
+        setExtraPersonRateOverride(Number(editingCheckIn.extraPersonRate));
+      } else {
+        setExtraPersonRateOverride('');
+      }
+      if (editingCheckIn?.hasExtraBed && editingCheckIn.extraBedRate !== undefined) {
+        setExtraBedRate(Number(editingCheckIn.extraBedRate));
+      } else {
+        setExtraBedRate(configuredExtraBed);
+      }
+      extraChargeTouchedRef.current = true;
+    } else if (isSelectedBookingSameRoom) {
+      if (selectedBooking?.extraPersonRate !== undefined && Number(selectedBooking.extraPersonRate) >= 0) {
+        setExtraPersonRateOverride(Number(selectedBooking.extraPersonRate));
+      } else {
+        setExtraPersonRateOverride('');
+      }
+      if (selectedBooking?.hasExtraBed && selectedBooking.extraBedRate !== undefined) {
+        setExtraBedRate(Number(selectedBooking.extraBedRate));
+      } else {
+        setExtraBedRate(configuredExtraBed);
+      }
+      extraChargeTouchedRef.current = Boolean(
+        selectedBooking?.hasExtraPerson || Number(selectedBooking?.extraPersonChargeApplied || 0) > 0
+      );
+    } else {
+      setExtraPersonRateOverride(''); // Autofill newly selected room's extra pax rate
+      setExtraBedRate(configuredExtraBed); // Autofill newly selected room's extra bed rate
+      extraChargeTouchedRef.current = false;
+    }
     setBaseOccupancy(resolvedBaseOcc);
-    extraChargeTouchedRef.current = false;
   }, [selectedRoomNumber, rooms, selectedBooking, editingCheckIn]);
 
   // Negotiated room rate is the direct base room tariff (e.g. ₹1800 instead of ₹2000 rack); discount applies ONLY when explicitly enabled
@@ -970,7 +1004,29 @@ export default function CheckInFormView({
   };
 
   const todayIstStr = getTodayDateStr();
-  const stayNights = calcStayDays(checkInDate, checkOutDate);
+  const rawDateNights = calcStayDays(checkInDate, checkOutDate);
+  // Preserve billable nights when viewing a same-day early-checked-out stay (e.g. checked in 30-Nov, planned 02-Dec, checked out 30-Nov)
+  const stayNights =
+    editingCheckIn &&
+    Boolean(editingCheckIn.checkedOutDateTime) &&
+    !editingCheckIn.isHourlyStay &&
+    checkInDate &&
+    checkOutDate &&
+    checkInDate === checkOutDate
+      ? Math.max(
+          rawDateNights,
+          Number((editingCheckIn as any).nights) || 0,
+          Number(editingCheckIn.extraPersonNights) || 0,
+          calcStayDays(
+            checkInDate,
+            String(
+              (editingCheckIn as any).plannedCheckOutDate ||
+                (editingCheckIn as any).checkoutUndoSnapshot?.guest?.checkOutDate ||
+                ''
+            ).slice(0, 10)
+          )
+        )
+      : rawDateNights;
   const isEditingExistingDates = Boolean(editingCheckIn || selectedBooking);
   const isFutureAdvanceArrival = Boolean(!editingCheckIn && !selectedBooking && checkInDate > todayIstStr);
   const isSameDayStay = Boolean(checkInDate && checkOutDate && checkInDate === checkOutDate);
@@ -2823,13 +2879,38 @@ export default function CheckInFormView({
     setExtraBedCount(Math.max(1, Number(c.extraBedCount) || 1));
     setExtraBedRate(c.extraBedRate !== undefined ? Number(c.extraBedRate) : 500);
     setExtraBedNightsOverride(c.extraBedNights ? Number(c.extraBedNights) : '');
-    const cSavedExtraPax = Number(c.extraPersonChargeApplied || c.extraPersonChargesApplied || 0);
-    setApplyExtraPersonCharge(Boolean(c.hasExtraPerson || cSavedExtraPax > 0));
-    setExtraPersonQty(Math.max(1, Number(c.extraPersonCount) || 1));
-    setExtraPersonRateOverride(
-      c.extraPersonRate !== undefined && Number(c.extraPersonRate) >= 0 ? Number(c.extraPersonRate) : ''
+    const linkedBkgForExtras = bookings.find(
+      b => b.id === c.id || (c.bookingId && b.id === c.bookingId)
     );
-    setExtraPersonNightsOverride(c.extraPersonNights ? Number(c.extraPersonNights) : '');
+    const cSavedExtraPax = Number(
+      c.extraPersonChargeApplied ||
+        c.extraPersonChargesApplied ||
+        linkedBkgForExtras?.extraPersonChargeApplied ||
+        0
+    );
+    const cEpRate =
+      c.extraPersonRate !== undefined && Number(c.extraPersonRate) >= 0
+        ? Number(c.extraPersonRate)
+        : linkedBkgForExtras?.extraPersonRate !== undefined && Number(linkedBkgForExtras.extraPersonRate) >= 0
+        ? Number(linkedBkgForExtras.extraPersonRate)
+        : undefined;
+    const cEpNights =
+      Number(c.extraPersonNights || linkedBkgForExtras?.extraPersonNights || 0) || undefined;
+    const cEpQtyRaw = Number(c.extraPersonCount || linkedBkgForExtras?.extraPersonCount || 0);
+    const cEpQtyInferred =
+      cEpQtyRaw > 0
+        ? cEpQtyRaw
+        : cSavedExtraPax > 0 && cEpRate && cEpRate > 0
+        ? Math.max(1, Math.round(cSavedExtraPax / (cEpRate * (cEpNights || 1))))
+        : 1;
+    const shouldApplyExtraPax = Boolean(
+      c.hasExtraPerson || linkedBkgForExtras?.hasExtraPerson || cSavedExtraPax > 0
+    );
+    extraChargeTouchedRef.current = true;
+    setApplyExtraPersonCharge(shouldApplyExtraPax);
+    setExtraPersonQty(Math.max(1, cEpQtyInferred));
+    setExtraPersonRateOverride(cEpRate !== undefined ? cEpRate : '');
+    setExtraPersonNightsOverride(cEpNights ? cEpNights : '');
     setManualExtraPaxCount('');
     setCheckedInBy(c.checkedInBy || loggedInUser || 'Front Desk Executive');
     setGuestSignatureData(c.guestSignatureData || '');
@@ -11724,12 +11805,17 @@ export default function CheckInFormView({
                     {displayedCheckins.map((c) => {
                       const isGroup = c.isGroupCheckIn || (c.bookedRooms && c.bookedRooms.length > 1);
                       const hasExtraBed = c.hasExtraBed;
+                      const extraPersonAmt = Number(c.extraPersonChargeApplied || c.extraPersonChargesApplied || 0);
+                      const hasExtraPerson = Boolean(c.hasExtraPerson || extraPersonAmt > 0);
                       const isForeign = c.cFormData || (c.nationality && c.nationality.toLowerCase() !== 'indian');
                       const nights = calcStayDays(c.checkInDate, c.checkOutDate);
-                      const extraPaid = (c.payments || [])
-                        .filter(p => p.paymentType !== 'Advance Deposit')
-                        .reduce((sum, p) => sum + p.amount, 0);
-                      const totalPaid = (c.advanceAmount || 0) + extraPaid;
+                      const structuredPaySum = (c.payments || [])
+                        .filter(p => Number(p?.amount) > 0 && !String(p?.notes || '').toLowerCase().includes('marked as due'))
+                        .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+                      const totalPaid =
+                        structuredPaySum > 0
+                          ? structuredPaySum
+                          : (c.advanceAmount || 0) + (c.cashAmountPaid || 0) + (c.onlineAmountPaid || 0);
                       const extrasSum = (c.extraCharges || [])
                         .filter(e => !String(e.id || '').startsWith('ALLOC-CHK-') && !String(e.id || '').startsWith('AUX-CHK-'))
                         .reduce((sum, e) => sum + e.amount, 0);
@@ -11769,6 +11855,11 @@ export default function CheckInFormView({
                             <div>Out: <span className="font-bold">{c.checkOutDate}</span> ({nights} Nights)</div>
                           </td>
                           <td className="p-3 space-y-1">
+                            {hasExtraPerson && extraPersonAmt > 0 && (
+                              <span className="inline-block text-[10px] font-mono font-bold text-purple-900 bg-purple-100 px-2 py-0.5 rounded border border-purple-300">
+                                Extra Person ({c.extraPersonCount || 1} × ₹{c.extraPersonRate || 500} × {c.extraPersonNights || nights}N)
+                              </span>
+                            )}
                             {hasExtraBed && (
                               <span className="inline-block text-[10px] font-mono font-bold text-amber-900 bg-amber-100 px-2 py-0.5 rounded border border-amber-300">
                                 Extra Bed ({c.extraBedCount || 1} Bed @ ₹{c.extraBedRate || 500})
@@ -11795,12 +11886,15 @@ export default function CheckInFormView({
                                 ))}
                               </div>
                             )}
-                            {!hasExtraBed && !isForeign && !isGroup && !(c.allocatedServices && c.allocatedServices.length > 0) && (
+                            {!hasExtraPerson && !hasExtraBed && !isForeign && !isGroup && !(c.allocatedServices && c.allocatedServices.length > 0) && (
                               <span className="text-gray-400 italic text-[11px]">Standard Check-In</span>
                             )}
                           </td>
                           <td className="p-3 text-right font-mono font-bold">
                             ₹{(c.roomRate || 0).toLocaleString()} / Nt
+                            {hasExtraPerson && extraPersonAmt > 0 && (
+                              <div className="text-[10px] text-purple-800">+ ₹{extraPersonAmt.toLocaleString('en-IN')} Extra Person</div>
+                            )}
                             {hasExtraBed && c.extraBedTotal && (
                               <div className="text-[10px] text-amber-800">+ ₹{c.extraBedTotal} Bed Charge</div>
                             )}
@@ -11917,45 +12011,114 @@ export default function CheckInFormView({
                     </div>
 
                     {/* Staying Logistics & Contact */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                      <div className="p-3 bg-white border border-slate-200 rounded-xl space-y-1.5">
-                        <span className="text-[10px] font-mono text-slate-500 uppercase font-bold block border-b pb-1">Stay Schedule</span>
-                        <div className="flex justify-between py-0.5"><span className="text-slate-500">Check-In:</span><span className="font-bold">{selectedCheckInForView.checkInDate}</span></div>
-                        <div className="flex justify-between py-0.5"><span className="text-slate-500">Check-Out:</span><span className="font-bold">{selectedCheckInForView.checkOutDate}</span></div>
-                        <div className="flex justify-between py-0.5"><span className="text-slate-500">Duration:</span><span className="font-bold">{calcStayDays(selectedCheckInForView.checkInDate, selectedCheckInForView.checkOutDate)} Night(s)</span></div>
-                        <div className="flex justify-between py-0.5"><span className="text-slate-500">Base Tariff:</span><span className="font-bold font-mono">₹{(selectedCheckInForView.roomRate || 0).toLocaleString()}/Nt</span></div>
-                      </div>
+                    {(() => {
+                      const viewNights = Math.max(
+                        calcStayDays(selectedCheckInForView.checkInDate, selectedCheckInForView.checkOutDate),
+                        Number((selectedCheckInForView as any).nights) || 0,
+                        selectedCheckInForView.checkedOutDateTime &&
+                          selectedCheckInForView.checkInDate === selectedCheckInForView.checkOutDate
+                          ? calcStayDays(
+                              selectedCheckInForView.checkInDate,
+                              String(
+                                (selectedCheckInForView as any).plannedCheckOutDate ||
+                                  (selectedCheckInForView as any).checkoutUndoSnapshot?.guest?.checkOutDate ||
+                                  ''
+                              ).slice(0, 10)
+                            )
+                          : 0
+                      );
+                      const viewEpAmt = Number(
+                        selectedCheckInForView.extraPersonChargeApplied ||
+                          selectedCheckInForView.extraPersonChargesApplied ||
+                          0
+                      );
+                      const viewEbAmt = Number(
+                        selectedCheckInForView.extraBedTotal ||
+                          (selectedCheckInForView.hasExtraBed
+                            ? Math.max(1, Number(selectedCheckInForView.extraBedCount) || 1) *
+                              Number(selectedCheckInForView.extraBedRate || 0) *
+                              (Number(selectedCheckInForView.extraBedNights) || viewNights)
+                            : 0)
+                      );
+                      const viewDiscount = Number(
+                        selectedCheckInForView.discount ?? selectedCheckInForView.discountAmount ?? 0
+                      );
+                      const viewPaidFromArray = (selectedCheckInForView.payments || [])
+                        .filter(p => Number(p?.amount) > 0 && !String(p?.notes || '').toLowerCase().includes('marked as due'))
+                        .reduce((s, p) => s + Number(p.amount || 0), 0);
+                      const viewTotalPaid =
+                        viewPaidFromArray > 0
+                          ? viewPaidFromArray
+                          : Number(selectedCheckInForView.advanceAmount || 0) +
+                            Number(selectedCheckInForView.cashAmountPaid || 0) +
+                            Number(selectedCheckInForView.onlineAmountPaid || 0);
+                      return (
+                        <>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                            <div className="p-3 bg-white border border-slate-200 rounded-xl space-y-1.5">
+                              <span className="text-[10px] font-mono text-slate-500 uppercase font-bold block border-b pb-1">Stay Schedule</span>
+                              <div className="flex justify-between py-0.5"><span className="text-slate-500">Check-In:</span><span className="font-bold">{selectedCheckInForView.checkInDate}</span></div>
+                              <div className="flex justify-between py-0.5"><span className="text-slate-500">Check-Out:</span><span className="font-bold">{selectedCheckInForView.checkOutDate}</span></div>
+                              <div className="flex justify-between py-0.5"><span className="text-slate-500">Duration:</span><span className="font-bold">{viewNights} Night(s)</span></div>
+                              <div className="flex justify-between py-0.5"><span className="text-slate-500">Base Tariff:</span><span className="font-bold font-mono">₹{(selectedCheckInForView.roomRate || 0).toLocaleString('en-IN')}/Nt (₹{((selectedCheckInForView.roomRate || 0) * viewNights).toLocaleString('en-IN')})</span></div>
+                              {viewEpAmt > 0 && (
+                                <div className="flex justify-between py-0.5 text-purple-900">
+                                  <span>
+                                    Extra Person
+                                    {selectedCheckInForView.extraPersonCount && selectedCheckInForView.extraPersonRate
+                                      ? ` (${selectedCheckInForView.extraPersonCount}×₹${selectedCheckInForView.extraPersonRate}×${selectedCheckInForView.extraPersonNights || viewNights}N)`
+                                      : ''}:
+                                  </span>
+                                  <span className="font-bold font-mono">+ ₹{viewEpAmt.toLocaleString('en-IN')}</span>
+                                </div>
+                              )}
+                              {viewEbAmt > 0 && (
+                                <div className="flex justify-between py-0.5 text-amber-900">
+                                  <span>Extra Bed:</span>
+                                  <span className="font-bold font-mono">+ ₹{viewEbAmt.toLocaleString('en-IN')}</span>
+                                </div>
+                              )}
+                              {viewDiscount > 0 && (
+                                <div className="flex justify-between py-0.5 text-emerald-700">
+                                  <span>Discount:</span>
+                                  <span className="font-bold font-mono">- ₹{viewDiscount.toLocaleString('en-IN')}</span>
+                                </div>
+                              )}
+                            </div>
 
-                      <div className="p-3 bg-white border border-slate-200 rounded-xl space-y-1.5">
-                        <span className="text-[10px] font-mono text-slate-500 uppercase font-bold block border-b pb-1">Contact & ID Proof</span>
-                        <div className="flex justify-between py-0.5"><span className="text-slate-500">Mobile:</span><span className="font-bold">{selectedCheckInForView.mobile}</span></div>
-                        <div className="flex justify-between py-0.5"><span className="text-slate-500">Email:</span><span className="font-bold truncate max-w-[150px]">{selectedCheckInForView.email || 'N/A'}</span></div>
-                        <div className="flex justify-between py-0.5"><span className="text-slate-500">{selectedCheckInForView.idType || 'ID'}:</span><span className="font-bold font-mono">{selectedCheckInForView.idNumber || selectedCheckInForView.aadhaarNumber || 'Verified'}</span></div>
-                        <div className="flex justify-between py-0.5"><span className="text-slate-500">Address:</span><span className="font-bold truncate max-w-[150px]">{selectedCheckInForView.address || 'N/A'}</span></div>
-                      </div>
-                    </div>
+                            <div className="p-3 bg-white border border-slate-200 rounded-xl space-y-1.5">
+                              <span className="text-[10px] font-mono text-slate-500 uppercase font-bold block border-b pb-1">Contact & ID Proof</span>
+                              <div className="flex justify-between py-0.5"><span className="text-slate-500">Mobile:</span><span className="font-bold">{selectedCheckInForView.mobile}</span></div>
+                              <div className="flex justify-between py-0.5"><span className="text-slate-500">Email:</span><span className="font-bold truncate max-w-[150px]">{selectedCheckInForView.emailAddress || (selectedCheckInForView as any).email || 'N/A'}</span></div>
+                              <div className="flex justify-between py-0.5"><span className="text-slate-500">{selectedCheckInForView.idType || 'ID'}:</span><span className="font-bold font-mono">{selectedCheckInForView.idNumber || selectedCheckInForView.aadhaarNumber || 'Verified'}</span></div>
+                              <div className="flex justify-between py-0.5"><span className="text-slate-500">Address:</span><span className="font-bold truncate max-w-[150px]">{selectedCheckInForView.address || 'N/A'}</span></div>
+                            </div>
+                          </div>
 
-                    {/* Financial Summary */}
-                    <div className="p-3.5 bg-luxury-brown-950 text-white rounded-xl space-y-2 font-mono">
-                      <div className="flex justify-between items-center border-b border-white/20 pb-1.5">
-                        <span className="text-luxury-gold-200 font-bold uppercase text-[10px]">Payment & Ledger Overview</span>
-                        <span className="text-[10px] text-white/70">ID: {selectedCheckInForView.id}</span>
-                      </div>
-                      <div className="grid grid-cols-3 gap-2 text-center pt-1">
-                        <div>
-                          <span className="text-white/60 text-[9px] uppercase block">Total Charges</span>
-                          <span className="font-bold text-xs">₹{(((selectedCheckInForView as any).finalAmount || selectedCheckInForView.totalAmount || 0)).toLocaleString()}</span>
-                        </div>
-                        <div>
-                          <span className="text-emerald-400 text-[9px] uppercase block">Advance / Paid</span>
-                          <span className="font-bold text-xs text-emerald-300">₹{(selectedCheckInForView.advanceAmount || 0).toLocaleString()}</span>
-                        </div>
-                        <div>
-                          <span className="text-rose-400 text-[9px] uppercase block">Balance Due</span>
-                          <span className="font-bold text-xs text-rose-300">₹{(selectedCheckInForView.pendingAmount || 0).toLocaleString()}</span>
-                        </div>
-                      </div>
-                    </div>
+                          {/* Financial Summary */}
+                          <div className="p-3.5 bg-luxury-brown-950 text-white rounded-xl space-y-2 font-mono">
+                            <div className="flex justify-between items-center border-b border-white/20 pb-1.5">
+                              <span className="text-luxury-gold-200 font-bold uppercase text-[10px]">Payment & Ledger Overview</span>
+                              <span className="text-[10px] text-white/70">ID: {selectedCheckInForView.id}</span>
+                            </div>
+                            <div className="grid grid-cols-3 gap-2 text-center pt-1">
+                              <div>
+                                <span className="text-white/60 text-[9px] uppercase block">Total Charges</span>
+                                <span className="font-bold text-xs">₹{(((selectedCheckInForView as any).finalAmount || selectedCheckInForView.totalAmount || 0)).toLocaleString('en-IN')}</span>
+                              </div>
+                              <div>
+                                <span className="text-emerald-400 text-[9px] uppercase block">Total Paid</span>
+                                <span className="font-bold text-xs text-emerald-300">₹{viewTotalPaid.toLocaleString('en-IN')}</span>
+                              </div>
+                              <div>
+                                <span className="text-rose-400 text-[9px] uppercase block">Balance Due</span>
+                                <span className="font-bold text-xs text-rose-300">₹{(selectedCheckInForView.pendingAmount || 0).toLocaleString('en-IN')}</span>
+                              </div>
+                            </div>
+                          </div>
+                        </>
+                      );
+                    })()}
                   </div>
 
                   {/* Modal Footer */}

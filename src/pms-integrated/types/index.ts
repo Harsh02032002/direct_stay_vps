@@ -205,8 +205,15 @@ export interface BookingRecord {
   extraBedCount?: number;
   extraBedRate?: number;
   extraBedCharges?: number;
+  baseRoomCharges?: number;
+  hasExtraPerson?: boolean;
+  extraPersonCount?: number;
+  extraPersonRate?: number;
+  extraPersonNights?: number;
   extraPersonCharges?: number;
   earlyCheckInCharge?: number;
+  lateCheckOutCharge?: number;
+  fineCharges?: number;
 }
 
 export type InvoiceScope = 'Only Booking' | 'Only Other Services' | 'Booking + Other Services';
@@ -230,6 +237,11 @@ export interface InvoiceRecord {
   checkInDateTime: string;
   checkOutDateTime: string;
   bookedOnDateTime: string;
+  arrivalTime?: string;
+  departureTime?: string;
+  checkedOutDateTime?: string;
+  plannedCheckOutDate?: string;
+  isEarlyCheckOut?: boolean;
   nights: number;
   roomCharges: number;
   otherServicesCharges: number;

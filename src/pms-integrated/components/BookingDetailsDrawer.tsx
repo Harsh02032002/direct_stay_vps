@@ -342,6 +342,36 @@ export default function BookingDetailsDrawer({
                 </strong>
               </div>
             ))}
+            {(booking.extraPersonCharges || 0) > 0 && (
+              <div className="p-3 rounded-xl border border-amber-200 bg-amber-50/70 flex items-center justify-between">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-bold text-amber-950">Extra Person Charges</span>
+                  {booking.extraPersonCount && booking.extraPersonRate ? (
+                    <span className="px-2 py-0.5 rounded bg-amber-900 text-white text-[10px] font-mono font-bold">
+                      {booking.extraPersonCount} × ₹{booking.extraPersonRate} × {booking.extraPersonNights || booking.nights}N
+                    </span>
+                  ) : null}
+                </div>
+                <strong className="font-mono text-amber-950">
+                  {formatINRDecimal(booking.extraPersonCharges || 0)}
+                </strong>
+              </div>
+            )}
+            {(booking.extraBedCharges || 0) > 0 && (
+              <div className="p-3 rounded-xl border border-amber-200 bg-amber-50/40 flex items-center justify-between">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-bold text-slate-900">Extra Bed / Mattress</span>
+                  {booking.extraBedCount && booking.extraBedRate ? (
+                    <span className="px-2 py-0.5 rounded bg-slate-700 text-white text-[10px] font-mono font-bold">
+                      {booking.extraBedCount} × ₹{booking.extraBedRate}
+                    </span>
+                  ) : null}
+                </div>
+                <strong className="font-mono text-slate-900">
+                  {formatINRDecimal(booking.extraBedCharges || 0)}
+                </strong>
+              </div>
+            )}
           </div>
 
           {/* Other Services Section matching video 08:35 */}
@@ -553,28 +583,80 @@ export default function BookingDetailsDrawer({
           </div>
 
           {/* Financial Breakdown */}
-          <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
-            <div className="flex justify-between">
-              <span className="text-slate-600">Total Room Cost:</span>
-              <strong className="font-mono">{formatINRDecimal(booking.roomSubtotal)}</strong>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-600">Other Services:</span>
-              <strong className="font-mono">{formatINRDecimal(booking.otherServicesTotal)}</strong>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-600">Total Tax ({booking.taxRate}%):</span>
-              <strong className="font-mono">{formatINRDecimal(booking.taxAmount)}</strong>
-            </div>
-            <div className="flex justify-between text-emerald-700">
-              <span>Discount:</span>
-              <strong className="font-mono">- {formatINRDecimal(booking.discountAmount)}</strong>
-            </div>
-            <div className="flex justify-between pt-2 border-t border-slate-300 text-sm font-extrabold text-[#17120F]">
-              <span>Total Payable:</span>
-              <span className="font-mono">{formatINRDecimal(booking.totalPayable)}</span>
-            </div>
-          </div>
+          {(() => {
+            const extraPersonAmt = Number(booking.extraPersonCharges || 0);
+            const extraBedAmt = Number(booking.extraBedCharges || 0);
+            const earlyLateAmt = Number(booking.earlyCheckInCharge || 0) + Number(booking.lateCheckOutCharge || 0);
+            const fineAmt = Number(booking.fineCharges || 0);
+            const hasGranularRoom =
+              booking.baseRoomCharges !== undefined || extraPersonAmt > 0 || extraBedAmt > 0 || earlyLateAmt > 0;
+            const displayBaseRoom = hasGranularRoom
+              ? Number(
+                  booking.baseRoomCharges ??
+                    Math.max(0, booking.roomSubtotal - extraPersonAmt - extraBedAmt - earlyLateAmt)
+                )
+              : booking.roomSubtotal;
+            const displayOtherServices =
+              fineAmt > 0
+                ? Math.max(0, Math.round((booking.otherServicesTotal - fineAmt) * 100) / 100)
+                : booking.otherServicesTotal;
+            return (
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                <div className="flex justify-between">
+                  <span className="text-slate-600">
+                    {hasGranularRoom ? `Room Tariff (${booking.nights}N):` : 'Total Room Cost:'}
+                  </span>
+                  <strong className="font-mono">{formatINRDecimal(displayBaseRoom)}</strong>
+                </div>
+                {extraPersonAmt > 0 && (
+                  <div className="flex justify-between text-amber-900">
+                    <span>
+                      Extra Person Charges
+                      {booking.extraPersonCount && booking.extraPersonRate
+                        ? ` (${booking.extraPersonCount} × ₹${booking.extraPersonRate} × ${booking.extraPersonNights || booking.nights}N)`
+                        : ''}
+                      :
+                    </span>
+                    <strong className="font-mono">{formatINRDecimal(extraPersonAmt)}</strong>
+                  </div>
+                )}
+                {extraBedAmt > 0 && (
+                  <div className="flex justify-between text-slate-700">
+                    <span>Extra Bed / Mattress:</span>
+                    <strong className="font-mono">{formatINRDecimal(extraBedAmt)}</strong>
+                  </div>
+                )}
+                {earlyLateAmt > 0 && (
+                  <div className="flex justify-between text-slate-700">
+                    <span>Early Check-In / Late Check-Out:</span>
+                    <strong className="font-mono">{formatINRDecimal(earlyLateAmt)}</strong>
+                  </div>
+                )}
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Other Services:</span>
+                  <strong className="font-mono">{formatINRDecimal(displayOtherServices)}</strong>
+                </div>
+                {fineAmt > 0 && (
+                  <div className="flex justify-between text-rose-700">
+                    <span>Damage / Fine (Non-Taxable):</span>
+                    <strong className="font-mono">{formatINRDecimal(fineAmt)}</strong>
+                  </div>
+                )}
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Total Tax ({booking.taxRate}%):</span>
+                  <strong className="font-mono">{formatINRDecimal(booking.taxAmount)}</strong>
+                </div>
+                <div className="flex justify-between text-emerald-700">
+                  <span>Discount:</span>
+                  <strong className="font-mono">- {formatINRDecimal(booking.discountAmount)}</strong>
+                </div>
+                <div className="flex justify-between pt-2 border-t border-slate-300 text-sm font-extrabold text-[#17120F]">
+                  <span>Total Payable:</span>
+                  <span className="font-mono">{formatINRDecimal(booking.totalPayable)}</span>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Invoice Scope Pills matching video 08:35: "Only Booking" vs "Booking + Other Services" */}
           <div className="space-y-2">

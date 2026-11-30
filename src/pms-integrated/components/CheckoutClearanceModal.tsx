@@ -591,9 +591,35 @@ export default function CheckoutClearanceModal({
             </div>
             <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200">
               <span className="text-[10px] font-mono uppercase text-slate-400 block">Stay Duration</span>
-              <span className="font-bold text-slate-900 text-xs">
-                {nights} Night(s) • Rm {roomDisplay}
-              </span>
+              {(() => {
+                const { effectiveCheckOutDate, wasAutoUpdated } = resolveActualCheckOutDate({
+                  checkInDate,
+                  plannedCheckOutDate: checkOutDate,
+                  isOpenStay: booking.isOpenStay,
+                  actualDateStr: getLocalTodayDateStr(),
+                });
+                const actualDays = Math.max(
+                  0,
+                  Math.round(
+                    (new Date(`${effectiveCheckOutDate}T00:00:00`).getTime() -
+                      new Date(`${checkInDate.slice(0, 10)}T00:00:00`).getTime()) /
+                      86400000
+                  )
+                );
+                const isEarlyDiff = wasAutoUpdated && actualDays < nights;
+                return (
+                  <>
+                    <span className="font-bold text-slate-900 text-xs block">
+                      {nights} Billable Night(s) • Rm {roomDisplay}
+                    </span>
+                    {isEarlyDiff && (
+                      <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200 text-[9.5px] font-mono font-bold">
+                        Early Out ({actualDays === 0 ? 'Same-Day' : `${actualDays}N actual`}) • Policy billed
+                      </span>
+                    )}
+                  </>
+                );
+              })()}
             </div>
             <div className="p-2.5 bg-amber-50 rounded-xl border border-amber-200">
               <span className="text-[10px] font-mono uppercase text-amber-800 block">Room & Stay Tariff</span>

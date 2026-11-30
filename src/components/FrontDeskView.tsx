@@ -23,7 +23,9 @@ import {
   allocateInvoiceNumber,
   buildInvoiceRecord,
   buildStayBill,
+  formatIstTime12h,
   isActiveInvoice,
+  isSeparateFoodOnlyInvoiceRecord,
   requestAtomicGrcNumber,
   resolveConsistentInvoiceTotals,
   toGrcPrintData,
@@ -1413,16 +1415,21 @@ export default function FrontDeskView({
         .reduce((s, p) => s + (Number(p.amount) || 0), 0)
     );
 
-    const { effectiveCheckOutDate: resolvedEarlyOutDate } = resolveActualCheckOutDate({
+    const { effectiveCheckOutDate: resolvedEarlyOutDate, wasAutoUpdated: isEarlyCheckoutAuto } = resolveActualCheckOutDate({
       checkInDate: workingGuest.checkInDate,
       plannedCheckOutDate: workingGuest.checkOutDate,
       isOpenStay: (workingGuest as any).isOpenStay,
       actualDateStr: getLocalTodayDateStr(),
     });
+    const origPlannedCheckOut =
+      isEarlyCheckoutAuto && workingGuest.checkOutDate && workingGuest.checkOutDate !== resolvedEarlyOutDate
+        ? workingGuest.checkOutDate
+        : (workingGuest as any).plannedCheckOutDate;
 
     const finalizedGuest: GuestCheckIn = {
       ...workingGuest,
       checkOutDate: resolvedEarlyOutDate,
+      ...(origPlannedCheckOut ? ({ plannedCheckOutDate: origPlannedCheckOut, isEarlyCheckOut: true } as any) : {}),
       payments: nextPayments,
       paymentMethod: primaryCheckoutMethod as any,
       totalAmount: calc.grandTotal,
@@ -1611,6 +1618,14 @@ export default function FrontDeskView({
       settings: calc.settings,
     });
 
+    const checkoutTimeLabel = formatIstTime12h(nowIso);
+    const snapshotScheduleExtra = {
+      ...(finalizedGuest.arrivalTime ? { arrivalTime: finalizedGuest.arrivalTime } : {}),
+      ...(checkoutTimeLabel ? { departureTime: checkoutTimeLabel, checkOutTime: checkoutTimeLabel } : {}),
+      checkedOutDateTime: nowIso,
+      ...(origPlannedCheckOut ? { plannedCheckOutDate: origPlannedCheckOut, isEarlyCheckOut: true } : {}),
+    };
+
     const baseFallbackInvId = `INV-STAY-${finalizedGuest.id}`;
     const fallbackIdTaken = invoices.some(inv => inv && inv.id === baseFallbackInvId);
     const fallbackRecord = buildInvoiceRecord({
@@ -1638,6 +1653,7 @@ export default function FrontDeskView({
         extraBedCount: finalizedGuest.hasExtraBed ? finalizedGuest.extraBedCount || 1 : 0,
         extraBedRate: finalizedGuest.extraBedRate || 500,
         isFinalInvoice: true,
+        ...snapshotScheduleExtra,
         notes:
           calc.damageSum > 0
             ? `Includes Room Damage / Fine: ₹${calc.damageSum}`
@@ -1653,8 +1669,10 @@ export default function FrontDeskView({
       } as Invoice);
 
     // Attach structured paymentHistory when multiple payment records exist so Finance / Reports credit each mode separately
+    // Also snapshot check-in/check-out times onto finalized invoices so Undo Checkout never mutates historical snapshots
     const finalInvoice: Invoice = {
       ...rawFinalInvoice,
+      ...(snapshotScheduleExtra as any),
       paymentMethod: resolvedSummaryMethod as any,
       ...(nextPayments.length >= 1
         ? {
@@ -1718,6 +1736,10 @@ export default function FrontDeskView({
             amount: it.amount,
             date: it.dateLabel,
             roomNumber: finalizedGuest.roomNumber,
+            itemName: it.itemName,
+            quantity: it.qty,
+            rate: it.rate,
+            orderNo: it.orderNo,
           }))
         : [
             {
@@ -1741,19 +1763,20 @@ export default function FrontDeskView({
       const priorAdvanceForRoom = Math.min(calc.alreadyPaid, roomOnlyBillPrePay.grandTotal);
       const priorAdvanceForFood = Math.max(0, r2(calc.alreadyPaid - priorAdvanceForRoom));
 
+      const priorAdvRecForSplit = (workingGuest.payments || []).find((p) => p && Number(p.amount) > 0);
       const roomBillPayments: BillPayment[] = [];
       if (priorAdvanceForRoom > 0) {
         roomBillPayments.push({
-          id: `pay-room-adv-${finalizedGuest.id}`,
+          id: priorAdvRecForSplit?.id || `pay-room-adv-${finalizedGuest.id}`,
           amount: priorAdvanceForRoom,
-          method: String(workingGuest.paymentMethod || 'Advance'),
+          method: String(priorAdvRecForSplit?.paymentMethod || workingGuest.paymentMethod || 'Advance'),
           date: workingGuest.checkInDate || todayStr,
           note: 'Prior Advance Applied to Room Bill',
         });
       }
       splitRoomPayEntries.forEach((e, idx) => {
         roomBillPayments.push({
-          id: `pay-room-${finalizedGuest.id}-${idx + 1}`,
+          id: `${checkoutPayId}-room-${idx + 1}`,
           amount: e.amount,
           method: e.method,
           date: todayStr,
@@ -1767,14 +1790,14 @@ export default function FrontDeskView({
         foodBillPayments.push({
           id: `pay-food-adv-${finalizedGuest.id}`,
           amount: priorAdvanceForFood,
-          method: String(workingGuest.paymentMethod || 'Advance'),
+          method: String(priorAdvRecForSplit?.paymentMethod || workingGuest.paymentMethod || 'Advance'),
           date: workingGuest.checkInDate || todayStr,
           note: 'Excess Advance Applied to Food Bill',
         });
       }
       splitFoodPayEntries.forEach((e, idx) => {
         foodBillPayments.push({
-          id: `pay-food-${finalizedGuest.id}-${idx + 1}`,
+          id: `${checkoutPayId}-food-${idx + 1}`,
           amount: e.amount,
           method: e.method,
           date: todayStr,
@@ -1824,6 +1847,7 @@ export default function FrontDeskView({
             isFoodRoomSplitSettled: true,
             invoiceScope: 'room_only',
             foodCharges: 0,
+            ...snapshotScheduleExtra,
             notes: `Room-Only Split Invoice (Food billed separately)${calc.damageSum > 0 ? ` • Includes Room Damage / Fine: ₹${calc.damageSum}` : ''}`,
           },
         }) as Invoice),
@@ -1866,6 +1890,7 @@ export default function FrontDeskView({
             invoiceScope: 'food_only',
             parentInvoiceId: roomSplitInv.id,
             roomCharges: 0,
+            ...snapshotScheduleExtra,
             notes: `Separate Restaurant & Food Invoice (Linked to Room Invoice ${roomSplitInv.invoiceNumber})`,
           },
         }) as Invoice),
@@ -2049,6 +2074,12 @@ export default function FrontDeskView({
     const nowIso = new Date().toISOString();
     const undoDateStr = nowIso.slice(0, 10);
     const undoActor = loggedInUser || currentRole || 'Front Desk';
+    const origCheckedOutDateTime = String(guest.checkedOutDateTime || '').trim();
+    const origDepartureTime = formatIstTime12h(origCheckedOutDateTime);
+    const origArrivalTime = String(guest.arrivalTime || '').trim();
+    const origPlannedCheckOut = String(
+      (guest as any).plannedCheckOutDate || snap?.guest?.checkOutDate || snap?.booking?.checkOutDate || ''
+    ).slice(0, 10);
     const {
       checkoutUndoSnapshot: _snap,
       checkedOutDateTime: _outAt,
@@ -2247,8 +2278,27 @@ export default function FrontDeskView({
           ? targetCheckoutInv.paymentHistory.map((p: any) => ({ ...p }))
           : [];
 
+        const snapshotBackfillFor = (inv: Invoice): Partial<Invoice> => {
+          const anyI = inv as any;
+          const out: Record<string, any> = {};
+          if (!anyI.arrivalTime && origArrivalTime) out.arrivalTime = origArrivalTime;
+          if (!anyI.departureTime && !anyI.checkOutTime && origDepartureTime) {
+            out.departureTime = origDepartureTime;
+            out.checkOutTime = origDepartureTime;
+          }
+          if (!anyI.checkedOutDateTime && origCheckedOutDateTime) {
+            out.checkedOutDateTime = origCheckedOutDateTime;
+          }
+          if (!anyI.plannedCheckOutDate && origPlannedCheckOut && String(inv.checkOutDate || '').slice(0, 10) !== origPlannedCheckOut) {
+            out.plannedCheckOutDate = origPlannedCheckOut;
+            out.isEarlyCheckOut = true;
+          }
+          return out;
+        };
+
         const creditNoteInvoice: Invoice = {
           ...targetCheckoutInv,
+          ...snapshotBackfillFor(targetCheckoutInv),
           id: creditNoteId,
           invoiceNumber: creditNoteNumber,
           invoiceType: 'Credit Note',
@@ -2288,18 +2338,33 @@ export default function FrontDeskView({
           notes: `Credit Note / Reversal for Undo Check-Out of ${targetCheckoutInv.invoiceNumber} by ${undoActor} (${nowIso})`,
         };
 
-        const supersededInvoices = invoices.map(inv =>
-          inv.id === targetCheckoutInv.id
-            ? {
-                ...inv,
-                isSuperseded: true,
-                invoiceStatus: 'Superseded' as const,
-                supersededByInvoiceId: creditNoteId,
-                supersededByInvoiceNumber: creditNoteNumber,
-                supersededAt: nowIso,
-              }
-            : inv
-        );
+        const supersededInvoices = invoices.map(inv => {
+          if (inv.id === targetCheckoutInv.id) {
+            return {
+              ...inv,
+              ...snapshotBackfillFor(inv),
+              isSuperseded: true,
+              invoiceStatus: 'Superseded' as const,
+              supersededByInvoiceId: creditNoteId,
+              supersededByInvoiceNumber: creditNoteNumber,
+              supersededAt: nowIso,
+            };
+          }
+          // Freeze missing snapshot timestamp metadata on historical invoices of this stay (e.g. INV/...-F)
+          // before guest.checkedOutDateTime is cleared, without altering any financial amounts or status.
+          const belongsToStay =
+            inv &&
+            !(inv as any).isCreditNote &&
+            inv.invoiceType !== 'Credit Note' &&
+            (inv.bookingId === guest.id || inv.checkInId === guest.id || (matchedUndoBooking && inv.bookingId === matchedUndoBooking.id));
+          if (belongsToStay) {
+            const backfill = snapshotBackfillFor(inv);
+            if (Object.keys(backfill).length > 0) {
+              return { ...inv, ...backfill };
+            }
+          }
+          return inv;
+        });
         onUpdateInvoices([creditNoteInvoice, ...supersededInvoices]);
       } else if (snap) {
         if (snap.hadInvoice && snap.invoice) {
@@ -5137,6 +5202,11 @@ export default function FrontDeskView({
                             <span className="inline-block text-[10.5px] font-mono font-semibold text-slate-500 mt-0.5">
                               Guests: {guest.numGuests || 1} Adult(s)
                             </span>
+                            {Number(guest.extraPersonChargeApplied || guest.extraPersonChargesApplied || 0) > 0 && (
+                              <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-purple-50 text-purple-800 border border-purple-200 font-mono text-[9.5px] font-bold">
+                                +Extra Pax ₹{Number(guest.extraPersonChargeApplied || guest.extraPersonChargesApplied || 0).toLocaleString('en-IN')}
+                              </span>
+                            )}
                           </td>
                           <td className="p-3.5 whitespace-nowrap">
                             <span className="inline-flex items-center gap-1.5 font-mono font-semibold text-[#263449] text-xs">
@@ -7674,14 +7744,20 @@ export default function FrontDeskView({
                         Room {editGuestRoomNo}
                       </span>
                     </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                    <div className={`grid grid-cols-2 ${calc.extraPersonChargeApplied > 0 ? 'sm:grid-cols-6' : 'sm:grid-cols-5'} gap-2`}>
                       <div>
                         <span className="text-[#5A6B82] block text-[9px] uppercase font-semibold">Room + Extra Bed</span>
                         <span className="font-bold text-[#17120F]">₹{calc.roomAndBed.toLocaleString('en-IN')}</span>
                       </div>
+                      {calc.extraPersonChargeApplied > 0 && (
+                        <div>
+                          <span className="text-purple-700 block text-[9px] uppercase font-semibold">Extra Person</span>
+                          <span className="font-bold text-purple-900">₹{calc.extraPersonChargeApplied.toLocaleString('en-IN')}</span>
+                        </div>
+                      )}
                       <div>
                         <span className="text-[#5A6B82] block text-[9px] uppercase font-semibold">Other Stay Charges</span>
-                        <span className="font-bold text-[#263449]">₹{calc.otherStayCharges.toLocaleString('en-IN')}</span>
+                        <span className="font-bold text-[#263449]">₹{Math.max(0, calc.otherStayCharges - calc.extraPersonChargeApplied).toLocaleString('en-IN')}</span>
                       </div>
                       <div>
                         <span className="text-[#5A6B82] block text-[9px] uppercase font-semibold">Discount / GST ({calc.gstRate}%)</span>

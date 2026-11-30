@@ -611,6 +611,11 @@ export default function TodayBookingsView({
         numGuests: booking.adults + booking.children,
         roomNumber: booking.roomNumber,
         roomRate: rooms.find(r => r.number === booking.roomNumber)?.rate || 2500,
+        hasExtraPerson: Boolean((booking as any).hasExtraPerson || Number((booking as any).extraPersonChargeApplied || 0) > 0),
+        extraPersonCount: Number((booking as any).extraPersonCount || 0) || undefined,
+        extraPersonRate: Number((booking as any).extraPersonRate || 0) || undefined,
+        extraPersonNights: Number((booking as any).extraPersonNights || booking.nights || 1) || undefined,
+        extraPersonChargeApplied: Number((booking as any).extraPersonChargeApplied || 0) || undefined,
         totalAmount: getBookingAmountVal(booking),
         advanceAmount: booking.advanceAmount,
         cashAmountPaid: booking.paymentMethod === 'Cash' ? booking.advanceAmount : 0,
@@ -1598,6 +1603,11 @@ export default function TodayBookingsView({
         numGuests: booking.adults + booking.children,
         roomNumber: booking.roomNumber,
         roomRate: rooms.find(r => r.number === booking.roomNumber)?.rate || 2500,
+        hasExtraPerson: Boolean((booking as any).hasExtraPerson || Number((booking as any).extraPersonChargeApplied || 0) > 0),
+        extraPersonCount: Number((booking as any).extraPersonCount || 0) || undefined,
+        extraPersonRate: Number((booking as any).extraPersonRate || 0) || undefined,
+        extraPersonNights: Number((booking as any).extraPersonNights || booking.nights || 1) || undefined,
+        extraPersonChargeApplied: Number((booking as any).extraPersonChargeApplied || 0) || undefined,
         totalAmount: getBookingAmountVal(booking),
         advanceAmount: booking.advanceAmount,
         cashAmountPaid: booking.paymentMethod === 'Cash' ? booking.advanceAmount : 0,
@@ -2771,6 +2781,17 @@ export default function TodayBookingsView({
                   <p className="text-luxury-brown-500 mt-1">Check-in Date: <strong className="text-luxury-brown-900">{selectedGuestDetails.checkInDate}</strong></p>
                   <p className="text-luxury-brown-500 mt-1">Check-out Date: <strong className="text-luxury-brown-900">{selectedGuestDetails.checkOutDate}</strong></p>
                   <p className="text-luxury-brown-500 mt-1">Assigned Base Tariff: <strong className="text-luxury-brown-900">₹{Number(selectedGuestDetails.roomRate || 0).toLocaleString()}/night</strong></p>
+                  {Number(selectedGuestDetails.extraPersonChargeApplied || selectedGuestDetails.extraPersonChargesApplied || 0) > 0 && (
+                    <p className="text-purple-800 mt-1">
+                      Extra Person Charges:{' '}
+                      <strong className="text-purple-950 font-mono">
+                        ₹{Number(selectedGuestDetails.extraPersonChargeApplied || selectedGuestDetails.extraPersonChargesApplied || 0).toLocaleString('en-IN')}
+                        {selectedGuestDetails.extraPersonCount && selectedGuestDetails.extraPersonRate
+                          ? ` (${selectedGuestDetails.extraPersonCount} × ₹${selectedGuestDetails.extraPersonRate} × ${selectedGuestDetails.extraPersonNights || 1}N)`
+                          : ''}
+                      </strong>
+                    </p>
+                  )}
                   <p className="text-luxury-brown-500 mt-1">Checked-In By: <strong className="text-luxury-brown-900">{selectedGuestDetails.checkedInBy || 'Duty Officer'}</strong></p>
                   <p className="text-luxury-brown-500 mt-1">Logged Time: <strong className="text-luxury-brown-900">{selectedGuestDetails.registrationLoggedTime || selectedGuestDetails.checkInTime || 'Auto-Detected'}</strong></p>
                 </div>

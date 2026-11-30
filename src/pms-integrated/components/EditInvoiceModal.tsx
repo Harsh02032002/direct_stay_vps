@@ -192,12 +192,29 @@ export function assembleReissue(
     dateCreated: keepDate,
     invoiceStatus: 'Finalized',
   };
+  const origCheckInDate = String(clicked.checkInDate || '').slice(0, 10);
+  const origCheckOutDate = String(clicked.checkOutDate || '').slice(0, 10);
+  const preserveCheckInSnap = form.checkInDate === origCheckInDate;
+  const preserveCheckOutSnap = form.checkOutDate === origCheckOutDate;
   const commonExtra = {
     isFinalInvoice: true,
     bookingNo: clicked.bookingNo,
     notes: form.notes.trim(),
     revisedFromInvoiceNumber: oldNumbers.join(', ') || undefined,
     revisedAt: nowIso,
+    ...(preserveCheckInSnap && clicked.arrivalTime ? { arrivalTime: clicked.arrivalTime } : {}),
+    ...(preserveCheckOutSnap && (clicked.departureTime || clicked.checkOutTime)
+      ? {
+          departureTime: clicked.departureTime || clicked.checkOutTime,
+          checkOutTime: clicked.checkOutTime || clicked.departureTime,
+        }
+      : {}),
+    ...(preserveCheckOutSnap && clicked.checkedOutDateTime
+      ? { checkedOutDateTime: clicked.checkedOutDateTime }
+      : {}),
+    ...(preserveCheckOutSnap && clicked.plannedCheckOutDate
+      ? { plannedCheckOutDate: clicked.plannedCheckOutDate, isEarlyCheckOut: Boolean(clicked.isEarlyCheckOut ?? true) }
+      : {}),
   };
 
   const stamp = Date.now();
@@ -473,7 +490,12 @@ export default function EditInvoiceModal({
 
   if (!clicked || !group) return null;
 
-  const nights = nightsBetween(checkInDate, checkOutDate);
+  const origCheckInDate = String(clicked.checkInDate || '').slice(0, 10);
+  const origCheckOutDate = String(clicked.checkOutDate || '').slice(0, 10);
+  const nights =
+    checkInDate === origCheckInDate && checkOutDate === origCheckOutDate && Number(clicked.nights) > 0
+      ? Number(clicked.nights)
+      : nightsBetween(checkInDate, checkOutDate);
   const roomNoList = roomNumbers
     .split(',')
     .map((s) => s.trim())

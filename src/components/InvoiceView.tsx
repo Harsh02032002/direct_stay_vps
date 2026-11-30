@@ -21,7 +21,7 @@ import {
   normalizeBillSettings,
   r2,
 } from '../utils/billCalculator';
-import { buildInvoiceRecord, buildStayBill, isActiveInvoice, resolveConsistentInvoiceTotals } from '../utils/stayBilling';
+import { buildInvoiceRecord, buildStayBill, isActiveInvoice, isSeparateFoodOnlyInvoiceRecord, resolveConsistentInvoiceTotals, resolveInvoiceSnapshotSchedule, resolveStayDurationInfo } from '../utils/stayBilling';
 import InvoiceConditionsModal from './InvoiceConditionsModal';
 import { 
   FileText, Plus, Search, Mail, Phone, Printer, Download, Landmark, 
@@ -135,23 +135,6 @@ export default function InvoiceView({
   // Auto-select the guest's invoice or open checkout form when navigated via Check-Out or Invoice button
   useEffect(() => {
     if (selectedBookingForInvoice) {
-      const matchedInvoice =
-        invoices.find(
-          inv =>
-            isActiveInvoice(inv) &&
-            (inv.bookingId === selectedBookingForInvoice.id ||
-              inv.id === selectedBookingForInvoice.id)
-        ) ||
-        invoices.find(
-          inv =>
-            isActiveInvoice(inv) &&
-            inv.roomNumber === selectedBookingForInvoice.roomNumber &&
-            inv.guestName === selectedBookingForInvoice.guestName
-        ) ||
-        invoices.find(
-          inv => isActiveInvoice(inv) && inv.guestName === selectedBookingForInvoice.guestName
-        );
-
       const matchedCheckin =
         checkins.find(c => c.id === selectedBookingForInvoice.id && !c.checkedOutDateTime) ||
         checkins.find(c => c.roomNumber === selectedBookingForInvoice.roomNumber && !c.checkedOutDateTime) ||
@@ -162,6 +145,33 @@ export default function InvoiceView({
         String(selectedBookingForInvoice.status || '').toLowerCase() === 'checkedout' ||
         String(selectedBookingForInvoice.status || '').toLowerCase() === 'checked out' ||
         !matchedCheckin;
+
+      const isPrimaryStayInvoice = (inv: Invoice): boolean =>
+        isActiveInvoice(inv) && !isSeparateFoodOnlyInvoiceRecord(inv);
+
+      const findMatchingInvoice = (pred: (inv: Invoice) => boolean): Invoice | undefined =>
+        invoices.find(
+          inv =>
+            pred(inv) &&
+            (inv.bookingId === selectedBookingForInvoice.id ||
+              inv.id === selectedBookingForInvoice.id)
+        ) ||
+        invoices.find(
+          inv =>
+            pred(inv) &&
+            inv.roomNumber === selectedBookingForInvoice.roomNumber &&
+            inv.guestName === selectedBookingForInvoice.guestName
+        ) ||
+        invoices.find(
+          inv => pred(inv) && inv.guestName === selectedBookingForInvoice.guestName
+        );
+
+      // For an active In-House guest (including reopened stays after Undo Check-Out),
+      // never let a finalized separate food-only invoice (e.g. INV/2/2026-27-F) hijack
+      // the guest's active Room Folio.
+      const matchedInvoice =
+        findMatchingInvoice(isPrimaryStayInvoice) ||
+        (isCompletedCheckout ? findMatchingInvoice(isActiveInvoice) : undefined);
 
       if (matchedInvoice) {
         setSelectedInvoice(matchedInvoice);
@@ -1627,8 +1637,13 @@ export default function InvoiceView({
               const custAddr = selectedInvoice.guestAddress || checkinRecord?.address || bookingRecord?.address;
               const custNat = selectedInvoice.nationality || checkinRecord?.nationality || bookingRecord?.nationality || 'Indian';
               const vchNo = selectedInvoice.voucherNumber || checkinRecord?.voucherNumber || bookingRecord?.voucherNumber;
-              const arrTime = selectedInvoice.arrivalTime || checkinRecord?.arrivalTime || bookingRecord?.checkInTime || selectedInvoice.checkInTime || '12:00 PM';
-              const depTime = selectedInvoice.departureTime || checkinRecord?.departureTime || bookingRecord?.checkOutTime || selectedInvoice.checkOutTime || '11:00 AM';
+              const snapSchedule = resolveInvoiceSnapshotSchedule({
+                invoice: selectedInvoice,
+                checkin: checkinRecord,
+                booking: bookingRecord,
+              });
+              const arrTime = snapSchedule.checkInTime || (!snapSchedule.isHistoricalSnapshot ? '12:00 PM' : '');
+              const depTime = snapSchedule.checkOutTime || (!snapSchedule.isHistoricalSnapshot ? '11:00 AM' : '');
               return (
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-0.5">
@@ -1645,9 +1660,16 @@ export default function InvoiceView({
                   </div>
                   <div className="text-right space-y-0.5">
                     <p className="font-extrabold text-black uppercase text-xs tracking-wider mb-2">STAY DETAILS</p>
-                    <p>Check-In: <strong>{selectedInvoice.checkInDate} ({arrTime})</strong></p>
-                    <p>Check-Out: <strong>{selectedInvoice.checkOutDate || 'Open Stay'} ({depTime})</strong></p>
-                    <p>Duration: <strong>{selectedInvoice.isHourlyStay ? `${selectedInvoice.stayHours || 3} Hours (Day-Use)` : `${calcNightsCount(selectedInvoice.checkInDate, selectedInvoice.checkOutDate)} Night(s)`}</strong></p>
+                    <p>Check-In: <strong>{snapSchedule.checkInDate || selectedInvoice.checkInDate}{arrTime ? ` (${arrTime})` : ''}</strong></p>
+                    <p>Check-Out: <strong>{snapSchedule.checkOutDate || 'Open Stay'}{depTime ? ` (${depTime})` : ''}</strong></p>
+                    {(() => {
+                      const durInfo = snapSchedule.durationInfo;
+                      return (
+                        <p>
+                          Duration: <strong>{durInfo.durationLabel}</strong>
+                        </p>
+                      );
+                    })()}
                     <p>Occupants: <strong>{Number(checkinRecord?.adults || bookingRecord?.adults || 1)} Adult(s), {Number(checkinRecord?.children || bookingRecord?.children || 0)} Child(ren)</strong></p>
                     <p>Booking Source: <strong>{selectedInvoice.bookingSource || checkinRecord?.bookingSource || 'Walkin'}</strong></p>
                     <p>Room No: <strong>{selectedInvoice.roomNumber}</strong></p>
@@ -2142,7 +2164,7 @@ export default function InvoiceView({
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    downloadHotelInvoicePdf(inv, hotelSettings, matchedCheckin || undefined, matchedBooking || undefined);
+                                    downloadHotelInvoicePdf(inv, hotelSettings, matchedCheckin || undefined, matchedBooking || undefined, 'all', posOrders);
                                   }}
                                   className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-[#8B691E] border border-[#C49A3A]/60 rounded-lg text-[11px] font-bold whitespace-nowrap cursor-pointer inline-flex items-center gap-1"
                                   title="Download Invoice as PDF"
@@ -2151,6 +2173,26 @@ export default function InvoiceView({
                                 </button>
                               );
                             }
+                            const companionRoomInv =
+                              invoices.find(
+                                other =>
+                                  other.id !== inv.id &&
+                                  !other.isSuperseded &&
+                                  !(other as any).isCreditNote &&
+                                  (other.bookingId === inv.bookingId || other.checkInId === inv.checkInId) &&
+                                  (String((other as any).invoiceScope || '').toLowerCase() === 'room_only' ||
+                                    Number(other.roomCharges || 0) > 0)
+                              ) || inv;
+                            const companionFoodInv =
+                              invoices.find(
+                                other =>
+                                  other.id !== inv.id &&
+                                  !other.isSuperseded &&
+                                  !(other as any).isCreditNote &&
+                                  (other.bookingId === inv.bookingId || other.checkInId === inv.checkInId) &&
+                                  (String((other as any).invoiceScope || '').toLowerCase() === 'food_only' ||
+                                    String(other.invoiceNumber || '').toUpperCase().endsWith('-F'))
+                              ) || inv;
                             return (
                               <>
                                 <button
@@ -2158,7 +2200,7 @@ export default function InvoiceView({
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     openPrintWindow(
-                                      invoiceRecordToPrintHtml(inv, hotelSettings, matchedCheckin, matchedBooking, 'room_only', posOrders),
+                                      invoiceRecordToPrintHtml(companionRoomInv, hotelSettings, matchedCheckin, matchedBooking, 'room_only', posOrders),
                                       true
                                     );
                                   }}
@@ -2172,7 +2214,7 @@ export default function InvoiceView({
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     openPrintWindow(
-                                      invoiceRecordToPrintHtml(inv, hotelSettings, matchedCheckin, matchedBooking, 'food_only', posOrders),
+                                      invoiceRecordToPrintHtml(companionFoodInv, hotelSettings, matchedCheckin, matchedBooking, 'food_only', posOrders),
                                       true
                                     );
                                   }}
@@ -2520,8 +2562,10 @@ export default function InvoiceView({
                   srcDoc={invoiceRecordToPrintHtml(
                     selectedInvoice,
                     hotelSettings,
-                    checkins.find(c => c.id === selectedInvoice.bookingId) || null,
-                    bookings.find(b => b.id === selectedInvoice.bookingId) || null
+                    checkins.find(c => c.id === selectedInvoice.checkInId || c.id === selectedInvoice.bookingId || c.bookingId === selectedInvoice.bookingId) || null,
+                    bookings.find(b => b.id === selectedInvoice.bookingId) || null,
+                    'all',
+                    posOrders
                   )}
                   className="w-full min-h-[680px] bg-white rounded-lg border border-[#DCE3EC]"
                 />
@@ -2532,9 +2576,9 @@ export default function InvoiceView({
                 <button
                   type="button"
                   onClick={() => {
-                    const matchedCheckin = checkins.find(c => c.id === selectedInvoice.bookingId);
+                    const matchedCheckin = checkins.find(c => c.id === selectedInvoice.checkInId || c.id === selectedInvoice.bookingId || c.bookingId === selectedInvoice.bookingId);
                     const matchedBooking = bookings.find(b => b.id === selectedInvoice.bookingId);
-                    downloadHotelInvoicePdf(selectedInvoice, hotelSettings, matchedCheckin, matchedBooking);
+                    downloadHotelInvoicePdf(selectedInvoice, hotelSettings, matchedCheckin, matchedBooking, 'all', posOrders);
                   }}
                   className="w-full p-2.5 bg-gradient-to-r from-[#C49A3A] to-[#B0862B] hover:from-[#d4aa47] hover:to-[#C49A3A] text-[#17120F] rounded-xl text-xs font-bold flex items-center justify-center gap-2 shadow-md transition-all cursor-pointer active:scale-98"
                 >
@@ -2545,14 +2589,16 @@ export default function InvoiceView({
                   <button
                     type="button"
                     onClick={() => {
-                      const matchedCheckin = checkins.find(c => c.id === selectedInvoice.bookingId) || null;
+                      const matchedCheckin = checkins.find(c => c.id === selectedInvoice.checkInId || c.id === selectedInvoice.bookingId || c.bookingId === selectedInvoice.bookingId) || null;
                       const matchedBooking = bookings.find(b => b.id === selectedInvoice.bookingId) || null;
                       openPrintWindow(
                         invoiceRecordToPrintHtml(
                           selectedInvoice,
                           hotelSettings,
                           matchedCheckin,
-                          matchedBooking
+                          matchedBooking,
+                          'all',
+                          posOrders
                         ),
                         true
                       );
@@ -2581,13 +2627,33 @@ export default function InvoiceView({
                         String((selectedInvoice as any).invoiceScope || '').toLowerCase() === 'food_only')
                   );
                   if (!isCheckoutSplitSettled) return null;
+                  const selCompanionRoom =
+                    invoices.find(
+                      other =>
+                        other.id !== selectedInvoice.id &&
+                        !other.isSuperseded &&
+                        !(other as any).isCreditNote &&
+                        (other.bookingId === selectedInvoice.bookingId || other.checkInId === selectedInvoice.checkInId) &&
+                        (String((other as any).invoiceScope || '').toLowerCase() === 'room_only' ||
+                          Number(other.roomCharges || 0) > 0)
+                    ) || selectedInvoice;
+                  const selCompanionFood =
+                    invoices.find(
+                      other =>
+                        other.id !== selectedInvoice.id &&
+                        !other.isSuperseded &&
+                        !(other as any).isCreditNote &&
+                        (other.bookingId === selectedInvoice.bookingId || other.checkInId === selectedInvoice.checkInId) &&
+                        (String((other as any).invoiceScope || '').toLowerCase() === 'food_only' ||
+                          String(other.invoiceNumber || '').toUpperCase().endsWith('-F'))
+                    ) || selectedInvoice;
                   return (
                     <div className="grid grid-cols-3 gap-2">
                       <button
                         type="button"
                         onClick={() => {
                           openPrintWindow(
-                            invoiceRecordToPrintHtml(selectedInvoice, hotelSettings, selCheckin, selBooking, 'room_only', posOrders),
+                            invoiceRecordToPrintHtml(selCompanionRoom, hotelSettings, selCheckin, selBooking, 'room_only', posOrders),
                             true
                           );
                         }}
@@ -2600,7 +2666,7 @@ export default function InvoiceView({
                         type="button"
                         onClick={() => {
                           openPrintWindow(
-                            invoiceRecordToPrintHtml(selectedInvoice, hotelSettings, selCheckin, selBooking, 'food_only', posOrders),
+                            invoiceRecordToPrintHtml(selCompanionFood, hotelSettings, selCheckin, selBooking, 'food_only', posOrders),
                             true
                           );
                         }}

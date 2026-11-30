@@ -18,7 +18,7 @@ import {
   normalizeBillSettings,
   r2,
 } from './billCalculator';
-import { collectStayCharges, CollectStayInput, CollectStayResult } from './folioCollector';
+import { collectStayCharges, CollectStayInput, CollectStayResult, stayNights } from './folioCollector';
 import { GrcPrintData, InvoicePrintData, PrintHotel } from './printTemplates';
 
 type AnyRec = Record<string, any>;
@@ -245,6 +245,300 @@ const fmtDateTime = (date?: string, time?: string): string => {
   return [d, t].filter(Boolean).join(' ');
 };
 
+/**
+ * Formats an ISO timestamp (or Date) into IST 12-hour display time (e.g. "10:36 PM").
+ */
+export function formatIstTime12h(raw?: unknown): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const dt = new Date(s);
+  if (Number.isNaN(dt.getTime())) return '';
+  try {
+    return dt
+      .toLocaleTimeString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      })
+      .toUpperCase();
+  } catch {
+    return dt.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true }).toUpperCase();
+  }
+}
+
+function isoDateInIst(raw?: unknown): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const dt = new Date(s);
+  if (Number.isNaN(dt.getTime())) return s.slice(0, 10);
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(dt);
+  } catch {
+    return dt.toISOString().slice(0, 10);
+  }
+}
+
+function extractTimeComponent(raw?: unknown): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const m = s.match(/^\d{4}-\d{2}-\d{2}\s+(.+)$/);
+  if (m && /\d{1,2}:\d{2}/.test(m[1])) return m[1].trim();
+  return '';
+}
+
+/**
+ * Returns true for persisted, immutable historical invoice records (Finalized, Superseded, Credit Note)
+ * whose dates, checkout time, and duration must NEVER be recomputed from a live/reopened booking.
+ */
+export function isHistoricalInvoiceSnapshot(inv?: AnyRec | null): boolean {
+  if (!inv) return false;
+  const idStr = String(inv.id || '').trim();
+  if (!idStr || idStr.startsWith('FOLIO-')) return false;
+  const statusL = String(inv.invoiceStatus || '').toLowerCase().trim();
+  const typeL = String(inv.invoiceType || '').toLowerCase().trim();
+  const numU = String(inv.invoiceNumber || '').toUpperCase().trim();
+  return Boolean(
+    inv.isFinalInvoice === true ||
+      statusL === 'finalized' ||
+      inv.isSuperseded === true ||
+      statusL === 'superseded' ||
+      inv.isCreditNote === true ||
+      typeL === 'credit note' ||
+      numU.startsWith('CN/')
+  );
+}
+
+/**
+ * Returns true when an invoice is a standalone/split food-only invoice (roomCharges <= 0).
+ * Ensures a finalized food-only invoice (e.g. INV/2/2026-27-F) never hijacks or suppresses
+ * the active room folio after Undo Checkout.
+ */
+export function isSeparateFoodOnlyInvoiceRecord(inv?: AnyRec | null): boolean {
+  if (!inv) return false;
+  const rawScope = String(inv.rawInvoiceScope || inv.invoiceScope || '').toLowerCase().trim();
+  const numU = String(inv.invoiceNumber || '').toUpperCase().trim();
+  const isFoodFlag =
+    rawScope === 'food_only' ||
+    numU.endsWith('-F') ||
+    (Boolean(inv.isSeparateInvoice) &&
+      (resolveInvoiceScope(inv) === 'Only Other Services' || Number(inv.foodCharges || 0) > 0));
+  return isFoodFlag && Number(inv.roomCharges || 0) <= 0;
+}
+
+export interface ResolvedInvoiceSnapshotSchedule {
+  isHistoricalSnapshot: boolean;
+  checkInDate: string;
+  checkOutDate: string;
+  checkInTime: string;
+  checkOutTime: string;
+  plannedCheckOutDate?: string;
+  durationInfo: StayDurationInfo;
+  stayHours?: number | string;
+}
+
+/**
+ * Resolves check-in/check-out dates, timestamps, and stay duration consistently across Preview, Print & PDF.
+ * - For immutable historical invoices (Finalized / Superseded / Credit Note): strictly preserves the
+ *   invoice's own snapshotted dates, nights, and checkout time — NEVER mutating them from a currently
+ *   reopened booking (e.g. after Undo Checkout) and NEVER fabricating "11:00 AM" from a reopened stay!
+ * - For live unfinalized folios (`FOLIO-*`): reflects live booking/check-in dates and schedule.
+ */
+export function resolveInvoiceSnapshotSchedule(params: {
+  invoice?: AnyRec | null;
+  checkin?: AnyRec | null;
+  booking?: AnyRec | null;
+  folio?: Partial<CollectStayResult> | null;
+  isFoodOnlyInvoice?: boolean;
+}): ResolvedInvoiceSnapshotSchedule {
+  const inv = params.invoice || {};
+  const c = params.checkin || {};
+  const b = params.booking || {};
+  const f = params.folio || {};
+
+  const isHistoricalSnapshot = isHistoricalInvoiceSnapshot(inv);
+  const invCheckInDate = String(inv.checkInDate || inv.checkInDateTime || '').slice(0, 10);
+  const invCheckOutDate = String(inv.checkOutDate || inv.checkOutDateTime || '').slice(0, 10);
+
+  const checkInDate = isHistoricalSnapshot
+    ? invCheckInDate || String(f.checkInDate || c.checkInDate || b.checkInDate || '').slice(0, 10)
+    : String(f.checkInDate || invCheckInDate || c.checkInDate || b.checkInDate || '').slice(0, 10);
+  const checkOutDate = isHistoricalSnapshot
+    ? invCheckOutDate || String(f.checkOutDate || c.checkOutDate || b.checkOutDate || '').slice(0, 10)
+    : String(f.checkOutDate || invCheckOutDate || c.checkOutDate || b.checkOutDate || '').slice(0, 10);
+
+  const invCheckInTime = String(
+    inv.arrivalTime || inv.checkInTime || extractTimeComponent(inv.checkInDateTime) || ''
+  ).trim();
+  const liveCheckInTime = String(c.arrivalTime || c.checkInTime || b.checkInTime || '').trim();
+  const sameCheckInDate =
+    !checkInDate || !c.checkInDate || String(c.checkInDate).slice(0, 10) === checkInDate;
+  const checkInTime =
+    invCheckInTime || (!isHistoricalSnapshot || sameCheckInDate ? liveCheckInTime : '');
+
+  const invCheckOutTime = String(
+    inv.departureTime ||
+      inv.checkOutTime ||
+      extractTimeComponent(inv.checkOutDateTime) ||
+      formatIstTime12h(inv.checkedOutDateTime) ||
+      ''
+  ).trim();
+
+  const liveActualCheckoutIso = String(c.checkedOutDateTime || '').trim();
+  const liveActualCheckoutMatchesDate = Boolean(
+    liveActualCheckoutIso && (!checkOutDate || isoDateInIst(liveActualCheckoutIso) === checkOutDate)
+  );
+  const liveScheduledCheckOutTime = String(c.departureTime || c.checkOutTime || b.checkOutTime || '').trim();
+
+  // For immutable historical invoices: NEVER fall back to the live reopened booking's scheduled departureTime (e.g. 11:00 AM)!
+  const checkOutTime = isHistoricalSnapshot
+    ? invCheckOutTime || (liveActualCheckoutMatchesDate ? formatIstTime12h(liveActualCheckoutIso) : '')
+    : invCheckOutTime ||
+      (liveActualCheckoutIso ? formatIstTime12h(liveActualCheckoutIso) : liveScheduledCheckOutTime);
+
+  const liveIsStillCheckedOut = Boolean(c.checkedOutDateTime);
+  const plannedCheckOutDate = String(
+    inv.plannedCheckOutDate ||
+      (!isHistoricalSnapshot || liveIsStillCheckedOut
+        ? c.plannedCheckOutDate ||
+          b.plannedCheckOutDate ||
+          c.checkoutUndoSnapshot?.guest?.checkOutDate ||
+          c.checkoutUndoSnapshot?.booking?.checkOutDate ||
+          ''
+        : '')
+  ).slice(0, 10);
+
+  const billableNights = isHistoricalSnapshot
+    ? Number(inv.nights) > 0
+      ? Number(inv.nights)
+      : stayNights(checkInDate, checkOutDate)
+    : Number(inv.nights) > 0
+    ? Number(inv.nights)
+    : Number(f.nights) > 0
+    ? Number(f.nights)
+    : stayNights(checkInDate, checkOutDate);
+
+  const isHourlyStay = isHistoricalSnapshot
+    ? Boolean(inv.isHourlyStay)
+    : Boolean(inv.isHourlyStay || c.isHourlyStay || b.isHourlyStay);
+  const stayHours = isHistoricalSnapshot
+    ? inv.stayHours
+    : inv.stayHours || c.stayHours || b.stayHours;
+
+  const durationInfo = resolveStayDurationInfo({
+    checkInDate,
+    checkOutDate,
+    plannedCheckOutDate: plannedCheckOutDate || undefined,
+    billableNights,
+    isHourlyStay,
+    stayHours,
+    isFoodOnlyInvoice: Boolean(params.isFoodOnlyInvoice || isSeparateFoodOnlyInvoiceRecord(inv)),
+  });
+
+  return {
+    isHistoricalSnapshot,
+    checkInDate,
+    checkOutDate,
+    checkInTime,
+    checkOutTime,
+    plannedCheckOutDate: durationInfo.plannedCheckOutDate,
+    durationInfo,
+    stayHours,
+  };
+}
+
+export interface StayDurationInfo {
+  calendarNights: number;
+  billableNights: number;
+  plannedNights?: number;
+  plannedCheckOutDate?: string;
+  isExplicitHourly: boolean;
+  isEarlyCheckOut: boolean;
+  durationLabel: string;
+  policyNote?: string;
+}
+
+function diffIsoDays(startIso?: string, endIso?: string): number | null {
+  const s = String(startIso || '').slice(0, 10);
+  const e = String(endIso || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || !/^\d{4}-\d{2}-\d{2}$/.test(e)) return null;
+  const a = new Date(`${s}T00:00:00`).getTime();
+  const b = new Date(`${e}T00:00:00`).getTime();
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  return Math.round((b - a) / 86400000);
+}
+
+/**
+ * Authoritative stay-duration & early-checkout resolver shared by Preview, Print, PDF, and Checkout.
+ * - Clearly distinguishes ACTUAL stay duration (checkInDate -> actual checkOutDate) from BILLABLE nights.
+ * - Never misclassifies an early same-day checkout of a multi-night stay as "1 Day-Use".
+ */
+export function resolveStayDurationInfo(params: {
+  checkInDate?: string;
+  checkOutDate?: string;
+  plannedCheckOutDate?: string;
+  billableNights?: number;
+  isHourlyStay?: boolean;
+  stayHours?: number | string;
+  isFoodOnlyInvoice?: boolean;
+}): StayDurationInfo {
+  const inIso = String(params.checkInDate || '').slice(0, 10);
+  const outIso = String(params.checkOutDate || '').slice(0, 10);
+  const plannedIso = String(params.plannedCheckOutDate || '').slice(0, 10);
+  const rawDiff = diffIsoDays(inIso, outIso);
+  const calendarNights = rawDiff !== null ? Math.max(0, rawDiff) : Math.max(1, Number(params.billableNights) || 1);
+  const billableNights = Math.max(
+    1,
+    Math.floor(Number(params.billableNights) || (calendarNights > 0 ? calendarNights : 1))
+  );
+  const plannedDiff = plannedIso ? diffIsoDays(inIso, plannedIso) : null;
+  const plannedNights = plannedDiff !== null && plannedDiff > 0 ? plannedDiff : undefined;
+  const isPlannedEarlier = Boolean(plannedIso && outIso && outIso < plannedIso);
+  const isEarlyCheckOut = Boolean(
+    isPlannedEarlier || (rawDiff !== null && calendarNights < billableNights)
+  );
+  const isExplicitHourly = Boolean(
+    params.isHourlyStay && !isEarlyCheckOut && billableNights <= 1
+  );
+
+  let durationLabel: string;
+  let policyNote: string | undefined;
+
+  if (isExplicitHourly) {
+    durationLabel = params.stayHours ? `${params.stayHours} Hours (Day-Use)` : '1 Day-Use';
+  } else if (isEarlyCheckOut) {
+    const actualTxt =
+      calendarNights === 0
+        ? 'Same-Day Early Check-Out'
+        : `${calendarNights} Night${calendarNights > 1 ? 's' : ''} Stayed (Early Check-Out)`;
+    if (params.isFoodOnlyInvoice) {
+      durationLabel = `${actualTxt} • ${billableNights}-Night Stay`;
+    } else if (calendarNights < billableNights) {
+      durationLabel = `${actualTxt} • ${billableNights} Billable Night${billableNights > 1 ? 's' : ''}`;
+      const plannedPart = plannedIso ? ` (originally booked until ${formatDateLabel(plannedIso)})` : '';
+      policyNote = `Early Check-Out on ${formatDateLabel(outIso)}${plannedPart}. ${billableNights} booked night${billableNights > 1 ? 's' : ''} billed per hotel check-out policy.`;
+    } else {
+      durationLabel = `${billableNights} Night${billableNights > 1 ? 's' : ''} (Early Check-Out${plannedNights ? `; Orig. ${plannedNights}N` : ''})`;
+    }
+  } else if (rawDiff === 0 && billableNights === 1) {
+    durationLabel = params.stayHours ? `${params.stayHours} Hours (Day-Use)` : '1 Night (Same-Day Check-Out)';
+  } else {
+    durationLabel = `${billableNights} Night${billableNights > 1 ? 's' : ''}`;
+  }
+
+  return {
+    calendarNights,
+    billableNights,
+    plannedNights,
+    plannedCheckOutDate: isPlannedEarlier ? plannedIso : undefined,
+    isExplicitHourly,
+    isEarlyCheckOut,
+    durationLabel,
+    policyNote,
+  };
+}
+
 export function toInvoicePrintData(params: {
   hotel: AnyRec | null | undefined;
   invoiceNumber: string;
@@ -255,6 +549,7 @@ export function toInvoicePrintData(params: {
   folio: CollectStayResult;
   bill: BillResult;
   roomType?: string;
+  isFoodOnlyInvoice?: boolean;
 }): InvoicePrintData {
   const inv = params.invoice || {};
   const b = params.booking || {};
@@ -270,6 +565,21 @@ export function toInvoicePrintData(params: {
   const tourNo = String(
     inv.tourNo || c.tourNo || b.tourNo || inv.voucherNumber || c.voucherNumber || b.voucherNumber || ''
   ).trim();
+  const rawScope = String(inv.rawInvoiceScope || inv.invoiceScope || '').toLowerCase();
+  const isFoodOnly = Boolean(
+    params.isFoodOnlyInvoice ||
+      rawScope === 'food_only' ||
+      String(params.invoiceNumber || '').toUpperCase().endsWith('-F')
+  );
+  const schedule = resolveInvoiceSnapshotSchedule({
+    invoice: inv,
+    checkin: c,
+    booking: b,
+    folio: params.folio,
+    isFoodOnlyInvoice: isFoodOnly,
+  });
+  const durationInfo = schedule.durationInfo;
+
   return {
     hotel: hotelToPrintHotel(params.hotel),
     invoiceNumber: params.invoiceNumber,
@@ -295,9 +605,16 @@ export function toInvoicePrintData(params: {
     adults: c.adults ?? b.adults,
     children: c.children ?? b.children,
     bookingSource: String(inv.bookingSource || c.bookingSource || b.bookingSource || b.source || 'Walkin'),
-    checkIn: fmtDateTime(params.folio.checkInDate, c.checkInTime || c.arrivalTime || b.checkInTime),
-    checkOut: fmtDateTime(params.folio.checkOutDate, c.checkedOutDateTime ? new Date(c.checkedOutDateTime).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : c.checkOutTime || b.checkOutTime),
-    nights: params.folio.nights,
+    checkIn: fmtDateTime(schedule.checkInDate, schedule.checkInTime),
+    checkOut: fmtDateTime(schedule.checkOutDate, schedule.checkOutTime),
+    nights: durationInfo.billableNights,
+    durationLabel: durationInfo.durationLabel,
+    isHourlyStay: durationInfo.isExplicitHourly,
+    stayHours: schedule.stayHours,
+    plannedCheckOutDate: durationInfo.plannedCheckOutDate ? formatDateLabel(durationInfo.plannedCheckOutDate) : undefined,
+    isEarlyCheckOut: durationInfo.isEarlyCheckOut,
+    earlyCheckOutNote: durationInfo.policyNote,
+    invoiceScope: isFoodOnly ? 'food_only' : (rawScope || undefined),
     bill: params.bill,
   };
 }

@@ -3163,8 +3163,16 @@ export default function CalendarBookingView({
                     <div>
                       <div className="text-[10px] uppercase font-bold text-slate-400">Room Tariff &amp; Advance</div>
                       <div className="font-bold text-slate-900 mt-0.5">
-                        ₹{activeBookingModal.bookingAmount || 0} (Paid ₹{activeBookingModal.advanceAmount || 0})
+                        ₹{Number(activeBookingModal.bookingAmount || 0).toLocaleString('en-IN')} (Paid ₹{Number(activeBookingModal.advanceAmount || 0).toLocaleString('en-IN')})
                       </div>
+                      {Number((activeBookingModal as any).extraPersonChargeApplied || 0) > 0 && (
+                        <div className="text-[11px] font-bold text-purple-800 mt-0.5 font-mono">
+                          + Extra Person: ₹{Number((activeBookingModal as any).extraPersonChargeApplied || 0).toLocaleString('en-IN')}
+                          {(activeBookingModal as any).extraPersonCount && (activeBookingModal as any).extraPersonRate
+                            ? ` (${(activeBookingModal as any).extraPersonCount}×₹${(activeBookingModal as any).extraPersonRate}×${(activeBookingModal as any).extraPersonNights || activeBookingModal.nights || 1}N)`
+                            : ''}
+                        </div>
+                      )}
                     </div>
                   </div>
 

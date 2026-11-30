@@ -42,6 +42,9 @@ export interface BillCharge {
   quantity?: number;
   rate?: number;
   nights?: number;
+  /** Optional structured dish/item metadata preserved through preview, print & PDF. */
+  itemName?: string;
+  orderNo?: string;
   /** De-duplication key, e.g. "pos:ORD-1", "water:WB-1", "laundry:LND-1". */
   sourceKey?: string;
   /** True when a KOT / food order was explicitly marked "Exclude GST" at KOT printing time. */
@@ -92,6 +95,10 @@ export interface BillLedgerLine {
   receipts: number;
   kind?: BillChargeKind;
   sourceId?: string;
+  itemName?: string;
+  qty?: number;
+  unitRate?: number;
+  orderNo?: string;
 }
 
 export interface BillTaxRow {
@@ -424,6 +431,10 @@ export function calculateBill(input: BillInput): BillResult {
       receipts: 0,
       kind: p.kind,
       sourceId: p.id,
+      ...(p.itemName ? { itemName: p.itemName } : {}),
+      ...(p.quantity !== undefined && p.quantity > 0 ? { qty: p.quantity } : {}),
+      ...(p.rate !== undefined && p.rate >= 0 ? { unitRate: r2(p.rate) } : {}),
+      ...(p.orderNo ? { orderNo: p.orderNo } : {}),
     };
   });
 

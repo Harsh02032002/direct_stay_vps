@@ -107,6 +107,7 @@ import {
   buildInvoiceRecord,
   buildStayBill,
   isActiveInvoice,
+  isSeparateFoodOnlyInvoiceRecord,
   reconcileScopedStayInvoice,
   requestAtomicGrcNumber,
   resolveConsistentInvoiceTotals,
@@ -774,7 +775,20 @@ export function mapAppBookingToRecord(
     hasExtraBed: b.hasExtraBed ?? linkedCheckin?.hasExtraBed,
     extraBedCount: b.extraBedCount ?? linkedCheckin?.extraBedCount,
     extraBedRate: b.extraBedRate ?? linkedCheckin?.extraBedRate,
-    earlyCheckInCharge: b.earlyCheckInCharge ?? linkedCheckin?.earlyCheckInCharge,
+    extraBedCharges: r2(stay.bill.legacy.extraBedCharges),
+    baseRoomCharges: r2(stay.bill.legacy.roomCharges),
+    hasExtraPerson: Boolean(
+      linkedCheckin?.hasExtraPerson ||
+        (b as any).hasExtraPerson ||
+        stay.bill.legacy.extraPersonCharges > 0
+    ),
+    extraPersonCount: Number(linkedCheckin?.extraPersonCount ?? (b as any).extraPersonCount ?? 0) || undefined,
+    extraPersonRate: Number(linkedCheckin?.extraPersonRate ?? (b as any).extraPersonRate ?? 0) || undefined,
+    extraPersonNights: Number(linkedCheckin?.extraPersonNights ?? (b as any).extraPersonNights ?? nights) || undefined,
+    extraPersonCharges: r2(stay.bill.legacy.extraPersonCharges),
+    earlyCheckInCharge: r2(stay.bill.legacy.earlyCheckInCharges || b.earlyCheckInCharge || linkedCheckin?.earlyCheckInCharge || 0),
+    lateCheckOutCharge: r2(stay.bill.legacy.lateCheckOutCharges || 0),
+    fineCharges: r2(stay.bill.legacy.fineCharges || 0),
     numGuests: Math.max((Number(b.adults) || 1) + (Number(b.children) || 0), mappedGuests.length),
     adults: Math.max(Number(b.adults) || 1, mappedGuests.length),
     children: Number(b.children) || 0,
@@ -994,7 +1008,16 @@ export function mapStandaloneCheckinToRecord(
     hasExtraBed: c.hasExtraBed,
     extraBedCount: c.extraBedCount,
     extraBedRate: c.extraBedRate,
-    earlyCheckInCharge: c.earlyCheckInCharge,
+    extraBedCharges: r2(stay.bill.legacy.extraBedCharges),
+    baseRoomCharges: r2(stay.bill.legacy.roomCharges),
+    hasExtraPerson: Boolean(c.hasExtraPerson || stay.bill.legacy.extraPersonCharges > 0),
+    extraPersonCount: Number(c.extraPersonCount ?? 0) || undefined,
+    extraPersonRate: Number(c.extraPersonRate ?? 0) || undefined,
+    extraPersonNights: Number(c.extraPersonNights ?? nights) || undefined,
+    extraPersonCharges: r2(stay.bill.legacy.extraPersonCharges),
+    earlyCheckInCharge: r2(stay.bill.legacy.earlyCheckInCharges || c.earlyCheckInCharge || 0),
+    lateCheckOutCharge: r2(stay.bill.legacy.lateCheckOutCharges || 0),
+    fineCharges: r2(stay.bill.legacy.fineCharges || 0),
     numGuests: Math.max((Number(c.adults) || 1) + (Number(c.children) || 0), guestsList.length),
     adults: Math.max(Number(c.adults) || 1, guestsList.length),
     children: Number(c.children) || 0,
@@ -1852,6 +1875,11 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         roomNumbers: savedRoomNums.length > 0 ? savedRoomNums : [inv.roomNumber].filter(Boolean),
         checkInDateTime: inv.checkInDate,
         checkOutDateTime: inv.checkOutDate,
+        arrivalTime: anyInv.arrivalTime || anyInv.checkInTime,
+        departureTime: anyInv.departureTime || anyInv.checkOutTime,
+        checkedOutDateTime: anyInv.checkedOutDateTime,
+        plannedCheckOutDate: anyInv.plannedCheckOutDate,
+        isEarlyCheckOut: anyInv.isEarlyCheckOut !== undefined ? Boolean(anyInv.isEarlyCheckOut) : undefined,
         bookedOnDateTime: inv.checkInDate,
         nights: derivedNights,
         roomCharges: r2(inv.roomCharges || 0),
@@ -2756,7 +2784,8 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
     }
   };
 
-  // Helper: Find existing active non-superseded invoice for a booking
+  // Helper: Find existing active non-superseded primary stay invoice for a booking
+  // Never fall back to a standalone/split food-only invoice (e.g. INV/2/2026-27-F)
   const findPrimaryInvoiceForBooking = (b: BookingRecord | null | undefined): InvoiceRecord | undefined => {
     if (!b) return undefined;
     return (
@@ -2765,12 +2794,14 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           !inv.id.startsWith('FOLIO-') &&
           isActiveInvoice(inv) &&
           !inv.isSeparateInvoice &&
+          !isSeparateFoodOnlyInvoiceRecord(inv) &&
           (inv.bookingId === b.id || inv.bookingNo === b.bookingNo)
       ) ||
       invoices.find(
         (inv) =>
           !inv.id.startsWith('FOLIO-') &&
           isActiveInvoice(inv) &&
+          !isSeparateFoodOnlyInvoiceRecord(inv) &&
           (inv.bookingId === b.id || inv.bookingNo === b.bookingNo)
       )
     );
@@ -2841,8 +2872,12 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
               kind: 'food' as const,
               description: it.description,
               amount: amt,
-              date: it.dateIso || todayStr,
+              date: it.dateLabel || it.dateIso || todayStr,
               roomNumber: fallbackRoom,
+              itemName: it.itemName,
+              quantity: it.qty,
+              rate: it.rate,
+              orderNo: it.orderNo,
             };
           });
           folioForReconcile = {

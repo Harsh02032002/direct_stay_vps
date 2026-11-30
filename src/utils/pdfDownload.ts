@@ -13,7 +13,12 @@ import {
 import { stayNights } from './folioCollector';
 import { openPrintWindow } from './printDocument';
 import { defaultGrcTerms, InvoicePrintData, renderGrcHtml, renderInvoiceHtml } from './printTemplates';
-import { hotelToPrintHotel, resolveConsistentInvoiceTotals, toGrcPrintData } from './stayBilling';
+import {
+  hotelToPrintHotel,
+  resolveConsistentInvoiceTotals,
+  resolveInvoiceSnapshotSchedule,
+  toGrcPrintData,
+} from './stayBilling';
 import { showToast } from './toast';
 
 function sanitizePdfText(input: unknown): string {
@@ -821,7 +826,23 @@ export function invoiceRecordToPrintHtml(
     /food\s*bill|food\s*split|food\s*settlement|applied\s*to\s*food/i.test(String(p?.note || ''));
   const allRealPayItems: BillPayment[] = Array.isArray(bill.paymentItems) ? bill.paymentItems : [];
 
-  if (filterKind === 'food_only') {
+  const rawInvScopeLower = String(
+    (invoice as any).rawInvoiceScope || (invoice as any).invoiceScope || ''
+  ).toLowerCase();
+  const isAlreadyStandaloneFoodInv = Boolean(
+    !(invoice as any).isCreditNote &&
+      !String(invoice.invoiceNumber || '').toUpperCase().startsWith('CN/') &&
+      (rawInvScopeLower === 'food_only' ||
+        String(invoice.invoiceNumber || '').toUpperCase().endsWith('-F') ||
+        (Number(invoice.roomCharges || 0) <= 0 &&
+          Number(invoice.foodCharges || 0) > 0 &&
+          bill.chargeLines.length > 0 &&
+          bill.chargeLines.every((l) => l.kind === 'food' || FOOD_LINE_REGEX.test(l.description || ''))))
+  );
+  const effectiveFilterKind: 'all' | 'room_only' | 'food_only' =
+    filterKind === 'all' && isAlreadyStandaloneFoodInv ? 'food_only' : filterKind;
+
+  if (effectiveFilterKind === 'food_only') {
     const detailedFoodItems = extractDetailedFoodLinesForStay({
       invoice,
       checkinRecord,
@@ -830,14 +851,14 @@ export function invoiceRecordToPrintHtml(
     });
     const existingFoodLines = bill.lines.filter(
       (l) =>
-        l.type !== 'receipt' &&
-        l.type !== 'tax' &&
+        l.type === 'charge' &&
         (l.kind === 'food' || FOOD_LINE_REGEX.test(l.description || ''))
     );
     const rawScopeLower = String((invoice as any).invoiceScope || '').toLowerCase();
     const isStandaloneFoodInvoice =
       rawScopeLower === 'food_only' ||
       rawScopeLower === 'only other services' ||
+      String(invoice.invoiceNumber || '').toUpperCase().endsWith('-F') ||
       (Number(invoice.roomCharges || 0) <= 0 && Number(invoice.foodCharges || 0) > 0);
     const hasSavedDetailedFoodLines =
       (isStandaloneFoodInvoice || Boolean((invoice as any).revisedAt)) &&
@@ -861,6 +882,10 @@ export function invoiceRecordToPrintHtml(
           sac: '996331',
           charges: it.amount,
           receipts: 0,
+          itemName: it.itemName,
+          qty: it.qty,
+          unitRate: it.rate,
+          orderNo: it.orderNo,
         }))
       : existingFoodLines;
 
@@ -884,19 +909,26 @@ export function invoiceRecordToPrintHtml(
     // Real Food Bill payment accounting — NEVER hardcode paid/0 due when no settlement occurred!
     const nonFoodLinesForAlloc = bill.lines.filter(
       (l) =>
-        l.type !== 'receipt' &&
-        l.type !== 'tax' &&
+        l.type === 'charge' &&
         l.kind !== 'food' &&
         !FOOD_LINE_REGEX.test(l.description || '')
     );
-    const roomTaxableForAlloc = r2(nonFoodLinesForAlloc.reduce((acc, l) => acc + (Number(l.charges) || 0), 0));
-    const roomDiscForAlloc = Math.min(roomTaxableForAlloc, r2(Number(invoice.discount || 0)));
-    const netRoomForAlloc = Math.max(0, r2(roomTaxableForAlloc - roomDiscForAlloc));
+    const roomSubtotalForAlloc = r2(nonFoodLinesForAlloc.reduce((acc, l) => acc + (Number(l.charges) || 0), 0));
+    const roomDiscForAlloc = Math.min(roomSubtotalForAlloc, r2(Number(invoice.discount || 0)));
+    const netRoomForAlloc = Math.max(0, r2(roomSubtotalForAlloc - roomDiscForAlloc));
+    const fineForAlloc = r2(
+      nonFoodLinesForAlloc
+        .filter((l) => l.kind === 'fine')
+        .reduce((acc, l) => acc + (Number(l.charges) || 0), 0)
+    );
+    const taxableRoomForAlloc = Math.max(0, r2(netRoomForAlloc - fineForAlloc));
     const roomGstPctForAlloc =
       invoice.isWithoutGst === true
         ? 0
         : Number(invoice.gstRate ?? hotelSettings?.defaultGstRate ?? 5) || 5;
-    const roomGrandForAlloc = r2(netRoomForAlloc + (roomGstPctForAlloc > 0 ? r2((netRoomForAlloc * roomGstPctForAlloc) / 100) : 0));
+    const roomGrandForAlloc = r2(
+      netRoomForAlloc + (roomGstPctForAlloc > 0 ? r2((taxableRoomForAlloc * roomGstPctForAlloc) / 100) : 0)
+    );
 
     const explicitFoodPayItems = allRealPayItems.filter(isFoodPaymentItem);
 
@@ -946,17 +978,24 @@ export function invoiceRecordToPrintHtml(
           : [],
     };
     docTitle = foodGstPct > 0 ? 'RESTAURANT & FOOD TAX INVOICE' : 'RESTAURANT & FOOD BILL OF SUPPLY';
-  } else if (filterKind === 'room_only') {
+  } else if (effectiveFilterKind === 'room_only') {
+    // Strictly filter charge lines ONLY (never include type==='discount' negative rows, which caused
+    // double-discounting & dropped non-taxable Damage Fines on pure room split bills!)
     const nonFoodLines = bill.lines.filter(
       (l) =>
-        l.type !== 'receipt' &&
-        l.type !== 'tax' &&
+        l.type === 'charge' &&
         l.kind !== 'food' &&
         !FOOD_LINE_REGEX.test(l.description || '')
     );
-    const roomTaxable = r2(nonFoodLines.reduce((acc, l) => acc + (Number(l.charges) || 0), 0));
-    const roomDiscount = Math.min(roomTaxable, r2(Number(invoice.discount || 0)));
-    const netRoomTaxable = Math.max(0, r2(roomTaxable - roomDiscount));
+    const roomGrossSubtotal = r2(nonFoodLines.reduce((acc, l) => acc + (Number(l.charges) || 0), 0));
+    const roomDiscount = Math.min(roomGrossSubtotal, r2(Number(invoice.discount || 0)));
+    const netRoomSubtotal = Math.max(0, r2(roomGrossSubtotal - roomDiscount));
+    const nonTaxableFineSum = r2(
+      nonFoodLines
+        .filter((l) => l.kind === 'fine')
+        .reduce((acc, l) => acc + (Number(l.charges) || 0), 0)
+    );
+    const computedRoomTaxable = Math.max(0, r2(netRoomSubtotal - nonTaxableFineSum));
     const isRoomNoGst =
       invoice.isWithoutGst === true ||
       (invoice.gstRate !== undefined && Number(invoice.gstRate) <= 0);
@@ -967,22 +1006,29 @@ export function invoiceRecordToPrintHtml(
       bill.chargeLines.length > 0 &&
       bill.chargeLines.length === nonFoodLines.length &&
       bill.chargeLines.every((l) => l.kind !== 'food' && !FOOD_LINE_REGEX.test(l.description || ''));
+    const roomTaxable = isAlreadyPureRoomBill ? r2(bill.taxableAmount) : computedRoomTaxable;
     const roomTax = isAlreadyPureRoomBill
       ? r2(bill.totalTax)
       : roomGstPct > 0
-      ? r2((netRoomTaxable * roomGstPct) / 100)
+      ? r2((computedRoomTaxable * roomGstPct) / 100)
       : 0;
     const roomCgst = isAlreadyPureRoomBill ? r2(bill.cgst) : r2(roomTax / 2);
     const roomSgst = isAlreadyPureRoomBill ? r2(bill.sgst) : r2(roomTax - roomCgst);
-    const roomGrandTotal = isAlreadyPureRoomBill ? r2(bill.grandTotal) : r2(netRoomTaxable + roomTax);
+    const roomGrandTotal = isAlreadyPureRoomBill ? r2(bill.grandTotal) : r2(netRoomSubtotal + roomTax);
 
-    // Real Room Bill payment accounting — exclude explicit Food Bill settlement rows
+    // Real Room Bill payment accounting — exclude explicit Food Bill settlement rows;
+    // on an already-pure Room Invoice, preserve the full payment ledger sum without artificial capping.
     const nonFoodPayItems = allRealPayItems.filter((p) => !isFoodPaymentItem(p));
-    const roomReceipts =
-      allRealPayItems.length > 0
-        ? Math.min(roomGrandTotal, r2(nonFoodPayItems.reduce((s, p) => s + (Number(p.amount) || 0), 0)))
-        : Math.min(roomGrandTotal, Math.max(0, r2(Number(bill.receipts) || 0)));
+    const nonFoodPaySum = r2(nonFoodPayItems.reduce((s, p) => s + (Number(p.amount) || 0), 0));
+    const roomReceipts = isAlreadyPureRoomBill
+      ? allRealPayItems.length > 0
+        ? nonFoodPaySum
+        : Math.max(0, r2(Number(bill.receipts) || 0))
+      : allRealPayItems.length > 0
+      ? Math.min(roomGrandTotal, nonFoodPaySum)
+      : Math.min(roomGrandTotal, Math.max(0, r2(Number(bill.receipts) || 0)));
     const roomBalance = Math.max(0, r2(roomGrandTotal - roomReceipts));
+    const roomRefundDue = Math.max(0, r2(roomReceipts - roomGrandTotal));
     const roomPayStatus: BillResult['paymentStatus'] =
       roomGrandTotal > 0 && roomBalance <= 0 ? 'Paid' : roomReceipts > 0 ? 'Partially Paid' : 'Unpaid';
 
@@ -992,9 +1038,9 @@ export function invoiceRecordToPrintHtml(
       headlineGstRate: roomGstPct,
       lines: nonFoodLines,
       chargeLines: nonFoodLines,
-      taxableAmount: isAlreadyPureRoomBill ? r2(bill.taxableAmount) : netRoomTaxable,
-      subtotal: roomTaxable,
-      netSubtotal: netRoomTaxable,
+      taxableAmount: roomTaxable,
+      subtotal: isAlreadyPureRoomBill ? r2(bill.subtotal) : roomGrossSubtotal,
+      netSubtotal: isAlreadyPureRoomBill ? r2(bill.netSubtotal ?? netRoomSubtotal) : netRoomSubtotal,
       discount: roomDiscount,
       cgst: roomCgst,
       sgst: roomSgst,
@@ -1003,7 +1049,7 @@ export function invoiceRecordToPrintHtml(
       amountInWords: amountToIndianWords(roomGrandTotal),
       receipts: roomReceipts,
       balance: roomBalance,
-      refundDue: 0,
+      refundDue: roomRefundDue,
       paymentStatus: roomPayStatus,
       paymentItems: nonFoodPayItems,
       paymentsByMode: summarizePaymentsByMode(nonFoodPayItems),
@@ -1011,7 +1057,7 @@ export function invoiceRecordToPrintHtml(
         isAlreadyPureRoomBill && Array.isArray(bill.taxRows) && bill.taxRows.length > 0
           ? bill.taxRows
           : roomGstPct > 0
-          ? [{ rate: roomGstPct, taxable: netRoomTaxable, cgst: roomCgst, sgst: roomSgst, tax: roomTax }]
+          ? [{ rate: roomGstPct, taxable: roomTaxable, cgst: roomCgst, sgst: roomSgst, tax: roomTax }]
           : [],
     };
     docTitle = roomGstPct > 0 ? 'ROOM TARIFF TAX INVOICE' : 'ROOM TARIFF BILL OF SUPPLY';
@@ -1040,29 +1086,6 @@ export function invoiceRecordToPrintHtml(
       .filter(Boolean)
       .join('\n');
 
-  const checkInTime = String(
-    invoice.arrivalTime ||
-      checkinRecord?.arrivalTime ||
-      bookingRecord?.checkInTime ||
-      ''
-  ).trim();
-  const checkOutTime = String(
-    invoice.departureTime ||
-      (checkinRecord?.checkedOutDateTime
-        ? new Date(checkinRecord.checkedOutDateTime).toLocaleTimeString('en-IN', {
-            hour: '2-digit',
-            minute: '2-digit',
-          })
-        : checkinRecord?.departureTime || bookingRecord?.checkOutTime || '')
-  ).trim();
-
-  const pax =
-    Number(checkinRecord?.adults || 0) + Number(checkinRecord?.children || 0) ||
-    Number((bookingRecord as any)?.numGuests || 0) +
-      Number(bookingRecord?.adults || 0) +
-      Number(bookingRecord?.children || 0) ||
-    1;
-
   const isCreditNoteDoc = Boolean(
     (invoice as any).isCreditNote === true ||
       String(invoice.invoiceType || '').toLowerCase().trim() === 'credit note' ||
@@ -1085,6 +1108,25 @@ export function invoiceRecordToPrintHtml(
         note: p.notes || p.note || undefined,
       }))
     : undefined;
+
+  const schedule = resolveInvoiceSnapshotSchedule({
+    invoice,
+    checkin: checkinRecord,
+    booking: bookingRecord,
+    isFoodOnlyInvoice: effectiveFilterKind === 'food_only' || isAlreadyStandaloneFoodInv,
+  });
+  const effCheckInIso = schedule.checkInDate;
+  const effCheckOutIso = schedule.checkOutDate;
+  const checkInTime = schedule.checkInTime;
+  const checkOutTime = schedule.checkOutTime;
+  const durationInfo = schedule.durationInfo;
+
+  const pax =
+    Number(checkinRecord?.adults || 0) + Number(checkinRecord?.children || 0) ||
+    Number((bookingRecord as any)?.numGuests || 0) +
+      Number(bookingRecord?.adults || 0) +
+      Number(bookingRecord?.children || 0) ||
+    1;
 
   const printData: InvoicePrintData = {
     hotel: hotelToPrintHotel(hotelSettings),
@@ -1114,7 +1156,8 @@ export function invoiceRecordToPrintHtml(
         (invoice as any).email ||
         checkinRecord?.emailAddress ||
         (bookingRecord as any)?.emailAddress ||
-        bookingRecord?.guestEmail ||
+        (bookingRecord as any)?.guestEmail ||
+        (bookingRecord as any)?.email ||
         ''
     ),
     guestAddress: guestAddr,
@@ -1162,31 +1205,38 @@ export function invoiceRecordToPrintHtml(
     adults: Number(checkinRecord?.adults || bookingRecord?.adults || 1),
     children: Number(checkinRecord?.children || bookingRecord?.children || 0),
     bookingSource: String(
-      invoice.bookingSource ||
+      (invoice as any).bookingSource ||
         checkinRecord?.bookingSource ||
         bookingRecord?.bookingSource ||
         'Walkin'
     ),
     checkIn: [
-      formatDateLabel(invoice.checkInDate || checkinRecord?.checkInDate || bookingRecord?.checkInDate),
+      formatDateLabel(effCheckInIso),
       checkInTime,
     ]
       .filter(Boolean)
       .join(' '),
     checkOut: [
-      formatDateLabel(invoice.checkOutDate || checkinRecord?.checkOutDate || bookingRecord?.checkOutDate),
+      formatDateLabel(effCheckOutIso),
       checkOutTime,
     ]
       .filter(Boolean)
       .join(' '),
-    nights,
-    isHourlyStay: Boolean(
-      (invoice as any).isHourlyStay ||
-        checkinRecord?.isHourlyStay ||
-        (bookingRecord as any)?.isHourlyStay ||
-        (invoice.checkInDate && invoice.checkOutDate && invoice.checkInDate === invoice.checkOutDate)
-    ),
-    stayHours: (invoice as any).stayHours || checkinRecord?.stayHours || (bookingRecord as any)?.stayHours,
+    nights: durationInfo.billableNights,
+    durationLabel: durationInfo.durationLabel,
+    isHourlyStay: durationInfo.isExplicitHourly,
+    stayHours: schedule.stayHours,
+    plannedCheckOutDate: durationInfo.plannedCheckOutDate
+      ? formatDateLabel(durationInfo.plannedCheckOutDate)
+      : undefined,
+    isEarlyCheckOut: durationInfo.isEarlyCheckOut,
+    earlyCheckOutNote: durationInfo.policyNote,
+    invoiceScope:
+      effectiveFilterKind === 'food_only'
+        ? 'food_only'
+        : effectiveFilterKind === 'room_only'
+        ? 'room_only'
+        : String((invoice as any).invoiceScope || '') || undefined,
     bill,
     footerNote: invoice.notes || undefined,
     documentTitle: isCreditNoteDoc ? 'CREDIT NOTE / CHECKOUT REVERSAL' : docTitle,
@@ -1242,7 +1292,8 @@ export function downloadHotelInvoicePdf(
   hotelSettings?: HotelSettings,
   checkinRecord?: GuestCheckIn,
   bookingRecord?: Booking,
-  filterKind: 'all' | 'room_only' | 'food_only' = 'all'
+  filterKind: 'all' | 'room_only' | 'food_only' = 'all',
+  posOrders?: any[]
 ) {
   try {
     const html = invoiceRecordToPrintHtml(
@@ -1250,7 +1301,8 @@ export function downloadHotelInvoicePdf(
       hotelSettings,
       checkinRecord,
       bookingRecord,
-      filterKind
+      filterKind,
+      posOrders
     );
     openPrintWindow(html, true);
   } catch (err) {

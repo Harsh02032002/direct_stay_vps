@@ -510,6 +510,10 @@ export default function InvoicePreviewModal({
               sac: settings.foodSac || '996331',
               charges: amt,
               receipts: 0,
+              itemName: it.itemName,
+              qty: it.qty,
+              unitRate: it.rate,
+              orderNo: it.orderNo,
             };
           });
 
@@ -566,6 +570,7 @@ export default function InvoicePreviewModal({
         checkin: rawCheckin || null,
         folio: effectiveFolio,
         bill: effectiveBill,
+        isFoodOnlyInvoice: isFoodBillView,
       }),
       ...(scopedDocTitle && !isCreditNoteModal ? { documentTitle: scopedDocTitle } : {}),
       ...(isCreditNoteModal

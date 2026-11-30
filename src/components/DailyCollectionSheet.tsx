@@ -24,6 +24,12 @@ import {
 } from '../utils/reportingDates';
 import { buildStayBill } from '../utils/stayBilling';
 import { normalizeBillSettings, r2 } from '../utils/billCalculator';
+import {
+  collectCanonicalStayPayments,
+  isActiveFinancialInvoice,
+  normalizeCanonicalPayBucket,
+  normalizePaymentDateYmd,
+} from '../utils/canonicalPayments';
 import { 
   Printer, Download, Calendar, ChevronLeft, ChevronRight, 
   Search, FileSpreadsheet, DollarSign, Edit3, Check,
@@ -50,22 +56,7 @@ interface DailyCollectionSheetProps {
 
 const localTodayStr = () => getTodayIst();
 
-const toLocalYmd = (raw?: string): string => {
-  const s = String(raw || '').trim();
-  if (!s) return '';
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-  if (/^\d{4}-\d{2}-\d{2}[T ]/.test(s)) return s.substring(0, 10);
-  const mDmy = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
-  if (mDmy) {
-    const [, d, mth, y] = mDmy;
-    return `${y}-${mth.padStart(2, '0')}-${d.padStart(2, '0')}`;
-  }
-  const dt = new Date(s);
-  if (!Number.isNaN(dt.getTime())) {
-    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
-  }
-  return s.substring(0, 10);
-};
+const toLocalYmd = (raw?: string): string => normalizePaymentDateYmd(raw);
 
 const isCashModeStr = (raw?: string): boolean => {
   const m = String(raw || '').trim().toLowerCase();
@@ -209,9 +200,17 @@ export function computeDailyCollectionSheet(input: DailyCollectionReportInput) {
         separateInvoices: [],
       };
 
-      const isSep = Boolean(inv.isSeparateInvoice || String(inv.id || '').startsWith('INV-SEP-'));
+      const isSep = Boolean(
+        inv.isSeparateInvoice ||
+          String(inv.id || '').startsWith('INV-SEP-') ||
+          String((inv as any).invoiceScope || '').toLowerCase() === 'food_only' ||
+          String(inv.invoiceNumber || '').toUpperCase().endsWith('-F')
+      );
       if (isSep) {
-        existing.separateInvoices = [...(existing.separateInvoices || []), inv];
+        const prevSeps: Invoice[] = existing.separateInvoices || [];
+        if (!prevSeps.some((s) => s.id === inv.id)) {
+          existing.separateInvoices = [...prevSeps, inv];
+        }
       } else {
         existing.invoice = inv;
       }
@@ -417,10 +416,43 @@ export function computeDailyCollectionSheet(input: DailyCollectionReportInput) {
       roomTariffNum = r2(roomGross - roomDisc);
       anyOthersAmt = r2(Math.max(0, anyOthersAmt - extraDisc));
       gstNum = r2((Number(inv.gst ?? (inv as any).tax ?? 0) || 0) + counterPaidFoodTax);
+      // Fold companion split food/services invoices (e.g. INV/2/2026-27-F) into this stay's settlement row
+      // when primary invoice is room_only (foodCharges === 0), so Food charges & Food GST reconcile with payments!
+      const companionSplitInvoices: Invoice[] = Array.isArray(row.separateInvoices)
+        ? row.separateInvoices.filter(
+            (sep: Invoice) =>
+              isActiveFinancialInvoice(sep) &&
+              sep.id !== inv.id &&
+              Number(sep.roomCharges || 0) <= 0 &&
+              (String((sep as any).invoiceScope || '').toLowerCase() === 'food_only' ||
+                String(sep.invoiceNumber || '').toUpperCase().endsWith('-F') ||
+                (sep.parentInvoiceId && sep.parentInvoiceId === inv.id))
+          )
+        : [];
+      let companionSplitTotalAdded = 0;
+      companionSplitInvoices.forEach((sep) => {
+        const sepFood = r2(Number(sep.foodCharges) || 0);
+        const sepWater = r2(Number(sep.waterCharges) || 0);
+        const sepLaundry = r2(Number(sep.laundryCharges) || 0);
+        const sepService = r2(Number(sep.serviceCharges) || 0);
+        const sepGst = r2(Number(sep.gst ?? (sep as any).taxAmount ?? (sep as any).tax ?? 0) || 0);
+        const sepFinal = r2(Number(sep.finalAmount ?? sep.totalAmount ?? 0) || 0);
+        if (sepFood > 0) foodAmt = r2(foodAmt + sepFood);
+        if (sepWater > 0) waterBottleAmt = r2(waterBottleAmt + sepWater);
+        if (sepLaundry > 0) laundryAmt = r2(laundryAmt + sepLaundry);
+        if (sepService > 0) anyOthersAmt = r2(anyOthersAmt + sepService);
+        if (sepGst > 0) gstNum = r2(gstNum + sepGst);
+        companionSplitTotalAdded = r2(companionSplitTotalAdded + sepFinal);
+      });
       gstDisplay = gstNum;
 
       // Guarantee finalized invoice reconciliation if a legacy invoice omitted granular breakdown fields
-      const expectedTotal = r2((Number(inv.finalAmount) || 0) + counterPaidFoodPreTax + counterPaidFoodTax);
+      const expectedTotal = r2(
+        (Number(inv.finalAmount ?? inv.totalAmount) || 0) +
+          companionSplitTotalAdded +
+          counterPaidFoodPreTax +
+          counterPaidFoodTax
+      );
       const computedSum = r2(roomTariffNum + gstNum + foodAmt + waterBottleAmt + laundryAmt + anyOthersAmt);
       if (expectedTotal > 0 && Math.abs(expectedTotal - computedSum) > 0.01) {
         const delta = r2(expectedTotal - computedSum);
@@ -487,13 +519,8 @@ export function computeDailyCollectionSheet(input: DailyCollectionReportInput) {
       c?.checkInDate || b?.bookingDate || b?.checkInDate || inv?.dateCreated || ''
     );
 
-    const normalizeModeBucket = (modeRaw: string): 'cash' | 'upi' | 'icici' => {
-      const m = String(modeRaw || 'Cash').toLowerCase();
-      if (m.includes('cash')) return 'cash';
-      if (m.includes('upi') || m.includes('gpay') || m.includes('phonepe') || m.includes('paytm') || m.includes('qr')) return 'upi';
-      if (m.includes('card') || m.includes('bank') || m.includes('icici') || m.includes('online') || m.includes('neft') || m.includes('rtgs') || m.includes('imps')) return 'icici';
-      return 'cash';
-    };
+    const normalizeModeBucket = (modeRaw: string): 'cash' | 'upi' | 'icici' =>
+      normalizeCanonicalPayBucket(modeRaw);
 
     const addPaymentRecord = (modeRaw: string, amtRaw: number, payDateRaw?: string) => {
       const amt = r2(Number(amtRaw) || 0);
@@ -511,126 +538,18 @@ export function computeDailyCollectionSheet(input: DailyCollectionReportInput) {
       else iciciPay = r2(iciciPay + amt);
     };
 
-    const structuredPayments: Array<{
-      id: string;
-      mode: string;
-      modeBucket: 'cash' | 'upi' | 'icici';
-      amount: number;
-      isAdv: boolean;
-      isCheckoutSettle: boolean;
-      source: string;
-      date: string;
-    }> = [];
-    const seenPayIds = new Set<string>();
-    const sourceTotals = new Map<string, number>();
+    // Canonical stay payment resolution (deduplicated strictly by source hierarchy + stable transaction ID;
+    // never drops legitimate equal-value payments and never double-counts mirrored invoice/booking copies!)
+    const canonicalPayments = collectCanonicalStayPayments({
+      checkin: c,
+      booking: b,
+      primaryInvoice: inv,
+      separateInvoices: row.separateInvoices || [],
+      fallbackDate: fallbackPayDate,
+    });
 
-    const pushStructured = (
-      source: 'checkin' | 'invoice_hist' | 'invoice_det' | 'booking',
-      idRaw: any,
-      modeRaw: any,
-      amtRaw: any,
-      notesRaw?: any,
-      typeRaw?: any,
-      dateRaw?: any
-    ) => {
-      const amt = r2(Number(amtRaw) || 0);
-      if (amt <= 0) return;
-      const notesLower = String(notesRaw || '').toLowerCase();
-      if (notesLower.includes('marked as due')) return;
-      const idStr = String(idRaw || '').trim();
-      const typeLower = String(typeRaw || '').toLowerCase();
-      const isAdv =
-        typeLower.includes('advance') ||
-        notesLower.includes('advance') ||
-        notesLower.includes('check-in') ||
-        idStr.toLowerCase().includes('adv') ||
-        idStr.toLowerCase().includes('checkin');
-      const isCheckoutSettle =
-        idStr.toUpperCase().startsWith('PAY-CO-') ||
-        typeLower.includes('settle') ||
-        notesLower.includes('checkout') ||
-        notesLower.includes('check-out');
-      const modeBucket = normalizeModeBucket(String(modeRaw || 'Cash'));
-      const resolvedDate = toLocalYmd(String(dateRaw || '')) || fallbackPayDate;
-
-      if (idStr && seenPayIds.has(idStr)) return;
-
-      // Cross-source deduplication ONLY (never drops two distinct legitimate splits inside the SAME source!):
-      // 1. Prevent synthetic/mirrored advance sum from duplicating check-in/invoice payments.
-      const primaryTotal = (sourceTotals.get('checkin') || 0) + (sourceTotals.get('invoice_hist') || 0);
-      if (source !== 'checkin' && isAdv && primaryTotal > 0 && Math.abs(primaryTotal - amt) < 1) {
-        return;
-      }
-
-      // 2. Prevent cross-source checkout settlement double-counting when checkin.payments[] and
-      //    invoice.paymentHistory[] carry different PAY-CO-* IDs for the same stay settlement
-      //    (e.g. historical pre-fix Undo + Re-Checkout where old finalized invoice kept an older PAY-CO-* ID).
-      if (source !== 'checkin' && isCheckoutSettle) {
-        const checkinAlreadyHasSameCheckout = structuredPayments.some(
-          (sp) =>
-            sp.source === 'checkin' &&
-            sp.isCheckoutSettle &&
-            sp.modeBucket === modeBucket &&
-            sp.date === resolvedDate &&
-            Math.abs(sp.amount - amt) < 0.5
-        );
-        if (checkinAlreadyHasSameCheckout) {
-          return;
-        }
-      }
-
-      // 3. Prevent mirrored booking.payments[] entries (e.g. pay-adv-1 vs PAY-<id>-adv-1) from
-      //    double-counting an advance already present in checkin.payments[] or invoice_hist.
-      if (source === 'booking') {
-        const mirroredInPrimary = structuredPayments.some(
-          (sp) =>
-            (sp.source === 'checkin' || sp.source === 'invoice_hist') &&
-            sp.modeBucket === modeBucket &&
-            sp.date === resolvedDate &&
-            Math.abs(sp.amount - amt) < 0.5
-        );
-        if (mirroredInPrimary) {
-          return;
-        }
-      }
-
-      if (idStr) seenPayIds.add(idStr);
-      sourceTotals.set(source, r2((sourceTotals.get(source) || 0) + amt));
-      structuredPayments.push({
-        id: idStr,
-        mode: String(modeRaw || 'Cash'),
-        modeBucket,
-        amount: amt,
-        isAdv,
-        isCheckoutSettle,
-        source,
-        date: resolvedDate,
-      });
-    };
-
-    if (Array.isArray(c?.payments) && c.payments.length > 0) {
-      c.payments.forEach((p: any, i: number) =>
-        pushStructured('checkin', p.id || `cp-${i}`, p.paymentMethod || p.method, p.amount, p.notes, p.paymentType, p.date || p.dateTime)
-      );
-    }
-    if (inv && Array.isArray(inv.paymentHistory) && inv.paymentHistory.length > 0) {
-      inv.paymentHistory.forEach((p: any, i: number) =>
-        pushStructured('invoice_hist', p.id || `iph-${i}`, p.paymentMethod || p.mode || p.method, p.amount, p.notes, undefined, p.date || p.dateTime || inv.dateCreated)
-      );
-    }
-    if (inv && Array.isArray((inv as any).paymentDetails) && (inv as any).paymentDetails.length > 0) {
-      (inv as any).paymentDetails.forEach((p: any, i: number) =>
-        pushStructured('invoice_det', p.id || `ipd-${i}`, p.mode || p.method || p.paymentMethod, p.amount, p.notes, undefined, p.date || p.dateTime || inv.dateCreated)
-      );
-    }
-    if (Array.isArray((b as any)?.payments) && (b as any).payments.length > 0) {
-      (b as any).payments.forEach((p: any, i: number) =>
-        pushStructured('booking', p.id || `bp-${i}`, p.paymentMethod || p.method, p.amount, p.notes, p.paymentType, p.date || p.dateTime || b?.bookingDate)
-      );
-    }
-
-    if (structuredPayments.length > 0) {
-      structuredPayments.forEach((sp) => addPaymentRecord(sp.mode, sp.amount, sp.date));
+    if (canonicalPayments.length > 0) {
+      canonicalPayments.forEach((sp) => addPaymentRecord(sp.mode, sp.amount, sp.date));
     } else {
       const pMode = String(c?.paymentMethod || b?.paymentMethod || inv?.paymentMethod || 'Cash');
       const splitMatches = Array.from(pMode.matchAll(/(Cash|UPI|Card|Bank(?:\s*Transfer)?|Online)\s*₹?\s*([\d.]+)/gi));
@@ -1058,20 +977,12 @@ export function computeAuthoritativeOpeningCash(params: {
     return true;
   };
 
-  // 2. Roll forward strictly physical Cash receipts (deduped by payment ID across checkins/bookings/invoices)
+  // 2. Roll forward strictly physical Cash receipts using the canonical per-stay payment resolver
+  //    (deduplicated strictly by stay + stable transaction ID — never by amount, preserving equal-value cash payments!)
   let rolledCashIn = 0;
   const seenCashPayIds = new Set<string>();
-  const stayKeysWithStructured = new Set<string>();
-  const checkinCashFingerprints = new Set<string>();
 
-  const recordCashPayment = (
-    idRaw: any,
-    modeRaw: any,
-    amtRaw: any,
-    dateRaw: any,
-    stayKeyForDedup?: string,
-    sourceKind: 'checkin' | 'invoice' | 'booking' = 'checkin'
-  ) => {
+  const recordRolledCash = (idRaw: any, modeRaw: any, amtRaw: any, dateRaw: any) => {
     const amt = r2(Number(amtRaw) || 0);
     if (amt <= 0) return;
     if (!isCashModeStr(String(modeRaw || ''))) return;
@@ -1079,61 +990,50 @@ export function computeAuthoritativeOpeningCash(params: {
     if (!inRollWindow(ymd)) return;
     const pid = String(idRaw || '').trim();
     if (pid && seenCashPayIds.has(pid)) return;
-    const fp = stayKeyForDedup ? `${stayKeyForDedup}|${ymd}|${amt}` : '';
-    if (sourceKind !== 'checkin' && fp && checkinCashFingerprints.has(fp)) {
-      return;
-    }
     if (pid) seenCashPayIds.add(pid);
-    if (sourceKind === 'checkin' && fp) checkinCashFingerprints.add(fp);
     rolledCashIn = r2(rolledCashIn + amt);
   };
 
-  (checkins || []).forEach((c) => {
-    const stayKey = String(c.id || `${c.roomNumber}_${c.guestName}`);
-    if (Array.isArray(c.payments) && c.payments.length > 0) {
-      stayKeysWithStructured.add(stayKey);
-      c.payments.forEach((p: any, i: number) => {
-        if (!p || String(p.notes || '').toLowerCase().includes('marked as due')) return;
-        recordCashPayment(
-          p.id || `ci-${stayKey}-${i}`,
-          p.paymentMethod || p.method || 'Cash',
-          p.amount,
-          p.date || p.dateTime || c.checkInDate,
-          stayKey,
-          'checkin'
-        );
-      });
-    } else if (Number(c.cashAmountPaid || 0) > 0) {
-      stayKeysWithStructured.add(stayKey);
-      recordCashPayment(`ci-cash-${stayKey}`, 'Cash', c.cashAmountPaid, c.checkInDate, stayKey, 'checkin');
-    } else if (Number(c.advanceAmount || 0) > 0 && isCashModeStr(c.paymentMethod)) {
-      stayKeysWithStructured.add(stayKey);
-      recordCashPayment(`ci-adv-${stayKey}`, c.paymentMethod, c.advanceAmount, c.checkInDate, stayKey, 'checkin');
+  // Group checkins, active invoices, and bookings by stay identity so each stay runs through collectCanonicalStayPayments ONCE
+  type StayBundle = {
+    checkin?: GuestCheckIn;
+    booking?: Booking;
+    primaryInvoice?: Invoice;
+    separateInvoices: Invoice[];
+  };
+  const stayBundles = new Map<string, StayBundle>();
+  const getOrCreateBundle = (key: string): StayBundle => {
+    let b = stayBundles.get(key);
+    if (!b) {
+      b = { separateInvoices: [] };
+      stayBundles.set(key, b);
     }
+    return b;
+  };
+  const normStayKey = (id?: string, room?: string, guest?: string) =>
+    String(id || '').trim() || `${String(room || '').trim()}_${String(guest || '').trim().toLowerCase()}`;
+
+  (checkins || []).forEach((c) => {
+    const key = normStayKey(c.bookingId || c.id, c.roomNumber, c.guestName);
+    getOrCreateBundle(key).checkin = c;
   });
 
   (invoices || []).forEach((inv) => {
-    if (
-      !inv ||
-      inv.isSuperseded ||
-      (inv as any).isCreditNote ||
-      inv.invoiceType === 'Credit Note' ||
-      inv.invoiceStatus === 'Superseded' ||
-      inv.invoiceStatus === 'Cancelled'
-    )
-      return;
-    const invStayKey = String(inv.bookingId || inv.checkInId || `${inv.roomNumber}_${inv.guestName}`);
-    if (Array.isArray(inv.paymentHistory) && inv.paymentHistory.length > 0) {
-      inv.paymentHistory.forEach((p: any, i: number) => {
-        recordCashPayment(
-          p.id || `inv-${inv.id}-${i}`,
-          p.paymentMethod || p.mode || p.method,
-          p.amount,
-          p.date || p.dateTime || inv.dateCreated,
-          invStayKey,
-          'invoice'
-        );
-      });
+    if (!isActiveFinancialInvoice(inv)) return;
+    const key = normStayKey(inv.bookingId || inv.checkInId, inv.roomNumber, inv.guestName);
+    const bundle = getOrCreateBundle(key);
+    const isSep = Boolean(
+      inv.isSeparateInvoice ||
+        String(inv.id || '').startsWith('INV-SEP-') ||
+        String((inv as any).invoiceScope || '').toLowerCase() === 'food_only' ||
+        String(inv.invoiceNumber || '').toUpperCase().endsWith('-F')
+    );
+    if (isSep) {
+      if (!bundle.separateInvoices.some((s) => s.id === inv.id)) {
+        bundle.separateInvoices.push(inv);
+      }
+    } else {
+      bundle.primaryInvoice = inv;
     }
   });
 
@@ -1149,20 +1049,34 @@ export function computeAuthoritativeOpeningCash(params: {
     ) {
       return;
     }
-    const stayKey = String(b.id || `${b.roomNumber}_${b.guestName}`);
-    if (Array.isArray((b as any).payments) && (b as any).payments.length > 0) {
-      (b as any).payments.forEach((p: any, i: number) => {
-        recordCashPayment(
-          p.id || `bkg-${stayKey}-${i}`,
-          p.paymentMethod || p.method,
-          p.amount,
-          p.date || p.dateTime || b.bookingDate || b.checkInDate,
-          stayKey,
-          'booking'
-        );
+    const key = normStayKey(b.id, b.roomNumber, b.guestName);
+    getOrCreateBundle(key).booking = b;
+  });
+
+  stayBundles.forEach((bundle, stayKey) => {
+    const canonical = collectCanonicalStayPayments({
+      checkin: bundle.checkin,
+      booking: bundle.booking,
+      primaryInvoice: bundle.primaryInvoice,
+      separateInvoices: bundle.separateInvoices,
+    });
+    if (canonical.length > 0) {
+      canonical.forEach((tx) => {
+        if (tx.modeBucket === 'cash') {
+          recordRolledCash(tx.id, tx.mode, tx.amount, tx.date);
+        }
       });
-    } else if (!stayKeysWithStructured.has(stayKey) && Number(b.advanceAmount || 0) > 0 && isCashModeStr(b.paymentMethod)) {
-      recordCashPayment(`bkg-adv-${stayKey}`, b.paymentMethod, b.advanceAmount, b.bookingDate || b.checkInDate, stayKey, 'booking');
+    } else {
+      // Legacy scalar fallback when no structured payments[] exists anywhere on this stay
+      const c = bundle.checkin;
+      const b = bundle.booking;
+      if (c && Number(c.cashAmountPaid || 0) > 0) {
+        recordRolledCash(`ci-cash-${stayKey}`, 'Cash', c.cashAmountPaid, c.checkInDate);
+      } else if (c && Number(c.advanceAmount || 0) > 0 && isCashModeStr(c.paymentMethod)) {
+        recordRolledCash(`ci-adv-${stayKey}`, c.paymentMethod, c.advanceAmount, c.checkInDate);
+      } else if (b && Number(b.advanceAmount || 0) > 0 && isCashModeStr(b.paymentMethod)) {
+        recordRolledCash(`bkg-adv-${stayKey}`, b.paymentMethod, b.advanceAmount, b.bookingDate || b.checkInDate);
+      }
     }
   });
 
@@ -1174,10 +1088,18 @@ export function computeAuthoritativeOpeningCash(params: {
     const pm = String(o?.paymentMethod || '').toLowerCase();
     const ps = String(o?.paymentStatus || '').toLowerCase();
     const toRoom = (o as any)?.postToRoomBill === true || pm.includes('room');
-    const isPaidCounterCash = ((o as any)?.isPaid === true || ps === 'paid') && !toRoom && pm.includes('cash');
-    if (!isPaidCounterCash) return;
-    const gross = r2(Number(o.grandTotal ?? (o as any).totalAmount ?? 0));
-    recordCashPayment(`pos-${o.id}`, 'Cash', gross, (o as any).date || (o as any).createdAt);
+    if (toRoom || !((o as any)?.isPaid === true || ps === 'paid')) return;
+    const orderSplits = Array.isArray((o as any).payments) ? (o as any).payments : [];
+    if (orderSplits.length > 0) {
+      orderSplits.forEach((sp: any, idx: number) => {
+        if (isCashModeStr(sp?.method)) {
+          recordRolledCash(sp?.id || `pos-${o.id}-sp-${idx}`, sp.method, sp.amount, (o as any).date || (o as any).createdAt);
+        }
+      });
+    } else if (pm.includes('cash')) {
+      const gross = r2(Number(o.grandTotal ?? (o as any).totalAmount ?? 0));
+      recordRolledCash(`pos-${o.id}`, 'Cash', gross, (o as any).date || (o as any).createdAt);
+    }
   });
 
   // 3. Roll forward strictly physical Cash outflows (Cash expenses + Cash handovers + Cash owner withdrawals)

@@ -72,6 +72,7 @@ import {
   Download,
 } from 'lucide-react';
 import { r2 } from '../../utils/billCalculator';
+import { computeFinanceHubBillingSummary } from '../../utils/financeHubBilling';
 import { openPrintWindow } from '../../utils/printDocument';
 
 interface FinanceModuleProps {
@@ -596,22 +597,6 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
     return localVendorBills.filter((vb) => inSelectedRange(vb.invoiceDate || vb.dueDate));
   }, [localVendorBills, datePreset, fromDate, toDate]);
 
-  const filteredBookingsForPl = useMemo(() => {
-    return bookings.filter((b) => inSelectedRange(b.checkInDate || b.bookedOn));
-  }, [bookings, datePreset, fromDate, toDate]);
-
-  const filteredPosOrdersForPl = useMemo(() => {
-    return posOrders.filter((po) => inSelectedRange(po.dateTime));
-  }, [posOrders, datePreset, fromDate, toDate]);
-
-  const filteredLaundryForPl = useMemo(() => {
-    return laundryOrders.filter((lo) => inSelectedRange(lo.date));
-  }, [laundryOrders, datePreset, fromDate, toDate]);
-
-  const filteredMiscIncomeForPl = useMemo(() => {
-    return localMiscIncome.filter((mi) => inSelectedRange(mi.transactionDate));
-  }, [localMiscIncome, datePreset, fromDate, toDate]);
-
   // ===========================================================================
   // 2. LIVE OPERATIONAL EXPENSES & PURCHASES AGGREGATION
   // ===========================================================================
@@ -724,87 +709,40 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
     return r2(allIncomeTransactions.reduce((s, t) => s + t.amount, 0));
   }, [allIncomeTransactions]);
 
-  // Accurate Pre-Tax Operating Revenue Breakdown (F1–F4 fixed: includes Room, Extra Bed/Pax, Early Check-In, Water, Room-Billed POS Pre-Tax, Counter POS Pre-Tax, Laundry, Services, Misc — NO double tax!)
-  const operatingRevenueBreakdown = useMemo(() => {
-    let roomPreTax = 0;
-    let roomAddOnsPreTax = 0;
-    let refunds = 0;
+  // Authoritative Finance Hub Billing, Pre-Tax Revenue, GST & Pending Due
+  // Syncs directly from active (non-superseded, non-credit-note) invoices when present so
+  // invoice reissues (e.g. INV/1 -> INV/2 + INV/2-F) immediately reflect in Finance Overview,
+  // P&L, GST Compliance, and Pending Balance Due while preserving all payment transactions.
+  const financeHubBilling = useMemo(
+    () =>
+      computeFinanceHubBillingSummary({
+        bookings,
+        invoices,
+        posOrders,
+        laundryOrders,
+        miscIncome: localMiscIncome,
+        expenses: localExpenses,
+        vendorBills: localVendorBills,
+        inSelectedRange,
+      }),
+    [
+      bookings,
+      invoices,
+      posOrders,
+      laundryOrders,
+      localMiscIncome,
+      localExpenses,
+      localVendorBills,
+      datePreset,
+      fromDate,
+      toDate,
+    ]
+  );
 
-    filteredBookingsForPl.forEach((b) => {
-      refunds += Number(b.refundAmount) || 0;
-      const stL = String(b.status || '').toLowerCase().trim();
-      if (stL === 'cancelled' || stL === 'no-show' || stL === 'waiting' || stL === 'waitlist' || stL === 'draft') return;
-      const rm = Number(b.roomSubtotal) || 0;
-      const srv = Number(b.otherServicesTotal) || 0;
-      const disc = Number(b.discountAmount) || 0;
-      const roomCut = Math.min(rm, disc);
-      const srvCut = Math.min(srv, Math.max(0, disc - roomCut));
-      roomPreTax += Math.max(0, rm - roomCut);
-      roomAddOnsPreTax += Math.max(0, srv - srvCut);
-    });
-
-    // Counter-paid POS ONLY (exclude Room Charge so room-billed POS is never double-counted!)
-    const counterPosPreTax = filteredPosOrdersForPl
-      .filter((p) => p.paymentStatus === 'Paid' && p.paymentMethod !== 'Room Charge')
-      .reduce((s, p) => {
-        const sub = Number(p.subtotal) || 0;
-        const disc = Number(p.discount) || 0;
-        if (sub > 0) return s + Math.max(0, sub - disc);
-        return s + Math.max(0, (Number(p.grandTotal) || 0) - (Number(p.taxAmount) || 0));
-      }, 0);
-
-    // Counter-paid Laundry ONLY (exclude Billed to Room)
-    const counterLaundryPreTax = filteredLaundryForPl
-      .filter((l) => l.paymentStatus === 'Paid')
-      .reduce((s, l) => s + (Number(l.totalAmount) || 0), 0);
-
-    const miscPreTax = filteredMiscIncomeForPl.reduce((s, m) => {
-      const gross = Number(m.amount) || 0;
-      const gst =
-        Number(m.gstAmount) > 0
-          ? Number(m.gstAmount)
-          : Number(m.gstRate) > 0
-          ? r2((gross * Number(m.gstRate)) / (100 + Number(m.gstRate)))
-          : 0;
-      return s + Math.max(0, gross - gst);
-    }, 0);
-
-    const totalPreTax = Math.max(
-      0,
-      r2(roomPreTax + roomAddOnsPreTax + counterPosPreTax + counterLaundryPreTax + miscPreTax - refunds)
-    );
-
-    return {
-      roomPreTax: r2(roomPreTax),
-      roomAddOnsPreTax: r2(roomAddOnsPreTax),
-      counterPosPreTax: r2(counterPosPreTax),
-      counterLaundryPreTax: r2(counterLaundryPreTax),
-      miscPreTax: r2(miscPreTax),
-      refunds: r2(refunds),
-      totalPreTax,
-    };
-  }, [filteredBookingsForPl, filteredPosOrdersForPl, filteredLaundryForPl, filteredMiscIncomeForPl]);
-
-  const totalOperatingRevenue = operatingRevenueBreakdown.totalPreTax;
-
-  // Pending Guest / Room Balance Due in selected date range
-  const pendingDueBookings = useMemo(() => {
-    return filteredBookingsForPl.filter((b) => {
-      const stL = String(b.status || '').toLowerCase().trim();
-      return (
-        stL !== 'cancelled' &&
-        stL !== 'no-show' &&
-        stL !== 'waiting' &&
-        stL !== 'waitlist' &&
-        stL !== 'draft' &&
-        (Number(b.dueAmount) || 0) > 0
-      );
-    });
-  }, [filteredBookingsForPl]);
-
-  const totalPendingBalanceDue = useMemo(() => {
-    return r2(pendingDueBookings.reduce((s, b) => s + (Number(b.dueAmount) || 0), 0));
-  }, [pendingDueBookings]);
+  const operatingRevenueBreakdown = financeHubBilling.operatingRevenueBreakdown;
+  const totalOperatingRevenue = financeHubBilling.totalOperatingRevenue;
+  const pendingDueBookings = financeHubBilling.pendingDueItems;
+  const totalPendingBalanceDue = financeHubBilling.totalPendingBalanceDue;
 
   // Total Operating Expenses (Paid operational expenses + paid staff claims + direct petty spend)
   // CRITICAL: Owner drawings are excluded, and expenses already deducted from Petty Cash are not double-counted!
@@ -1058,112 +996,12 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
   }, [dcDenominations]);
 
   // ===========================================================================
-  // 10. GST SUMMARY & INPUT TAX CREDIT (F1–F4 ACCURATE — NO POS DOUBLE COUNT!)
+  // 10. GST SUMMARY & INPUT TAX CREDIT (ACTIVE INVOICES AUTHORITATIVE — NO POS DOUBLE COUNT!)
   // ===========================================================================
-  const gstBreakdown = useMemo(() => {
-    let outputTaxable = 0;
-    let outputCgst = 0;
-    let outputSgst = 0;
-
-    // 1. Bookings (includes Room + Extra Bed/Person + Early Check-In + Water + Room-Billed POS + Services; b.taxAmount comes from single bill calculator!)
-    filteredBookingsForPl.forEach((b) => {
-      const stL = String(b.status || '').toLowerCase().trim();
-      if (stL === 'cancelled' || stL === 'no-show' || stL === 'waiting' || stL === 'waitlist' || stL === 'draft') return;
-      const bkgTaxable = Math.max(
-        0,
-        r2((Number(b.roomSubtotal) || 0) + (Number(b.otherServicesTotal) || 0) - (Number(b.discountAmount) || 0))
-      );
-      const tax = b.gstInvoice ? r2(Number(b.taxAmount) || 0) : 0;
-      const halfCgst = r2(tax / 2);
-      const halfSgst = r2(tax - halfCgst);
-      outputTaxable = r2(outputTaxable + bkgTaxable);
-      outputCgst = r2(outputCgst + halfCgst);
-      outputSgst = r2(outputSgst + halfSgst);
-    });
-
-    // 2. Counter-Paid POS Orders ONLY (exclude Room Charge so room-billed POS GST is NEVER double-counted!)
-    filteredPosOrdersForPl.forEach((po) => {
-      if (po.paymentStatus === 'Paid' && po.paymentMethod !== 'Room Charge') {
-        const sub = Number(po.subtotal) || 0;
-        const disc = Number(po.discount) || 0;
-        const tax = r2(Number(po.taxAmount) || 0);
-        const taxable =
-          sub > 0 ? Math.max(0, r2(sub - disc)) : Math.max(0, r2((Number(po.grandTotal) || 0) - tax));
-        const halfCgst = r2(tax / 2);
-        const halfSgst = r2(tax - halfCgst);
-        outputTaxable = r2(outputTaxable + taxable);
-        outputCgst = r2(outputCgst + halfCgst);
-        outputSgst = r2(outputSgst + halfSgst);
-      }
-    });
-
-    // 3. Miscellaneous Hotel Income
-    filteredMiscIncomeForPl.forEach((mi) => {
-      const amt = r2(Number(mi.amount) || 0);
-      const rate = Number(mi.gstRate || 0);
-      if (rate > 0) {
-        const tax = Number(mi.gstAmount) > 0 ? r2(mi.gstAmount) : r2((amt * rate) / (100 + rate));
-        const taxable = Math.max(0, r2(amt - tax));
-        const halfCgst = r2(tax / 2);
-        const halfSgst = r2(tax - halfCgst);
-        outputTaxable = r2(outputTaxable + taxable);
-        outputCgst = r2(outputCgst + halfCgst);
-        outputSgst = r2(outputSgst + halfSgst);
-      } else {
-        outputTaxable = r2(outputTaxable + amt);
-      }
-    });
-
-    const totalOutputGst = r2(outputCgst + outputSgst);
-
-    // Input GST from eligible expense bills & vendor purchases
-    let inputTaxable = 0;
-    let inputCgst = 0;
-    let inputSgst = 0;
-
-    filteredExpenses.forEach((e) => {
-      const gross = r2(Number(e.amount) || 0);
-      const itc = r2(Number(e.gstAmount) || 0);
-      if (itc > 0) {
-        inputTaxable = r2(inputTaxable + Math.max(0, gross - itc));
-        const half = r2(itc / 2);
-        inputCgst = r2(inputCgst + half);
-        inputSgst = r2(inputSgst + r2(itc - half));
-      }
-    });
-
-    filteredVendorBills.forEach((vb) => {
-      const itc = r2(Number(vb.gstAmount) || 0);
-      if (itc > 0) {
-        const half = r2(itc / 2);
-        inputCgst = r2(inputCgst + half);
-        inputSgst = r2(inputSgst + r2(itc - half));
-      }
-    });
-
-    const totalInputItc = r2(inputCgst + inputSgst);
-    const netGstPayable = Math.max(0, r2(totalOutputGst - totalInputItc));
-    const itcCarriedForward = Math.max(0, r2(totalInputItc - totalOutputGst));
-
-    return {
-      outputTaxable: r2(outputTaxable),
-      outputCgst,
-      outputSgst,
-      totalOutputGst,
-      inputTaxable: r2(inputTaxable),
-      inputCgst,
-      inputSgst,
-      totalInputItc,
-      netGstPayable,
-      itcCarriedForward,
-    };
-  }, [filteredBookingsForPl, filteredPosOrdersForPl, filteredMiscIncomeForPl, filteredExpenses, filteredVendorBills]);
+  const gstBreakdown = financeHubBilling.gstBreakdown;
 
   // Hotel Hisaab Totals & Date-Wise Daybook Ledger
-  const totalBillingGross = useMemo(
-    () => r2(totalOperatingRevenue + gstBreakdown.totalOutputGst),
-    [totalOperatingRevenue, gstBreakdown.totalOutputGst]
-  );
+  const totalBillingGross = financeHubBilling.totalBillingGross;
   const netReceivedMinusExpenses = useMemo(
     () => r2(totalHotelCollections - totalOperatingExpenses),
     [totalHotelCollections, totalOperatingExpenses]
