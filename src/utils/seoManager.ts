@@ -307,6 +307,23 @@ export const LEGACY_SEO_REDIRECTS: Record<string, PublicSeoPageKey> = {
   posts: 'blog',
 };
 
+export const DIRECT_FREE_REGISTRATION_SLUGS = new Set<string>([
+  'register',
+  'free-registration',
+  'hotel-registration',
+  'signup',
+]);
+
+export function isDirectFreeRegistrationPath(pathname: string): boolean {
+  const clean = (pathname || '/').trim().replace(/\/+$/, '').toLowerCase();
+  const rawSegs = clean.split('/').filter(Boolean);
+  const segs =
+    rawSegs[0] === 'prototype' || rawSegs[0] === 'mobile-prototype'
+      ? rawSegs.slice(1)
+      : rawSegs;
+  return segs.length === 1 && DIRECT_FREE_REGISTRATION_SLUGS.has(segs[0]);
+}
+
 export function resolvePublicSeoPageFromPath(pathname: string): {
   pageKey: PublicSeoPageKey | null;
   redirectToPath?: string;
@@ -323,6 +340,11 @@ export function resolvePublicSeoPageFromPath(pathname: string): {
       : rawSegs;
   if (segs.length === 0) {
     return { pageKey: 'home' };
+  }
+
+  // Direct Free Hotel Registration routes for Google Ads (keep URL & UTM/gclid query params intact)
+  if (segs.length === 1 && DIRECT_FREE_REGISTRATION_SLUGS.has(segs[0])) {
+    return { pageKey: 'free-trial' };
   }
 
   // Handle /blog and /blog/:slug

@@ -32,7 +32,7 @@ interface BookingDetailsDrawerProps {
   ) => void;
   onEditBooking: (booking: BookingRecord) => void;
   onOpenAddPosOrder: (booking: BookingRecord) => void;
-  onExtendStay?: (bookingId: string, extraDays: number) => void;
+  onExtendStay?: (bookingId: string, extraDays: number) => boolean | void;
   onCancelBooking?: (booking: BookingRecord) => void;
   onPrintGrc?: (booking: BookingRecord) => void;
   onRemoveService?: (bookingId: string, srv: BookingRecord['otherServices'][number]) => void;
@@ -234,6 +234,34 @@ export default function BookingDetailsDrawer({
                 {booking.isOpenStay ? 'Open Stay (12:00 PM Daily)' : `${booking.checkOutDate}, 11:00 AM`}
               </strong>
             </div>
+            {(booking.comingFrom || booking.goingTo || booking.tourNo) && (
+              <>
+                {booking.comingFrom && (
+                  <div>
+                    <span className="text-slate-400 block text-[10px] uppercase font-bold">
+                      Coming From
+                    </span>
+                    <strong className="text-slate-800">{booking.comingFrom}</strong>
+                  </div>
+                )}
+                {booking.goingTo && (
+                  <div>
+                    <span className="text-slate-400 block text-[10px] uppercase font-bold">
+                      Going To
+                    </span>
+                    <strong className="text-slate-800">{booking.goingTo}</strong>
+                  </div>
+                )}
+                {booking.tourNo && (
+                  <div>
+                    <span className="text-slate-400 block text-[10px] uppercase font-bold">
+                      Tour Number
+                    </span>
+                    <strong className="font-mono text-slate-800">{booking.tourNo}</strong>
+                  </div>
+                )}
+              </>
+            )}
 
             {/* Check-In / 12:00 PM Continue / Check-Out Action Row */}
             <div className="col-span-2 pt-2 border-t border-slate-100 flex items-center justify-between gap-2">

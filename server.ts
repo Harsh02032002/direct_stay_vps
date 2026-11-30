@@ -36,6 +36,7 @@ import {
   normalizeInvoiceConditions,
   deduplicateInvoicesByBooking,
 } from "./src/utils/invoiceConditions";
+import { validateBookingOrCheckinRecord } from "./src/utils/idValidation";
 
 dotenv.config();
 
@@ -1927,6 +1928,14 @@ async function startServer() {
         });
       }
 
+      const publicIdCheck = validateBookingOrCheckinRecord(booking, null);
+      if (!publicIdCheck.valid) {
+        return res.status(400).json({
+          success: false,
+          error: publicIdCheck.error || "Invalid Guest ID proof or Corporate GSTIN.",
+        });
+      }
+
       const result = await withStateWriteLock(async () => {
         const db = await getMongoDatabase();
         const stateCol = db.collection("pms_app_state");
@@ -3046,6 +3055,41 @@ async function startServer() {
         ) {
           data.hotels = prevData.hotels;
           changedKeys.delete("hotels");
+        }
+
+        // Backend ID-Type & Corporate GSTIN Validation on newly added / modified bookings & checkins
+        // (Untouched historical records already in MongoDB are preserved without blocking sync.)
+        if (Array.isArray(data.bookings)) {
+          const prevBookingMap = new Map<string, any>();
+          if (Array.isArray(prevData.bookings)) {
+            for (const pb of prevData.bookings) {
+              if (pb && pb.id) prevBookingMap.set(String(pb.id), pb);
+            }
+          }
+          for (const incomingBkg of data.bookings) {
+            if (!incomingBkg || typeof incomingBkg !== "object") continue;
+            const prevMatch = incomingBkg.id ? prevBookingMap.get(String(incomingBkg.id)) : null;
+            const idCheck = validateBookingOrCheckinRecord(incomingBkg, prevMatch || null);
+            if (!idCheck.valid) {
+              return { status: 400, body: { success: false, error: idCheck.error } };
+            }
+          }
+        }
+        if (Array.isArray(data.checkins)) {
+          const prevCheckinMap = new Map<string, any>();
+          if (Array.isArray(prevData.checkins)) {
+            for (const pc of prevData.checkins) {
+              if (pc && pc.id) prevCheckinMap.set(String(pc.id), pc);
+            }
+          }
+          for (const incomingChk of data.checkins) {
+            if (!incomingChk || typeof incomingChk !== "object") continue;
+            const prevMatch = incomingChk.id ? prevCheckinMap.get(String(incomingChk.id)) : null;
+            const idCheck = validateBookingOrCheckinRecord(incomingChk, prevMatch || null);
+            if (!idCheck.valid) {
+              return { status: 400, body: { success: false, error: idCheck.error } };
+            }
+          }
         }
 
         // Enforce non-SuperAdmin privilege & tenant boundaries on state sync
@@ -9980,6 +10024,23 @@ async function startServer() {
         const prevData = prevDoc && prevDoc.data ? prevDoc.data : {};
         const prevArr: any[] = Array.isArray(prevData[colKey]) ? prevData[colKey] : [];
 
+        if (colKey === "bookings" || colKey === "checkins") {
+          const prevById = new Map<string, any>();
+          for (const pi of prevArr) {
+            if (pi && pi.id) prevById.set(String(pi.id), pi);
+          }
+          for (const item of incomingItems) {
+            if (!item || typeof item !== "object") continue;
+            const prevMatch = item.id ? prevById.get(String(item.id)) : null;
+            const chk = validateBookingOrCheckinRecord(item, prevMatch || null);
+            if (!chk.valid) {
+              const err: any = new Error(chk.error || "Invalid Guest ID proof or Corporate GSTIN.");
+              err.statusCode = 400;
+              throw err;
+            }
+          }
+        }
+
         let updatedHotelItems: any[];
         if (Array.isArray(req.body?.items)) {
           // Full hotel-scoped replacement for this collection
@@ -10012,7 +10073,7 @@ async function startServer() {
       });
       return res.json({ success: true, collection: colKey, hotelId: targetHotelId, ...result });
     } catch (err: any) {
-      return res.status(500).json({ success: false, error: err?.message || "Failed to persist module data" });
+      return res.status(err?.statusCode || 500).json({ success: false, error: err?.message || "Failed to persist module data" });
     }
   });
 

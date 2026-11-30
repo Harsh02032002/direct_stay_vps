@@ -26,6 +26,8 @@ import {
   Check,
   Settings,
   HelpCircle,
+  Download,
+  Eye,
 } from 'lucide-react';
 import {
   BookingRecord,
@@ -56,9 +58,16 @@ import {
   cleanOrderItemBaseName,
 } from '../utils/posBilling';
 import {
+  PosInvoiceFormat,
   resolvePosCapabilities,
   writeStoredPosFacilityFallback,
 } from '../../utils/posConfigHelpers';
+import {
+  buildPosA4InvoiceHtml,
+  downloadPosA4InvoicePdf,
+  printPosA4Invoice,
+  resolvePosHotelInfo,
+} from '../../utils/posA4Invoice';
 
 interface PosModuleProps {
   activeSubTab: string;
@@ -351,11 +360,13 @@ export const PosModule: React.FC<PosModuleProps> = ({
   onUpdateHotelSettings,
   onRecordStockMovement,
 }) => {
-  // Per-hotel POS Facility Configuration (In-House Kitchen & In-House Café / Restaurant)
+  // Per-hotel POS Facility Configuration (In-House Kitchen & In-House Café / Restaurant & A4 Invoice Settings)
   const [facilityOverrides, setFacilityOverrides] = useState<{
     inHouseKitchenAvailable?: boolean;
     inHouseRestaurantAvailable?: boolean;
     posOutletName?: string;
+    posA4InvoiceEnabled?: boolean;
+    posDefaultInvoiceFormat?: PosInvoiceFormat;
   }>({});
 
   useEffect(() => {
@@ -365,6 +376,8 @@ export const PosModule: React.FC<PosModuleProps> = ({
     hotelSettings?.inHouseKitchenAvailable,
     hotelSettings?.inHouseRestaurantAvailable,
     hotelSettings?.posOutletName,
+    hotelSettings?.posA4InvoiceEnabled,
+    hotelSettings?.posDefaultInvoiceFormat,
   ]);
 
   const posCapabilities = useMemo(
@@ -392,6 +405,8 @@ export const PosModule: React.FC<PosModuleProps> = ({
     inHouseRestaurantAvailable?: boolean;
     posOutletName?: string;
     foodGstRate?: number;
+    posA4InvoiceEnabled?: boolean;
+    posDefaultInvoiceFormat?: PosInvoiceFormat;
   }) => {
     const nextKitchen =
       patch.inHouseKitchenAvailable !== undefined
@@ -406,17 +421,31 @@ export const PosModule: React.FC<PosModuleProps> = ({
         ? patch.posOutletName.trim() ||
           (nextRestaurant ? 'Main Restaurant & Room Service' : 'In-Room Dining (Room Service)')
         : posCapabilities.posOutletName;
+    const nextA4Enabled =
+      patch.posA4InvoiceEnabled !== undefined
+        ? patch.posA4InvoiceEnabled
+        : posCapabilities.posA4InvoiceEnabled;
+    const requestedDefaultFmt =
+      patch.posDefaultInvoiceFormat !== undefined
+        ? patch.posDefaultInvoiceFormat
+        : posCapabilities.posDefaultInvoiceFormat;
+    const nextDefaultFormat: PosInvoiceFormat =
+      nextA4Enabled && requestedDefaultFmt === 'a4' ? 'a4' : 'thermal';
 
     setFacilityOverrides({
       inHouseKitchenAvailable: nextKitchen,
       inHouseRestaurantAvailable: nextRestaurant,
       posOutletName: nextOutlet,
+      posA4InvoiceEnabled: nextA4Enabled,
+      posDefaultInvoiceFormat: nextDefaultFormat,
     });
 
     writeStoredPosFacilityFallback(hotelId, {
       inHouseKitchenAvailable: nextKitchen,
       inHouseRestaurantAvailable: nextRestaurant,
       posOutletName: nextOutlet,
+      posA4InvoiceEnabled: nextA4Enabled,
+      posDefaultInvoiceFormat: nextDefaultFormat,
     });
 
     if (onUpdateHotelSettings) {
@@ -427,6 +456,8 @@ export const PosModule: React.FC<PosModuleProps> = ({
         inHouseKitchenAvailable: nextKitchen,
         inHouseRestaurantAvailable: nextRestaurant,
         posOutletName: nextOutlet,
+        posA4InvoiceEnabled: nextA4Enabled,
+        posDefaultInvoiceFormat: nextDefaultFormat,
         ...(patch.foodGstRate !== undefined ? { foodGstRate: patch.foodGstRate } : {}),
       });
     }
@@ -436,12 +467,14 @@ export const PosModule: React.FC<PosModuleProps> = ({
         'POS Configuration Updated',
         `Updated POS settings for ${hotelName} by ${loggedInUser}: In-House Kitchen = ${
           nextKitchen ? 'YES' : 'NO'
-        }, In-House Café/Restaurant = ${nextRestaurant ? 'YES' : 'NO'}, Outlet = "${nextOutlet}".`
+        }, In-House Café/Restaurant = ${nextRestaurant ? 'YES' : 'NO'}, A4 Food Invoice = ${
+          nextA4Enabled ? 'ON' : 'OFF'
+        }, Default Format = ${nextDefaultFormat.toUpperCase()}, Outlet = "${nextOutlet}".`
       );
     }
     showToast(
-      `POS settings updated (Kitchen: ${nextKitchen ? 'ON' : 'OFF'} • Restaurant/Café: ${
-        nextRestaurant ? 'ON' : 'Room Service Only'
+      `POS settings updated (Kitchen: ${nextKitchen ? 'ON' : 'OFF'} • A4 Invoice: ${
+        nextA4Enabled ? `ON (${nextDefaultFormat.toUpperCase()} default)` : 'OFF'
       })`,
       'success'
     );
@@ -481,6 +514,14 @@ export const PosModule: React.FC<PosModuleProps> = ({
   const [editingOrder, setEditingOrder] = useState<PosOrderRecord | null>(null);
   const [pendingEditAdvanceId, setPendingEditAdvanceId] = useState<string | null>(null);
   const [printingFoodOrder, setPrintingFoodOrder] = useState<PosOrderRecord | null>(null);
+  const [invoiceFormatTab, setInvoiceFormatTab] = useState<PosInvoiceFormat>('thermal');
+
+  useEffect(() => {
+    if (!printingFoodOrder) return;
+    setInvoiceFormatTab(
+      posCapabilities.posA4InvoiceEnabled ? posCapabilities.posDefaultInvoiceFormat : 'thermal'
+    );
+  }, [printingFoodOrder?.id, posCapabilities.posA4InvoiceEnabled, posCapabilities.posDefaultInvoiceFormat]);
   const [printingKotOrder, setPrintingKotOrder] = useState<{ order: PosOrderRecord; isReprint?: boolean } | null>(null);
 
   // Dynamic Database-Persisted Restaurant Tables (NO hardcoded T-01..T-08 fallback)
@@ -831,6 +872,34 @@ export const PosModule: React.FC<PosModuleProps> = ({
   const [gstEnabled, setGstEnabled] = useState(true);
   const [customerGstin, setCustomerGstin] = useState('');
   const [companyName, setCompanyName] = useState('');
+  const [customerAddress, setCustomerAddress] = useState('');
+  const [tourNo, setTourNo] = useState('');
+  const [nationality, setNationality] = useState('');
+  const lastAutoFetchedBookingRef = useRef<string | null>(null);
+
+  // Auto-fetch available guest details from PMS when connected to an in-house room booking (never overrides when editing an existing order)
+  useEffect(() => {
+    if (editingOrder) return;
+    if (orderType === 'Room Service' && activeBooking) {
+      lastAutoFetchedBookingRef.current = activeBooking.id;
+      setCustomerNameInput(activeBooking.customerName || '');
+      setCustomerPhoneInput(activeBooking.mobile || '');
+      setCustomerAddress(activeBooking.address || '');
+      setCompanyName(activeBooking.companyName || '');
+      setCustomerGstin(activeBooking.companyGst || '');
+      setTourNo(activeBooking.tourNo || activeBooking.voucherNumber || '');
+      setNationality(activeBooking.nationality || '');
+    } else if (orderType !== 'Room Service' && lastAutoFetchedBookingRef.current) {
+      lastAutoFetchedBookingRef.current = null;
+      setCustomerNameInput('');
+      setCustomerPhoneInput('');
+      setCustomerAddress('');
+      setCompanyName('');
+      setCustomerGstin('');
+      setTourNo('');
+      setNationality('');
+    }
+  }, [orderType, activeBooking?.id, editingOrder]);
   // Back-Dated Food Billing Date & Time (syncs with Standalone POS top-bar operational date too!)
   const operationalDateRef = useRef<string>(
     (typeof window !== 'undefined' && (window as any).__directstayPosOperationalDate) || getIstTodayStr()
@@ -1152,6 +1221,9 @@ export const PosModule: React.FC<PosModuleProps> = ({
     setGstEnabled(true);
     setCustomerGstin('');
     setCompanyName('');
+    setCustomerAddress('');
+    setTourNo('');
+    setNationality('');
     setCustomOrderDate(operationalDateRef.current || getIstTodayStr());
     const _now = new Date();
     setCustomOrderTime(`${String(_now.getHours()).padStart(2, '0')}:${String(_now.getMinutes()).padStart(2, '0')}`);
@@ -1206,6 +1278,9 @@ export const PosModule: React.FC<PosModuleProps> = ({
     setGstEnabled(!ord.isWithoutGst);
     setCustomerGstin(ord.customerGstin || '');
     setCompanyName(ord.companyName || '');
+    setCustomerAddress(ord.customerAddress || '');
+    setTourNo(ord.tourNo || '');
+    setNationality(ord.nationality || '');
     hydrateOrderDateTimeFromStr(ord.dateTime);
 
     if (ord.discountMeta && ord.discountMeta.amount > 0) {
@@ -1770,11 +1845,13 @@ export const PosModule: React.FC<PosModuleProps> = ({
           pax: orderType === 'Dine In' ? dineInPax : undefined,
           waiterName: waiterName.trim() || undefined,
           customerName: isRoomService
-            ? activeBooking?.customerName || 'In-House Guest'
+            ? customerNameInput.trim() || activeBooking?.customerName || 'In-House Guest'
             : customerNameInput.trim() ||
               companyName.trim() ||
               (orderType === 'Takeaway' ? 'Takeaway Customer' : 'Walk-In Diner'),
-          customerPhone: isRoomService ? activeBooking?.mobile || '' : customerPhoneInput.trim(),
+          customerPhone: isRoomService
+            ? customerPhoneInput.trim() || activeBooking?.mobile || ''
+            : customerPhoneInput.trim(),
           items: updatedItems,
           subtotal,
           discount: discountAmount,
@@ -1794,8 +1871,21 @@ export const PosModule: React.FC<PosModuleProps> = ({
           pickupTime: orderType === 'Takeaway' ? pickupTime || undefined : undefined,
           isWithoutGst: !gstEnabled,
           gstRate: effectiveGstPct,
-          customerGstin: customerGstin.trim() || undefined,
-          companyName: companyName.trim() || undefined,
+          customerGstin:
+            customerGstin.trim() ||
+            (isRoomService ? activeBooking?.companyGst || undefined : undefined),
+          companyName:
+            companyName.trim() ||
+            (isRoomService ? activeBooking?.companyName || undefined : undefined),
+          customerAddress:
+            customerAddress.trim() ||
+            (isRoomService ? activeBooking?.address || undefined : undefined),
+          tourNo:
+            tourNo.trim() ||
+            (isRoomService ? activeBooking?.tourNo || activeBooking?.voucherNumber || undefined : undefined),
+          nationality:
+            nationality.trim() ||
+            (isRoomService ? activeBooking?.nationality || undefined : undefined),
           discountMeta:
             (discountEnabled && bill.discountEntered > 0) || itemLevelDiscountSum > 0
               ? {
@@ -2038,9 +2128,11 @@ export const PosModule: React.FC<PosModuleProps> = ({
         pax: orderType === 'Dine In' ? dineInPax : undefined,
         waiterName: waiterName.trim() || undefined,
         customerName: isRoomService
-          ? activeBooking?.customerName || 'In-House Guest'
+          ? customerNameInput.trim() || activeBooking?.customerName || 'In-House Guest'
           : customerNameInput.trim() || companyName.trim() || (orderType === 'Takeaway' ? 'Takeaway Customer' : 'Walk-In Diner'),
-        customerPhone: isRoomService ? activeBooking?.mobile || '' : customerPhoneInput.trim(),
+        customerPhone: isRoomService
+          ? customerPhoneInput.trim() || activeBooking?.mobile || ''
+          : customerPhoneInput.trim(),
         items: cart.map((c) => {
           const { configuredUnitPrice, addonTotal } = getLineConfiguredInfo(c);
           const unit = getEffectiveLineUnitPrice(c);
@@ -2048,6 +2140,7 @@ export const PosModule: React.FC<PosModuleProps> = ({
           return {
             itemId: c.item.id,
             name: c.item.name,
+            category: c.item.category || undefined,
             qty: c.qty,
             price: unit,
             total: r2(unit * c.qty),
@@ -2086,8 +2179,21 @@ export const PosModule: React.FC<PosModuleProps> = ({
         advanceDepositApplied: advanceDepositCredit > 0 ? advanceDepositCredit : undefined,
         isWithoutGst: !gstEnabled,
         gstRate: effectiveGstPct,
-        customerGstin: customerGstin.trim() || undefined,
-        companyName: companyName.trim() || undefined,
+        customerGstin:
+          customerGstin.trim() ||
+          (isRoomService ? activeBooking?.companyGst || undefined : undefined),
+        companyName:
+          companyName.trim() ||
+          (isRoomService ? activeBooking?.companyName || undefined : undefined),
+        customerAddress:
+          customerAddress.trim() ||
+          (isRoomService ? activeBooking?.address || undefined : undefined),
+        tourNo:
+          tourNo.trim() ||
+          (isRoomService ? activeBooking?.tourNo || activeBooking?.voucherNumber || undefined : undefined),
+        nationality:
+          nationality.trim() ||
+          (isRoomService ? activeBooking?.nationality || undefined : undefined),
         discountMeta:
           (discountEnabled && bill.discountEntered > 0) || itemLevelDiscountSum > 0
             ? {
@@ -6582,6 +6688,101 @@ export const PosModule: React.FC<PosModuleProps> = ({
               </div>
             </div>
 
+            {/* DYNAMIC FOOD BILL INVOICE FORMAT SETTINGS (HOTEL-WISE THERMAL + A4) */}
+            <div className="p-5 rounded-2xl border-2 border-[#DFC078] bg-[#FFFDF8] space-y-4">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-extrabold text-[#17120F] flex items-center gap-2">
+                    <FileText className="w-4 h-4 text-[#B08326]" />
+                    <span>POS Food Bill Invoice Format Settings (80mm Thermal &amp; A4 Invoice)</span>
+                  </div>
+                  <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                    Enable or disable A4 Food Invoice preview, print &amp; PDF download for <strong>{hotelName}</strong> and choose the default invoice format. Both Thermal and A4 share the exact same invoice number without duplication.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-[#E8DEC8]">
+                <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-white border border-slate-200">
+                  <div>
+                    <div className="text-xs font-extrabold text-slate-900">
+                      Enable A4 Food Invoice (Preview / Print / PDF)
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Status:{' '}
+                      <strong className={posCapabilities.posA4InvoiceEnabled ? 'text-emerald-700' : 'text-slate-600'}>
+                        {posCapabilities.posA4InvoiceEnabled ? 'ENABLED' : 'DISABLED (Thermal Only)'}
+                      </strong>
+                    </div>
+                  </div>
+                  <div className="inline-flex rounded-xl bg-slate-50 p-1 border border-slate-200 shrink-0">
+                    <button
+                      type="button"
+                      data-testid="toggle-pos-a4-yes"
+                      onClick={() => handleSavePosFacilitySettings({ posA4InvoiceEnabled: true })}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-extrabold transition cursor-pointer ${
+                        posCapabilities.posA4InvoiceEnabled
+                          ? 'bg-emerald-600 text-white shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      ON
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="toggle-pos-a4-no"
+                      onClick={() => handleSavePosFacilitySettings({ posA4InvoiceEnabled: false })}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-extrabold transition cursor-pointer ${
+                        !posCapabilities.posA4InvoiceEnabled
+                          ? 'bg-slate-900 text-amber-400 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      OFF
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-white border border-slate-200">
+                  <div>
+                    <div className="text-xs font-extrabold text-slate-900">
+                      Default Food Invoice Format
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Opens first when generating or viewing a food bill
+                    </div>
+                  </div>
+                  <div className="inline-flex rounded-xl bg-slate-50 p-1 border border-slate-200 shrink-0">
+                    <button
+                      type="button"
+                      data-testid="default-pos-fmt-thermal"
+                      onClick={() => handleSavePosFacilitySettings({ posDefaultInvoiceFormat: 'thermal' })}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-extrabold transition cursor-pointer ${
+                        posCapabilities.posDefaultInvoiceFormat === 'thermal'
+                          ? 'bg-amber-500 text-slate-950 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      80mm Thermal
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="default-pos-fmt-a4"
+                      disabled={!posCapabilities.posA4InvoiceEnabled}
+                      onClick={() => handleSavePosFacilitySettings({ posDefaultInvoiceFormat: 'a4' })}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-extrabold transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                        posCapabilities.posA4InvoiceEnabled && posCapabilities.posDefaultInvoiceFormat === 'a4'
+                          ? 'bg-[#17120F] text-[#F5D88A] shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      A4 Invoice
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             {/* Outlet Name & F&B Tax Configuration */}
             <div className="p-4 rounded-2xl bg-[#FAF7F0] border border-[#E8DEC8] grid grid-cols-1 md:grid-cols-3 gap-3 items-end text-xs">
               <div>
@@ -7074,8 +7275,8 @@ export const PosModule: React.FC<PosModuleProps> = ({
                 </div>
               </div>
 
-              {/* GST Toggle + B2C / B2B Details */}
-              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+              {/* GST Toggle + Optional Customer / A4 Invoice Details */}
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
                 <label className="flex items-center justify-between cursor-pointer">
                   <div>
                     <div className="font-bold text-slate-800">
@@ -7092,24 +7293,63 @@ export const PosModule: React.FC<PosModuleProps> = ({
                     className="w-4 h-4 accent-amber-500"
                   />
                 </label>
-                {gstEnabled && (
-                  <div className="grid grid-cols-2 gap-2 pt-1">
+
+                <div className="pt-2 border-t border-slate-200/80 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600">
+                      Customer &amp; A4 Invoice Details (Optional — empty fields auto-hide)
+                    </span>
+                    {orderType === 'Room Service' && activeBooking && (
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-[9.5px] font-bold">
+                        Auto-fetched from Room {activeBooking.roomNumbers.join(', ')} Booking
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={customerNameInput}
+                      onChange={(e) => setCustomerNameInput(e.target.value)}
+                      placeholder="Customer / Guest Name (optional)"
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white"
+                    />
+                    <input
+                      type="text"
+                      value={customerAddress}
+                      onChange={(e) => setCustomerAddress(e.target.value)}
+                      placeholder="Address (optional)"
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white"
+                    />
                     <input
                       type="text"
                       value={companyName}
                       onChange={(e) => setCompanyName(e.target.value)}
-                      placeholder="B2B Company Name (optional)"
+                      placeholder="Company Name (optional)"
                       className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white"
                     />
                     <input
                       type="text"
                       value={customerGstin}
                       onChange={(e) => setCustomerGstin(e.target.value.toUpperCase())}
-                      placeholder="Customer GSTIN (optional B2B)"
+                      placeholder="GSTIN (optional)"
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono uppercase"
+                    />
+                    <input
+                      type="text"
+                      value={tourNo}
+                      onChange={(e) => setTourNo(e.target.value)}
+                      placeholder="Tour No. (optional)"
                       className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono"
                     />
+                    <input
+                      type="text"
+                      value={nationality}
+                      onChange={(e) => setNationality(e.target.value)}
+                      placeholder="Nationality (optional)"
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white"
+                    />
                   </div>
-                )}
+                </div>
               </div>
 
               {/* Payment Mode & Hybrid Split */}
@@ -8568,15 +8808,92 @@ export const PosModule: React.FC<PosModuleProps> = ({
           );
         };
 
+        const resolvedHotelForA4 = resolvePosHotelInfo(
+          hotelName,
+          hotelSettings,
+          posCapabilities.posOutletName
+        );
+        const linkedBookingForPrint =
+          (printingFoodOrder.bookingId
+            ? bookings.find((b) => b.id === printingFoodOrder.bookingId)
+            : undefined) ||
+          (printingFoodOrder.roomNumber
+            ? bookings.find(
+                (b) =>
+                  b.isCheckedIn &&
+                  !b.isCheckedOut &&
+                  b.roomNumbers.includes(String(printingFoodOrder.roomNumber))
+              )
+            : undefined) ||
+          null;
+        const a4Opts = {
+          linkedBooking: linkedBookingForPrint,
+          menuItems,
+          configuredFnbGst,
+        };
+        const showA4Options = posCapabilities.posA4InvoiceEnabled;
+        const isViewingA4 = showA4Options && invoiceFormatTab === 'a4';
+        const a4PreviewHtml = isViewingA4
+          ? buildPosA4InvoiceHtml(printingFoodOrder, resolvedHotelForA4, a4Opts)
+          : '';
+
         return (
           <div
             className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4"
             onClick={() => setPrintingFoodOrder(null)}
           >
             <div
-              className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-md w-full p-6 space-y-4 text-xs"
+              className={`bg-white rounded-2xl border border-slate-200 shadow-2xl w-full p-5 sm:p-6 space-y-4 text-xs max-h-[92vh] overflow-y-auto transition-all ${
+                isViewingA4 ? 'max-w-4xl' : 'max-w-md'
+              }`}
               onClick={(e) => e.stopPropagation()}
             >
+              {showA4Options && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200">
+                  <div className="inline-flex rounded-xl bg-slate-100 p-1 border border-slate-200">
+                    <button
+                      type="button"
+                      data-testid="pos-invoice-tab-thermal"
+                      onClick={() => setInvoiceFormatTab('thermal')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer transition ${
+                        !isViewingA4
+                          ? 'bg-amber-500 text-slate-950 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Receipt className="w-3.5 h-3.5" />
+                      <span>80mm Thermal</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="pos-invoice-tab-a4"
+                      onClick={() => setInvoiceFormatTab('a4')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer transition ${
+                        isViewingA4
+                          ? 'bg-[#17120F] text-[#F5D88A] shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>Preview A4 Invoice</span>
+                    </button>
+                  </div>
+                  <span className="text-[11px] font-mono font-bold text-slate-500">
+                    Same Invoice #: <strong className="text-slate-900">{printingFoodOrder.orderNumber}</strong>
+                  </span>
+                </div>
+              )}
+
+              {isViewingA4 ? (
+                <div className="rounded-xl border border-slate-200 bg-slate-100 p-2 overflow-hidden">
+                  <iframe
+                    title={`A4 Food Invoice ${printingFoodOrder.orderNumber}`}
+                    srcDoc={a4PreviewHtml}
+                    className="w-full h-[64vh] bg-white rounded-lg border border-slate-200"
+                  />
+                </div>
+              ) : (
+                <>
               <div className="text-center border-b border-slate-200 pb-3">
                 <div className="text-base font-extrabold text-slate-900 uppercase">{hotelName}</div>
                 <div className="mt-2 inline-block px-3 py-0.5 rounded-full bg-amber-100 text-amber-900 font-extrabold text-[10px] uppercase">
@@ -8735,15 +9052,37 @@ export const PosModule: React.FC<PosModuleProps> = ({
                   Settlement Status: {printingFoodOrder.paymentStatus}
                 </div>
               </div>
+                </>
+              )}
 
-              <div className="flex gap-2 pt-2">
+              <div className="flex flex-wrap gap-2 pt-2">
                 <button
                   type="button"
                   onClick={handlePrintIsolatedBill}
-                  className="flex-1 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="flex-1 min-w-[140px] py-2 px-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" /> Print 80mm Invoice
                 </button>
+                {showA4Options && (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="pos-print-a4-btn"
+                      onClick={() => printPosA4Invoice(printingFoodOrder, resolvedHotelForA4, a4Opts)}
+                      className="flex-1 min-w-[140px] py-2 px-3 rounded-xl bg-[#17120F] hover:bg-black text-[#F5D88A] font-extrabold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Printer className="w-3.5 h-3.5" /> Print A4 Invoice
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="pos-download-a4-pdf-btn"
+                      onClick={() => downloadPosA4InvoicePdf(printingFoodOrder, resolvedHotelForA4, a4Opts)}
+                      className="flex-1 min-w-[145px] py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" /> Download A4 PDF
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={() => setPrintingFoodOrder(null)}

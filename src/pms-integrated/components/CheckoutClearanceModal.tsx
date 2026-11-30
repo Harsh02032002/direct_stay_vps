@@ -15,7 +15,7 @@ import {
   Lock,
 } from 'lucide-react';
 import { BookingRecord, InvoiceRecord, OtherServiceItem, PaymentMethod } from '../types';
-import { formatINRDecimal, getDayName } from '../utils/formatters';
+import { formatINRDecimal, getDayName, getLocalTodayDateStr, resolveActualCheckOutDate } from '../utils/formatters';
 import { useHotelTaxSettings } from '../utils/taxSettings';
 import {
   BillCharge,
@@ -51,6 +51,7 @@ interface CheckoutClearanceModalProps {
   posOrders?: Record<string, any>[];
   laundryOrders?: Record<string, any>[];
   waterBottles?: Record<string, any>[];
+  waterBottleEnabled?: boolean;
   rooms?: Record<string, any>[];
   onClose: () => void;
   onPreviewInvoice: (booking: BookingRecord) => void;
@@ -101,6 +102,7 @@ export default function CheckoutClearanceModal({
   posOrders = [],
   laundryOrders = [],
   waterBottles = [],
+  waterBottleEnabled = false,
   rooms = [],
   onClose,
   onPreviewInvoice,
@@ -566,9 +568,26 @@ export default function CheckoutClearanceModal({
             </div>
             <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200">
               <span className="text-[10px] font-mono uppercase text-slate-400 block">Check-Out Date</span>
-              <span className="font-bold text-slate-900 text-xs">
-                {booking.isOpenStay ? 'Open Stay (12 PM Auto)' : `${checkOutDate} (${getDayName(checkOutDate).slice(0, 3)})`}
-              </span>
+              {(() => {
+                const { effectiveCheckOutDate, wasAutoUpdated } = resolveActualCheckOutDate({
+                  checkInDate,
+                  plannedCheckOutDate: checkOutDate,
+                  isOpenStay: booking.isOpenStay,
+                  actualDateStr: getLocalTodayDateStr(),
+                });
+                return (
+                  <>
+                    <span className="font-bold text-slate-900 text-xs block">
+                      {effectiveCheckOutDate} ({getDayName(effectiveCheckOutDate).slice(0, 3)})
+                    </span>
+                    {wasAutoUpdated && (
+                      <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 text-[9.5px] font-mono font-bold">
+                        Auto-updated to today{checkOutDate && checkOutDate !== effectiveCheckOutDate ? ` (was ${checkOutDate})` : ''}
+                      </span>
+                    )}
+                  </>
+                );
+              })()}
             </div>
             <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200">
               <span className="text-[10px] font-mono uppercase text-slate-400 block">Stay Duration</span>
@@ -645,7 +664,7 @@ export default function CheckoutClearanceModal({
                   onChange={(e) => setCoMinibarVerified(e.target.checked)}
                   className="w-4 h-4 accent-[#15805D]"
                 />
-                <span>Keys & Water Checked</span>
+                <span>{waterBottleEnabled ? 'Keys & Water Checked' : 'Keys & Minibar Checked'}</span>
               </label>
               <label className="flex items-center gap-2 p-2 bg-white border border-slate-200 rounded-lg cursor-pointer font-semibold text-[#263449]">
                 <input
@@ -850,7 +869,7 @@ export default function CheckoutClearanceModal({
                   <option value="DAMAGE / FINE">Damage / Fine</option>
                   <option value="ROOM SERVICE">POS Food / Room Service</option>
                   <option value="LAUNDRY">Laundry Service</option>
-                  <option value="WATER BOTTLE">Water Bottles</option>
+                  {waterBottleEnabled && <option value="WATER BOTTLE">Water Bottles</option>}
                   <option value="EXTRA BED">Extra Bed</option>
                   <option value="SPA / OTHER">Late Checkout / Other</option>
                 </select>
@@ -930,7 +949,7 @@ export default function CheckoutClearanceModal({
                   <span className="font-mono font-bold">{formatINRDecimal(roomTariffTotal)}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span>Food (Pre-Tax), Water, Laundry & Fines:</span>
+                  <span>{waterBottleEnabled ? 'Food (Pre-Tax), Water, Laundry & Fines:' : 'Food (Pre-Tax), Laundry & Extras:'}</span>
                   <span className="font-mono font-bold">{formatINRDecimal(extrasTotal)}</span>
                 </div>
                 <div className="flex justify-between items-center pt-1 border-t border-dashed">

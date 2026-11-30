@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { X, ZoomIn, ZoomOut, Download, ShieldCheck, Upload, CheckCircle2 } from 'lucide-react';
 import { GuestPerson } from '../types';
 import { SAMPLE_AADHAAR_SVG_URL } from '../mock-data/initialData';
+import { getIdInputHint, sanitizeIdNumberInput, validateIdProofNumber } from '../../utils/idValidation';
 
 interface GuestDocumentPreviewModalProps {
   guest: GuestPerson | null;
@@ -24,6 +25,7 @@ export default function GuestDocumentPreviewModal({
   const [docType, setDocType] = useState<GuestPerson['documentType']>('Aadhaar Card');
   const [docNumber, setDocNumber] = useState<string>('');
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [docError, setDocError] = useState<string | null>(null);
 
   useEffect(() => {
     if (guest) {
@@ -31,6 +33,7 @@ export default function GuestDocumentPreviewModal({
       setDocNumber(guest.documentNumber || '');
       setZoom(1);
       setSavedNotice(null);
+      setDocError(null);
     }
   }, [guest]);
 
@@ -80,10 +83,26 @@ export default function GuestDocumentPreviewModal({
 
   const handleSaveMetadata = () => {
     if (!onUpdateGuestDoc) return;
-    onUpdateGuestDoc(bookingNo, guest.id, {
-      documentType: docType,
-      documentNumber: docNumber,
-    });
+    if (docNumber.trim()) {
+      const check = validateIdProofNumber(docType, docNumber);
+      if (!check.valid) {
+        setDocError(check.error || 'Invalid ID proof number.');
+        setSavedNotice(null);
+        return;
+      }
+      setDocError(null);
+      setDocNumber(check.normalized);
+      onUpdateGuestDoc(bookingNo, guest.id, {
+        documentType: docType,
+        documentNumber: check.normalized,
+      });
+    } else {
+      setDocError(null);
+      onUpdateGuestDoc(bookingNo, guest.id, {
+        documentType: docType,
+        documentNumber: '',
+      });
+    }
     setSavedNotice('Guest ID details updated!');
   };
 
@@ -170,11 +189,18 @@ export default function GuestDocumentPreviewModal({
               </select>
               <input
                 type="text"
+                inputMode={getIdInputHint(docType).inputMode}
+                maxLength={getIdInputHint(docType).maxLength}
                 value={docNumber}
-                onChange={(e) => setDocNumber(e.target.value)}
+                onChange={(e) => {
+                  setDocNumber(sanitizeIdNumberInput(docType, e.target.value));
+                  setDocError(null);
+                }}
                 onBlur={handleSaveMetadata}
-                placeholder="Enter ID / Aadhaar Number"
-                className="flex-1 min-w-[140px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-mono font-bold text-slate-800"
+                placeholder={getIdInputHint(docType).placeholder}
+                className={`flex-1 min-w-[140px] px-2.5 py-1.5 rounded-lg border bg-white font-mono font-bold text-slate-800 ${
+                  docError ? 'border-rose-400 text-rose-800' : 'border-slate-300'
+                }`}
               />
               <label className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1.5 cursor-pointer shrink-0 shadow-xs">
                 <Upload className="w-3.5 h-3.5" />
@@ -186,6 +212,12 @@ export default function GuestDocumentPreviewModal({
                   onChange={handleFileUpload}
                 />
               </label>
+            </div>
+          )}
+
+          {docError && (
+            <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold">
+              {docError}
             </div>
           )}
 

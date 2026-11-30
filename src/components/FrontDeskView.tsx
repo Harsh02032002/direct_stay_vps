@@ -18,6 +18,7 @@ import {
   r2,
 } from '../utils/billCalculator';
 import { stayNights } from '../utils/folioCollector';
+import { getLocalTodayDateStr, resolveActualCheckOutDate } from '../pms-integrated/utils/formatters';
 import {
   allocateInvoiceNumber,
   buildInvoiceRecord,
@@ -1412,8 +1413,16 @@ export default function FrontDeskView({
         .reduce((s, p) => s + (Number(p.amount) || 0), 0)
     );
 
+    const { effectiveCheckOutDate: resolvedEarlyOutDate } = resolveActualCheckOutDate({
+      checkInDate: workingGuest.checkInDate,
+      plannedCheckOutDate: workingGuest.checkOutDate,
+      isOpenStay: (workingGuest as any).isOpenStay,
+      actualDateStr: getLocalTodayDateStr(),
+    });
+
     const finalizedGuest: GuestCheckIn = {
       ...workingGuest,
+      checkOutDate: resolvedEarlyOutDate,
       payments: nextPayments,
       paymentMethod: primaryCheckoutMethod as any,
       totalAmount: calc.grandTotal,
@@ -1461,6 +1470,7 @@ export default function FrontDeskView({
       return pb
         ? {
             id: pb.id,
+            checkOutDate: pb.checkOutDate,
             isCheckedIn: pb.isCheckedIn,
             isCompleted: pb.isCompleted,
             status: pb.status,
@@ -1486,6 +1496,7 @@ export default function FrontDeskView({
         matchesFinalizedBooking(b)
           ? ({
               ...b,
+              checkOutDate: resolvedEarlyOutDate,
               isCheckedIn: false,
               isCompleted: true,
               isCheckedOut: true,
@@ -1893,6 +1904,7 @@ export default function FrontDeskView({
     const undoSnapshot = {
       takenAt: nowIso,
       guest: {
+        checkOutDate: guestBeforeCheckout.checkOutDate,
         payments: preModalSnap?.payments ?? guestBeforeCheckout.payments,
         extraCharges: preModalSnap?.extraCharges ?? guestBeforeCheckout.extraCharges,
         cashAmountPaid: preModalSnap?.cashAmountPaid ?? (Number(guestBeforeCheckout.cashAmountPaid) || 0),
@@ -2086,6 +2098,7 @@ export default function FrontDeskView({
     // Recalculate authoritative pre-checkout bill totals from restored charges + payments via buildStayBill()
     const restoredDraftCheckin: GuestCheckIn = {
       ...rest,
+      checkOutDate: snap?.guest?.checkOutDate || rest.checkOutDate,
       status: 'Active',
       isCheckedOut: false,
       payments: restoredPayments,
@@ -2161,6 +2174,7 @@ export default function FrontDeskView({
         if (!isThis) return b;
         return {
           ...b,
+          checkOutDate: pb?.checkOutDate || b.checkOutDate,
           isCheckedIn: pb ? Boolean(pb.isCheckedIn) : true,
           isCompleted: pb ? Boolean(pb.isCompleted) : false,
           isCheckedOut: false,

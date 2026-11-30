@@ -20,6 +20,7 @@ import {
   trackSeoConversionEvent,
   detectLeadSource,
   isCmsItemPublished,
+  isDirectFreeRegistrationPath,
 } from '../utils/seoManager';
 import { buildDirectStayWhatsappUrl, DEFAULT_WHATSAPP_NUMBER } from './WhatsAppSupportWidget';
 import { sanitizeCmsHtml } from './RichTextEditor';
@@ -76,7 +77,12 @@ export default function FrontWebsite({
   const [showWizard, setShowWizard] = useState(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
-      return params.has('onboard') || params.has('step') || params.has('setup');
+      return (
+        params.has('onboard') ||
+        params.has('step') ||
+        params.has('setup') ||
+        isDirectFreeRegistrationPath(window.location.pathname)
+      );
     }
     return false;
   });

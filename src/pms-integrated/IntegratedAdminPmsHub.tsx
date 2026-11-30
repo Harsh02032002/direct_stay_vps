@@ -88,6 +88,12 @@ import {
 
 import { getHotelTaxSettings, useHotelTaxSettings } from './utils/taxSettings';
 import {
+  addDaysStr,
+  getLocalTodayDateStr,
+  hasBookingDateOverlap,
+  resolveActualCheckOutDate,
+} from './utils/formatters';
+import {
   BillCharge,
   BillChargeKind,
   BillPayment,
@@ -761,6 +767,9 @@ export function mapAppBookingToRecord(
     city: anyB.city || linkedCheckin?.city || '',
     state: anyB.state || linkedCheckin?.state || '',
     nationality: b.nationality || linkedCheckin?.nationality || 'Indian',
+    comingFrom: b.comingFrom || linkedCheckin?.comingFrom || undefined,
+    goingTo: b.goingTo || linkedCheckin?.goingTo || undefined,
+    tourNo: b.tourNo || linkedCheckin?.tourNo || b.voucherNumber || linkedCheckin?.voucherNumber || undefined,
     voucherNumber: b.voucherNumber || linkedCheckin?.voucherNumber,
     hasExtraBed: b.hasExtraBed ?? linkedCheckin?.hasExtraBed,
     extraBedCount: b.extraBedCount ?? linkedCheckin?.extraBedCount,
@@ -978,6 +987,9 @@ export function mapStandaloneCheckinToRecord(
     city: c.city || '',
     state: c.state || '',
     nationality: c.nationality || 'Indian',
+    comingFrom: c.comingFrom || undefined,
+    goingTo: c.goingTo || undefined,
+    tourNo: c.tourNo || c.voucherNumber || undefined,
     voucherNumber: c.voucherNumber,
     hasExtraBed: c.hasExtraBed,
     extraBedCount: c.extraBedCount,
@@ -1042,6 +1054,10 @@ function mapRecordToAppBooking(rec: BookingRecord, hotelId: string, existing?: B
     email: rec.email,
     aadhaarNumber: primaryGuest?.documentNumber || existing?.aadhaarNumber || '',
     address: rec.address ?? existing?.address,
+    comingFrom: rec.comingFrom ?? existing?.comingFrom,
+    goingTo: rec.goingTo ?? existing?.goingTo,
+    tourNo: rec.tourNo ?? existing?.tourNo,
+    voucherNumber: rec.voucherNumber ?? rec.tourNo ?? existing?.voucherNumber,
     checkInDate: rec.checkInDate,
     checkOutDate: rec.checkOutDate,
     nights: rec.nights,
@@ -1829,6 +1845,10 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         mobile: inv.mobile || inv.guestMobile || '',
         companyName: anyInv.companyName,
         gstNumber: inv.gstNumber || inv.guestGstNumber,
+        nationality: anyInv.nationality,
+        comingFrom: anyInv.comingFrom,
+        goingTo: anyInv.goingTo,
+        tourNo: anyInv.tourNo || anyInv.voucherNumber,
         roomNumbers: savedRoomNums.length > 0 ? savedRoomNums : [inv.roomNumber].filter(Boolean),
         checkInDateTime: inv.checkInDate,
         checkOutDateTime: inv.checkOutDate,
@@ -2087,6 +2107,9 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           gstRate: anyPo.gstRate,
           customerGstin: anyPo.customerGstin,
           companyName: anyPo.companyName,
+          customerAddress: anyPo.customerAddress || po.deliveryAddress,
+          tourNo: anyPo.tourNo,
+          nationality: anyPo.nationality,
           voidedAt: anyPo.voidedAt,
           voidReason: anyPo.voidReason,
           voidedBy: anyPo.voidedBy,
@@ -2586,6 +2609,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         return {
           ...c,
           status: matchedBkg.isCheckedOut ? ('Checked Out' as const) : c.status,
+          checkOutDate: matchedBkg.checkOutDate || c.checkOutDate,
           checkedOutDateTime: matchedBkg.isCheckedOut
             ? c.checkedOutDateTime || new Date().toISOString()
             : c.checkedOutDateTime,
@@ -2899,6 +2923,10 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       mobile: targetBkg.mobile || '',
       companyName: targetBkg.companyName,
       gstNumber: finalBill.isGstInvoice ? targetBkg.companyGst : undefined,
+      nationality: targetBkg.nationality,
+      comingFrom: targetBkg.comingFrom,
+      goingTo: targetBkg.goingTo,
+      tourNo: targetBkg.tourNo || targetBkg.voucherNumber,
       roomNumbers: safeRoomNums,
       checkInDateTime: targetBkg.checkInDate,
       checkOutDateTime: targetBkg.checkOutDate,
@@ -3026,6 +3054,10 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         extra: {
           bookingNo: targetBkg.bookingNo,
           isFinalInvoice: true,
+          ...(targetBkg.nationality ? { nationality: targetBkg.nationality } : {}),
+          ...(targetBkg.comingFrom ? { comingFrom: targetBkg.comingFrom } : {}),
+          ...(targetBkg.goingTo ? { goingTo: targetBkg.goingTo } : {}),
+          ...(targetBkg.tourNo || targetBkg.voucherNumber ? { tourNo: targetBkg.tourNo || targetBkg.voucherNumber, voucherNumber: targetBkg.voucherNumber || targetBkg.tourNo } : {}),
           ...(isFoodSplitInvoice ? { isFoodRoomSplitSettled: true } : {}),
           ...(isPureFoodSeparate ? { invoiceScope: 'food_only' } : {}),
         },
@@ -3189,8 +3221,14 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
     const targetBkg = bookings.find((b) => b.id === payload.bookingId);
     if (!targetBkg) return;
 
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = getLocalTodayDateStr();
     const nowTimeStr = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+    const { effectiveCheckOutDate } = resolveActualCheckOutDate({
+      checkInDate: targetBkg.checkInDate,
+      plannedCheckOutDate: targetBkg.checkOutDate,
+      isOpenStay: targetBkg.isOpenStay,
+      actualDateStr: todayStr,
+    });
 
     const newPaymentItems: PaymentRecordItem[] = payload.paymentsToRecord.map((p, idx) => ({
       id: `PAY-CO-${Date.now()}-${idx}`,
@@ -3338,6 +3376,8 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       status: 'Checked Out',
       paymentStatus: checkoutPayStatus,
       isCheckedOut: true,
+      isOpenStay: false,
+      checkOutDate: effectiveCheckOutDate,
       checkOutTime: `${todayStr}, ${nowTimeStr}`,
       roomNumbers: safeRoomNums,
       nights: folio.nights,
@@ -3388,6 +3428,10 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       mobile: updatedBooking.mobile || '',
       companyName: updatedBooking.companyName,
       gstNumber: bill.isGstInvoice ? updatedBooking.companyGst : undefined,
+      nationality: updatedBooking.nationality,
+      comingFrom: updatedBooking.comingFrom,
+      goingTo: updatedBooking.goingTo,
+      tourNo: updatedBooking.tourNo || updatedBooking.voucherNumber,
       roomNumbers: safeRoomNums,
       checkInDateTime: updatedBooking.checkInDate,
       checkOutDateTime: updatedBooking.checkOutDate,
@@ -3469,6 +3513,10 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         extra: {
           bookingNo: updatedBooking.bookingNo,
           isFinalInvoice: true,
+          ...(updatedBooking.nationality ? { nationality: updatedBooking.nationality } : {}),
+          ...(updatedBooking.comingFrom ? { comingFrom: updatedBooking.comingFrom } : {}),
+          ...(updatedBooking.goingTo ? { goingTo: updatedBooking.goingTo } : {}),
+          ...(updatedBooking.tourNo || updatedBooking.voucherNumber ? { tourNo: updatedBooking.tourNo || updatedBooking.voucherNumber, voucherNumber: updatedBooking.voucherNumber || updatedBooking.tourNo } : {}),
           isFoodRoomSplitSettled: Boolean(payload.isFoodRoomSplitSettled),
           ...(checkoutPaymentHistory.length > 0 ? { paymentHistory: checkoutPaymentHistory } : {}),
         },
@@ -3662,14 +3710,70 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
   };
 
   // 4. 12:00 PM Daily Stay Continuation / Extend Stay (+1 Night — preserves extra bed / extra person charges via buildStayBill, fixes H10!)
-  const handleExtendStay = (bookingId: string, extraDays: number) => {
+  const handleExtendStay = (bookingId: string, extraDays: number): boolean => {
+    const targetBkg = bookings.find((b) => b.id === bookingId);
+    if (!targetBkg) return false;
+
+    const todayStr = getLocalTodayDateStr();
+    const baseCheckout =
+      targetBkg.checkOutDate && targetBkg.checkOutDate >= targetBkg.checkInDate
+        ? targetBkg.checkOutDate
+        : todayStr;
+    const targetNewCheckOutDate = addDaysStr(baseCheckout, extraDays);
+    const targetRooms = (targetBkg.roomNumbers || []).map((rn) => String(rn).trim()).filter(Boolean);
+
+    // Block stay extension if any of the rooms already has an upcoming or continuing reservation overlapping the new dates
+    const conflictingBooking = bookings.find((other) => {
+      if (other.id === targetBkg.id) return false;
+      if (
+        other.isCheckedOut ||
+        other.status === 'Checked Out' ||
+        other.status === 'Cancelled' ||
+        other.status === 'No-Show'
+      ) {
+        return false;
+      }
+      const otherRooms = (other.roomNumbers || []).map((rn) => String(rn).trim());
+      const sharedRoom = targetRooms.find((rn) => otherRooms.includes(rn));
+      if (!sharedRoom) return false;
+      return hasBookingDateOverlap(
+        {
+          checkInDate: targetBkg.checkInDate,
+          checkOutDate: targetNewCheckOutDate,
+          isOpenStay: false,
+          isActiveInHouse: false,
+        },
+        {
+          checkInDate: other.checkInDate,
+          checkOutDate: other.checkOutDate,
+          isOpenStay: other.isOpenStay,
+          isActiveInHouse: Boolean(other.isCheckedIn && !other.isCheckedOut),
+        },
+        todayStr
+      );
+    });
+
+    if (conflictingBooking) {
+      const sharedRooms = targetRooms.filter((rn) =>
+        (conflictingBooking.roomNumbers || []).map((x) => String(x).trim()).includes(rn)
+      );
+      const conflictMsg = `Cannot extend stay to ${targetNewCheckOutDate}: Room ${sharedRooms.join(
+        ', '
+      )} already has Booking ${conflictingBooking.bookingNo} (${conflictingBooking.customerName}) for ${
+        conflictingBooking.checkInDate
+      } → ${
+        conflictingBooking.isOpenStay ? 'Continuing / Open Stay' : conflictingBooking.checkOutDate
+      }. Shift room or edit that reservation first.`;
+      showToast(conflictMsg, 'error', 7000, 'Same-Room Booking Conflict');
+      logAudit('Front Desk', 'Stay Extension Blocked (Room Conflict)', conflictMsg, 'warning');
+      return false;
+    }
+
     const nextBookings = bookings.map((b) => {
       if (b.id !== bookingId) return b;
       const oldNights = Math.max(1, Number(b.nights) || 1);
       const newNights = oldNights + extraDays;
-      const d = new Date(`${b.checkOutDate}T00:00:00`);
-      d.setDate(d.getDate() + extraDays);
-      const newCheckOutDate = d.toISOString().slice(0, 10);
+      const newCheckOutDate = targetNewCheckOutDate;
 
       const oldBaseRoomTariff = b.requirements.reduce(
         (sum, r) => sum + r.unitPrice * Math.max(r.qty, r.assignedRooms.length || 1) * oldNights,
@@ -3759,6 +3863,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       `Extended stay by +${extraDays} Night(s) via Single Bill Calculator.`,
       'info'
     );
+    return true;
   };
 
   // 5. In-House Room Shift / Change
@@ -3828,7 +3933,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
   ) => {
     let releasedRooms: string[] = [];
     let cancelledTarget: BookingRecord | null = null;
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = getLocalTodayDateStr();
     const nowTimeStr = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
 
     const nextBookings = bookings.map((b) => {
@@ -4684,6 +4789,9 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         isWithoutGst: enrichedOrder.isWithoutGst,
         customerGstin: enrichedOrder.customerGstin,
         companyName: enrichedOrder.companyName,
+        customerAddress: enrichedOrder.customerAddress,
+        tourNo: enrichedOrder.tourNo,
+        nationality: enrichedOrder.nationality,
         discountMeta: enrichedOrder.discountMeta,
         settlement: enrichedOrder.settlement,
         priceOverrides: enrichedOrder.priceOverrides,
@@ -5172,6 +5280,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           checkins={appCheckins}
           tasks={tasks}
           waterLogs={waterLogs}
+          waterBottleEnabled={Boolean(hotelSettings?.waterBottleEnabled)}
           billSettings={billSettings}
           loggedInUser={loggedInUser}
           onPrintGrc={handlePrintGrc}
@@ -5689,6 +5798,9 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
                     gstRate: updatedOrd.gstRate,
                     customerGstin: updatedOrd.customerGstin,
                     companyName: updatedOrd.companyName,
+                    customerAddress: updatedOrd.customerAddress,
+                    tourNo: updatedOrd.tourNo,
+                    nationality: updatedOrd.nationality,
                     date: /^\d{4}-\d{2}-\d{2}/.test(String(updatedOrd.dateTime || '').trim())
                       ? String(updatedOrd.dateTime).trim().slice(0, 10)
                       : po.date,
@@ -6703,6 +6815,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         onClose={() => setQuickAddOpen(false)}
         assetGroups={assetGroups}
         rooms={rooms}
+        bookings={bookings}
         preselectedRoom={preselectedRoom}
         initialBookingMode={quickAddMode}
         billSettings={billSettings}
@@ -6836,6 +6949,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         posOrders={appPosOrders}
         laundryOrders={appLaundryOrders}
         waterBottles={appWaterBottles}
+        waterBottleEnabled={Boolean(hotelSettings?.waterBottleEnabled)}
         rooms={appRooms}
         onClose={() => setCheckoutClearanceBooking(null)}
         onCompleteFinalCheckout={handleCompleteCheckoutClearance}

@@ -7,6 +7,14 @@ import {
   Globe, Building, FileSpreadsheet, ShieldAlert, FileText, Layers, Eye, Search, Filter, Clock, PenTool, X, ChevronDown, ChevronUp, BedDouble, AlertCircle, GlassWater, Minus, ArrowLeft, Edit3
 } from 'lucide-react';
 import { showToast } from '../utils/toast';
+import { getLocalTodayDateStr, hasBookingDateOverlap } from '../pms-integrated/utils/formatters';
+import {
+  getIdInputHint,
+  sanitizeGstinInput,
+  sanitizeIdNumberInput,
+  validateCorporateGstin,
+  validateIdProofNumber,
+} from '../utils/idValidation';
 import QuickDateInput from './QuickDateInput';
 import TimePicker12h from './TimePicker12h';
 import { calculateEarlyCheckIn } from '../utils/stayTimeUtils';
@@ -199,6 +207,7 @@ export default function CheckInFormView({
   onBackToInHouse,
 }: CheckInFormViewProps) {
   const allowBackDatedCheckIn = Boolean(hotelSettings?.allowBackDatedCheckIn);
+  const waterBottleEnabled = Boolean(hotelSettings?.waterBottleEnabled);
 
   const waterBottleInventoryProduct = (inventoryProducts || []).find(
     p =>
@@ -215,7 +224,7 @@ export default function CheckInFormView({
       20
   );
   const [complimentaryWaterBottles, setComplimentaryWaterBottles] = useState<number>(() =>
-    Math.min(2, availableWaterStock)
+    waterBottleEnabled ? Math.min(2, availableWaterStock) : 0
   );
   const [chargeableWaterBottles, setChargeableWaterBottles] = useState<number>(0);
   const [chargeableWaterRateInput, setChargeableWaterRateInput] = useState<string>(() =>
@@ -237,13 +246,18 @@ export default function CheckInFormView({
   const activeSessionCategoryRef = React.useRef<string>('');
 
   useEffect(() => {
+    if (!waterBottleEnabled) {
+      setComplimentaryWaterBottles(0);
+      setChargeableWaterBottles(0);
+      return;
+    }
     const avail = Math.max(0, Number(waterBottleInventoryProduct?.currentStock ?? 0));
     setComplimentaryWaterBottles(prev => (prev > avail ? avail : prev));
     setChargeableWaterBottles(prev => {
       const maxChargeable = Math.max(0, avail - Math.min(complimentaryWaterBottles, avail));
       return prev > maxChargeable ? maxChargeable : prev;
     });
-  }, [waterBottleInventoryProduct?.currentStock]);
+  }, [waterBottleInventoryProduct?.currentStock, waterBottleEnabled]);
 
   useEffect(() => {
     if (!waterRateManuallyEditedRef.current) {
@@ -256,11 +270,13 @@ export default function CheckInFormView({
     0,
     Number(chargeableWaterRateInput === '' ? 0 : chargeableWaterRateInput) || 0
   );
-  const chargeableWaterTotal =
-    Math.max(0, Number(chargeableWaterBottles) || 0) * effectiveChargeableWaterRate;
-  const totalRequestedWaterBottles =
-    Math.max(0, Number(complimentaryWaterBottles) || 0) +
-    Math.max(0, Number(chargeableWaterBottles) || 0);
+  const chargeableWaterTotal = waterBottleEnabled
+    ? Math.max(0, Number(chargeableWaterBottles) || 0) * effectiveChargeableWaterRate
+    : 0;
+  const totalRequestedWaterBottles = waterBottleEnabled
+    ? Math.max(0, Number(complimentaryWaterBottles) || 0) +
+      Math.max(0, Number(chargeableWaterBottles) || 0)
+    : 0;
 
   const handleQuickAddWaterStockToInventory = () => {
     const qtyToAdd = Math.max(0, Math.floor(Number(quickWaterAddQty) || 0));
@@ -519,6 +535,7 @@ export default function CheckInFormView({
   const [gstNumber, setGstNumber] = useState('');
   const [comingFrom, setComingFrom] = useState('');
   const [goingTo, setGoingTo] = useState('');
+  const [tourNo, setTourNo] = useState('');
   const [arrivalDateInIndia, setArrivalDateInIndia] = useState('');
   const [durationOfStayInIndia, setDurationOfStayInIndia] = useState('');
   const [idProofFileName, setIdProofFileName] = useState('');
@@ -1350,12 +1367,31 @@ export default function CheckInFormView({
       const inMulti = (b.bookedRooms || []).some(br => String(br.roomNumber || '').trim() === targetRoom);
       if (!bRooms.includes(targetRoom) && !inMulti) return false;
       if (!b.checkInDate) return false;
+      const bIsOpenStay =
+        Boolean((b as any).isOpenStay) ||
+        !String(b.checkOutDate || '').trim() ||
+        String((b as any).notes || '').toUpperCase().includes('[OPEN-STAY]');
+      const bIsCheckedIn = Boolean(b.isCheckedIn || rawSt === 'checkedin');
       const bEnd = b.checkOutDate || getFutureDateStr(1, b.checkInDate);
-      // Ignore past un-checked-in reservations whose departure date has already passed
-      if (!b.isCheckedIn && rawSt !== 'checkedin' && bEnd <= todayStr && b.checkInDate < todayStr) {
+      // Ignore past un-checked-in reservations whose departure date has already passed (unless Open Stay)
+      if (!bIsCheckedIn && !bIsOpenStay && bEnd <= todayStr && b.checkInDate < todayStr) {
         return false;
       }
-      return effectiveStart === b.checkInDate || (effectiveStart < bEnd && effectiveEnd > b.checkInDate);
+      return hasBookingDateOverlap(
+        {
+          checkInDate: effectiveStart,
+          checkOutDate: !String(endStr || '').trim() ? '' : effectiveEnd,
+          isOpenStay: !String(endStr || '').trim(),
+          isActiveInHouse: false,
+        },
+        {
+          checkInDate: b.checkInDate,
+          checkOutDate: bIsOpenStay ? '' : b.checkOutDate,
+          isOpenStay: bIsOpenStay,
+          isActiveInHouse: bIsCheckedIn,
+        },
+        todayStr
+      );
     });
   };
 
@@ -1402,12 +1438,25 @@ export default function CheckInFormView({
         c.roomNumber === r.number || (c.bookedRooms || []).some(br => br.roomNumber === r.number);
       if (!matchesRoom) return false;
       const occStart = c.checkInDate || todayStr;
-      const occEnd =
-        c.checkOutDate && c.checkOutDate > occStart
-          ? c.checkOutDate
-          : getFutureDateStr(1, Math.max(0, occStart.localeCompare(todayStr)) ? occStart : todayStr);
-      // Overlap check: [effStart, effEnd) intersects [occStart, occEnd)
-      return effStart < occEnd && effEnd > occStart;
+      const occIsOpenStay =
+        Boolean((c as any).isOpenStay) ||
+        !String(c.checkOutDate || '').trim() ||
+        String((c as any).notes || '').toUpperCase().includes('[OPEN-STAY]');
+      return hasBookingDateOverlap(
+        {
+          checkInDate: effStart,
+          checkOutDate: !String(rangeEnd || '').trim() ? '' : effEnd,
+          isOpenStay: !String(rangeEnd || '').trim(),
+          isActiveInHouse: false,
+        },
+        {
+          checkInDate: occStart,
+          checkOutDate: occIsOpenStay ? '' : c.checkOutDate,
+          isOpenStay: occIsOpenStay,
+          isActiveInHouse: true,
+        },
+        todayStr
+      );
     });
 
     // If room is flagged Occupied in inventory without an active checkin record, block for current/today dates
@@ -2282,6 +2331,7 @@ export default function CheckInFormView({
     setPurposeOfVisit(b.purposeOfVisit || 'Leisure');
     setComingFrom(b.comingFrom || existingActiveCheckIn?.comingFrom || '');
     setGoingTo(b.goingTo || existingActiveCheckIn?.goingTo || '');
+    setTourNo(b.tourNo || existingActiveCheckIn?.tourNo || b.voucherNumber || existingActiveCheckIn?.voucherNumber || '');
     setArrivalDateInIndia(b.arrivalDateInIndia || existingActiveCheckIn?.arrivalDateInIndia || '');
     setDurationOfStayInIndia(b.durationOfStayInIndia || existingActiveCheckIn?.durationOfStayInIndia || '');
     setVoucherNumber(b.voucherNumber || '');
@@ -2594,6 +2644,7 @@ export default function CheckInFormView({
     setGstNumber(c.gstNumber || '');
     setComingFrom(c.comingFrom || '');
     setGoingTo(c.goingTo || '');
+    setTourNo(c.tourNo || c.voucherNumber || '');
     setArrivalDateInIndia(c.arrivalDateInIndia || '');
     setDurationOfStayInIndia(c.durationOfStayInIndia || '');
     setMealPlan(c.mealPlan || 'EP');
@@ -2891,6 +2942,7 @@ export default function CheckInFormView({
     setDob('');
     setComingFrom('');
     setGoingTo('');
+    setTourNo('');
     setArrivalDateInIndia('');
     setDurationOfStayInIndia('');
     setMaleCount(1);
@@ -3010,6 +3062,66 @@ export default function CheckInFormView({
     handlePrintOfficialGrc(blankCheckIn);
   };
 
+  const validateGuestIdsAndCorporateGstin = (): boolean => {
+    const prevIdNum = editingCheckIn
+      ? String(editingCheckIn.idNumber || editingCheckIn.aadhaarNumber || editingCheckIn.passportNumber || '').trim()
+      : '';
+    const prevIdType = editingCheckIn ? String(editingCheckIn.idType || 'Aadhaar') : '';
+    const enteredId = idNumber.trim();
+    const idChanged =
+      !editingCheckIn || enteredId !== prevIdNum || String(idType || 'Aadhaar') !== prevIdType;
+
+    if (enteredId && idChanged) {
+      const idRes = validateIdProofNumber(idType || 'Aadhaar', enteredId, {
+        guestLabel: guestName.trim() || 'Primary Guest',
+      });
+      if (!idRes.valid) {
+        showToast(idRes.error || 'Invalid Guest ID proof number.', 'error');
+        return false;
+      }
+    }
+
+    for (let i = 0; i < secondaryGuests.length; i++) {
+      const sg = secondaryGuests[i];
+      const sgNum = String(sg.idNumber || '').trim();
+      if (!sgNum) continue;
+      const prevSg = editingCheckIn?.secondaryGuests?.[i];
+      const sgUnchanged =
+        Boolean(editingCheckIn && prevSg) &&
+        String(prevSg?.idNumber || '').trim() === sgNum &&
+        String(prevSg?.idType || 'Aadhaar') === String(sg.idType || 'Aadhaar');
+      if (!sgUnchanged) {
+        const sgRes = validateIdProofNumber(sg.idType || 'Aadhaar', sgNum, {
+          guestLabel: sg.fullName?.trim() || `Companion Guest #${i + 2}`,
+        });
+        if (!sgRes.valid) {
+          showToast(sgRes.error || 'Invalid Companion Guest ID number.', 'error');
+          return false;
+        }
+      }
+    }
+
+    // Separate Corporate / B2B GSTIN validation
+    const enteredGst = gstNumber.trim().toUpperCase();
+    const isCorporateOrB2b =
+      bookingCategory === 'corporate' || gstInvoiceCategory === 'B2B' || Boolean(enteredGst);
+    if (isCorporateOrB2b && enteredGst) {
+      const prevGst = editingCheckIn
+        ? String((editingCheckIn as any).guestGstNumber || (editingCheckIn as any).gstNumber || (editingCheckIn as any).companyGst || '').trim().toUpperCase()
+        : '';
+      if (!editingCheckIn || enteredGst !== prevGst) {
+        const gstRes = validateCorporateGstin(enteredGst, {
+          label: bookingCategory === 'corporate' ? 'Corporate GSTIN' : 'Company GSTIN',
+        });
+        if (!gstRes.valid) {
+          showToast(gstRes.error || 'Invalid Corporate GSTIN.', 'error');
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
   // Helper: Confirm Advance Booking / Confirm Reservation Only / Save as Draft / Add to Waitlist
   // Never sets room status to Occupied! Persists to bookings & verifies backend sync before showing inline success.
   const handleCreateReservationAction = async (
@@ -3019,6 +3131,9 @@ export default function CheckInFormView({
     if (isSubmittingAction) return;
     if (!guestName.trim() || !mobile.trim()) {
       showToast('Guest Full Name and Mobile Number are required.', 'warning');
+      return;
+    }
+    if (!validateGuestIdsAndCorporateGstin()) {
       return;
     }
     if (checkInMode === 'single' && !(Number(adults) >= 1)) {
@@ -3235,9 +3350,10 @@ export default function CheckInFormView({
         children: Number(children) || 0,
         mealPlan,
         purposeOfVisit: purposeOfVisit || 'Leisure',
-        comingFrom: comingFrom || undefined,
-        goingTo: goingTo || undefined,
-        voucherNumber: voucherNumber || undefined,
+        comingFrom: comingFrom.trim() || undefined,
+        goingTo: goingTo.trim() || undefined,
+        tourNo: tourNo.trim() || voucherNumber.trim() || undefined,
+        voucherNumber: voucherNumber.trim() || tourNo.trim() || undefined,
         travelAgentId: selectedAgentId || undefined,
         commissionType: selectedAgentId ? commissionType : undefined,
         commissionValue: selectedAgentId ? commissionValue : undefined,
@@ -3367,6 +3483,9 @@ export default function CheckInFormView({
 
     if (!guestName.trim() || !mobile.trim()) {
       showToast('Missing primary guest attributes: Guest Name and Mobile are required.', 'warning');
+      return;
+    }
+    if (!validateGuestIdsAndCorporateGstin()) {
       return;
     }
 
@@ -3519,10 +3638,17 @@ export default function CheckInFormView({
       if (
         conflictingAdvBooking &&
         effectiveBooking?.id !== conflictingAdvBooking.id &&
-        !prevEditingRooms.includes(rNum)
+        editingCheckIn?.id !== conflictingAdvBooking.id
       ) {
+        const isConfContinuing =
+          Boolean((conflictingAdvBooking as any).isOpenStay) ||
+          !String(conflictingAdvBooking.checkOutDate || '').trim();
         showToast(
-          `Room ${rNum} is already Advance Booked for ${conflictingAdvBooking.guestName} (${conflictingAdvBooking.checkInDate} → ${conflictingAdvBooking.checkOutDate}). Please select another room or check in that reservation.`,
+          `Room ${rNum} already has ${
+            isConfContinuing ? 'a Continuing / Open-Stay booking' : 'an overlapping reservation'
+          } for ${conflictingAdvBooking.guestName} (${conflictingAdvBooking.checkInDate} → ${
+            isConfContinuing ? 'Continuing Stay' : conflictingAdvBooking.checkOutDate
+          }). Please select another room or edit that reservation.`,
           'error'
         );
         return;
@@ -3916,8 +4042,9 @@ export default function CheckInFormView({
       companyName: companyName || undefined,
       gstNumber: gstNumber || undefined,
       purposeOfVisit: purposeOfVisit || undefined,
-      comingFrom: comingFrom || undefined,
-      goingTo: goingTo || undefined,
+      comingFrom: comingFrom.trim() || undefined,
+      goingTo: goingTo.trim() || undefined,
+      tourNo: tourNo.trim() || voucherNumber.trim() || undefined,
       arrivalDateInIndia: arrivalDateInIndia || undefined,
       durationOfStayInIndia: durationOfStayInIndia || undefined,
       adults: Number(adults) || 1,
@@ -4062,8 +4189,9 @@ export default function CheckInFormView({
               address: composeFullAddress(address, city, state) || b.address,
               nationality: nationality || b.nationality,
               purposeOfVisit: purposeOfVisit || b.purposeOfVisit,
-              comingFrom: comingFrom || b.comingFrom,
-              goingTo: goingTo || b.goingTo,
+              comingFrom: comingFrom.trim() || b.comingFrom,
+              goingTo: goingTo.trim() || b.goingTo,
+              tourNo: tourNo.trim() || b.tourNo || voucherNumber.trim() || b.voucherNumber,
               arrivalDateInIndia: arrivalDateInIndia || b.arrivalDateInIndia,
               durationOfStayInIndia: durationOfStayInIndia || b.durationOfStayInIndia,
               maleCount: Number(maleCount) || 0,
@@ -4156,8 +4284,9 @@ export default function CheckInFormView({
         address: composeFullAddress(address, city, state),
         nationality,
         purposeOfVisit: purposeOfVisit || undefined,
-        comingFrom: comingFrom || undefined,
-        goingTo: goingTo || undefined,
+        comingFrom: comingFrom.trim() || undefined,
+        goingTo: goingTo.trim() || undefined,
+        tourNo: tourNo.trim() || voucherNumber.trim() || undefined,
         arrivalDateInIndia: arrivalDateInIndia || undefined,
         durationOfStayInIndia: durationOfStayInIndia || undefined,
         maleCount: Number(maleCount) || 0,
@@ -4558,6 +4687,7 @@ export default function CheckInFormView({
     setDob('');
     setComingFrom('');
     setGoingTo('');
+    setTourNo('');
     setArrivalDateInIndia('');
     setDurationOfStayInIndia('');
     setMaleCount(1);
@@ -6737,12 +6867,22 @@ export default function CheckInFormView({
                   <label className="text-xs font-mono text-luxury-brown-600 block uppercase font-bold">ID Card/Proof Number</label>
                   <input
                     type="text"
+                    inputMode={getIdInputHint(idType).inputMode}
+                    maxLength={getIdInputHint(idType).maxLength}
                     value={idNumber}
-                    onChange={(e) => setIdNumber(e.target.value.toUpperCase())}
-                    placeholder="Enter unique ID number"
-                    className="w-full px-3 py-2 border border-[#C5A059] rounded-lg text-sm bg-emerald-50/10 text-luxury-brown-950 font-mono font-bold focus:ring-1 focus:ring-[#C5A059] focus:outline-none"
+                    onChange={(e) => setIdNumber(sanitizeIdNumberInput(idType, e.target.value))}
+                    placeholder={getIdInputHint(idType).placeholder}
+                    className={`w-full px-3 py-2 border rounded-lg text-sm bg-emerald-50/10 text-luxury-brown-950 font-mono font-bold focus:ring-1 focus:ring-[#C5A059] focus:outline-none ${
+                      idNumber.trim() && !validateIdProofNumber(idType, idNumber).valid
+                        ? 'border-rose-400 text-rose-800'
+                        : 'border-[#C5A059]'
+                    }`}
                   />
-
+                  {idNumber.trim() && !validateIdProofNumber(idType, idNumber).valid && (
+                    <p className="text-[10px] text-rose-600 font-semibold">
+                      {validateIdProofNumber(idType, idNumber).error}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -7056,9 +7196,17 @@ export default function CheckInFormView({
                           <input
                             type="text"
                             required
+                            inputMode={getIdInputHint(sg.idType || 'Aadhaar').inputMode}
+                            maxLength={getIdInputHint(sg.idType || 'Aadhaar').maxLength}
                             value={sg.idNumber || ''}
-                            onChange={(e) => handleSecondaryGuestChange(idx, 'idNumber', e.target.value.toUpperCase())}
-                            placeholder="Unique Document Index Code"
+                            onChange={(e) =>
+                              handleSecondaryGuestChange(
+                                idx,
+                                'idNumber',
+                                sanitizeIdNumberInput(sg.idType || 'Aadhaar', e.target.value)
+                              )
+                            }
+                            placeholder={getIdInputHint(sg.idType || 'Aadhaar').placeholder}
                             className="w-full px-3 py-1.5 border border-luxury-brown-250 rounded-lg text-xs bg-white text-luxury-brown-950 font-mono font-bold"
                           />
                         </div>
@@ -8668,11 +8816,21 @@ export default function CheckInFormView({
                           <label className="text-[11px] font-bold text-[#263449] block">Company GSTIN</label>
                           <input
                             type="text"
+                            maxLength={15}
                             value={gstNumber}
-                            onChange={e => setGstNumber(e.target.value.toUpperCase())}
+                            onChange={e => setGstNumber(sanitizeGstinInput(e.target.value))}
                             placeholder="e.g. 27ABCDE1234F1Z5"
-                            className="w-full px-3 py-2 border border-[#DCE3EC] rounded-lg text-xs font-mono bg-white font-bold"
+                            className={`w-full px-3 py-2 border rounded-lg text-xs font-mono bg-white font-bold ${
+                              gstNumber.trim() && !validateCorporateGstin(gstNumber).valid
+                                ? 'border-rose-400 text-rose-800'
+                                : 'border-[#DCE3EC]'
+                            }`}
                           />
+                          {gstNumber.trim() && !validateCorporateGstin(gstNumber).valid && (
+                            <p className="text-[10px] text-rose-600 font-semibold">
+                              {validateCorporateGstin(gstNumber).error}
+                            </p>
+                          )}
                         </div>
                         <div className="space-y-1">
                           <label className="text-[11px] font-bold text-[#263449] block">Room Allocation Mode</label>
@@ -9463,7 +9621,7 @@ export default function CheckInFormView({
                   </section>
 
                   {/* WATER BOTTLES (COMPLIMENTARY + CHARGEABLE + LIVE INVENTORY SYNC + INLINE QUICK STOCK ADD) */}
-                  {!editingCheckIn && (
+                  {!editingCheckIn && waterBottleEnabled && (
                     <section className="bg-white border border-[#DCE3EC] rounded-2xl shadow-xs p-5 space-y-3.5">
                       <div className="flex flex-wrap items-center justify-between gap-2.5">
                         <div className="flex items-center gap-3">
@@ -10123,11 +10281,22 @@ export default function CheckInFormView({
                         <label className="text-xs font-bold text-[#263449] block">ID Number / Ref</label>
                         <input
                           type="text"
+                          inputMode={getIdInputHint(idType).inputMode}
+                          maxLength={getIdInputHint(idType).maxLength}
                           value={idNumber}
-                          onChange={e => setIdNumber(e.target.value.toUpperCase())}
-                          placeholder="Enter ID number"
-                          className="w-full px-3 py-2 border border-[#C5A059] rounded-xl text-xs font-mono font-bold bg-white"
+                          onChange={e => setIdNumber(sanitizeIdNumberInput(idType, e.target.value))}
+                          placeholder={getIdInputHint(idType).placeholder}
+                          className={`w-full px-3 py-2 border rounded-xl text-xs font-mono font-bold bg-white ${
+                            idNumber.trim() && !validateIdProofNumber(idType, idNumber).valid
+                              ? 'border-rose-400 text-rose-800'
+                              : 'border-[#C5A059]'
+                          }`}
                         />
+                        {idNumber.trim() && !validateIdProofNumber(idType, idNumber).valid && (
+                          <p className="text-[10px] text-rose-600 font-semibold">
+                            {validateIdProofNumber(idType, idNumber).error}
+                          </p>
+                        )}
                       </div>
                       <div className="space-y-1">
                         <label className="text-xs font-bold text-[#263449] block">Nationality</label>
@@ -10146,6 +10315,40 @@ export default function CheckInFormView({
                           onChange={setDob}
                           maxYear={new Date().getFullYear()}
                           className="w-full px-3 py-2 border border-[#DCE3EC] rounded-xl text-xs font-mono bg-white"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Row 5: Coming From | Going To | Tour Number */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                      <div className="space-y-1">
+                        <label className="text-xs font-bold text-[#263449] block">Coming From</label>
+                        <input
+                          type="text"
+                          value={comingFrom}
+                          onChange={e => setComingFrom(e.target.value)}
+                          placeholder="e.g. Delhi / Origin City"
+                          className="w-full px-3 py-2 border border-[#DCE3EC] rounded-xl text-xs bg-white focus:border-[#C49A3A] focus:outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-xs font-bold text-[#263449] block">Going To</label>
+                        <input
+                          type="text"
+                          value={goingTo}
+                          onChange={e => setGoingTo(e.target.value)}
+                          placeholder="e.g. Jaipur / Next Destination"
+                          className="w-full px-3 py-2 border border-[#DCE3EC] rounded-xl text-xs bg-white focus:border-[#C49A3A] focus:outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-xs font-bold text-[#263449] block">Tour Number</label>
+                        <input
+                          type="text"
+                          value={tourNo}
+                          onChange={e => setTourNo(e.target.value.toUpperCase())}
+                          placeholder="e.g. TOUR-2026-109"
+                          className="w-full px-3 py-2 border border-[#DCE3EC] rounded-xl text-xs font-mono font-semibold bg-white focus:border-[#C49A3A] focus:outline-none"
                         />
                       </div>
                     </div>
@@ -10281,9 +10484,17 @@ export default function CheckInFormView({
                                 <label className="text-[10px] font-mono uppercase text-slate-500 font-bold block">ID Number</label>
                                 <input
                                   type="text"
+                                  inputMode={getIdInputHint(sg.idType || 'Aadhaar').inputMode}
+                                  maxLength={getIdInputHint(sg.idType || 'Aadhaar').maxLength}
                                   value={sg.idNumber || ''}
-                                  onChange={e => handleUpdateSecondaryGuest(idx, 'idNumber', e.target.value.toUpperCase())}
-                                  placeholder="ID No."
+                                  onChange={e =>
+                                    handleUpdateSecondaryGuest(
+                                      idx,
+                                      'idNumber',
+                                      sanitizeIdNumberInput(sg.idType || 'Aadhaar', e.target.value)
+                                    )
+                                  }
+                                  placeholder={getIdInputHint(sg.idType || 'Aadhaar').placeholder}
                                   className="w-full px-2.5 py-1.5 border border-[#DCE3EC] rounded-lg text-xs font-mono bg-white"
                                 />
                               </div>
@@ -11023,7 +11234,7 @@ export default function CheckInFormView({
                             {gstInvoiceCategory === 'B2B' && (
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                                 <input type="text" value={companyName} onChange={e => setCompanyName(e.target.value)} placeholder="Company name" className="px-2.5 py-1.5 border border-[#DCE3EC] rounded-lg text-xs bg-white" />
-                                <input type="text" value={gstNumber} onChange={e => setGstNumber(e.target.value.toUpperCase())} placeholder="Company GSTIN" className="px-2.5 py-1.5 border border-[#DCE3EC] rounded-lg text-xs font-mono bg-white" />
+                                <input type="text" maxLength={15} value={gstNumber} onChange={e => setGstNumber(sanitizeGstinInput(e.target.value))} placeholder="Company GSTIN (15 chars)" className={`px-2.5 py-1.5 border rounded-lg text-xs font-mono bg-white ${gstNumber.trim() && !validateCorporateGstin(gstNumber).valid ? 'border-rose-400 text-rose-800' : 'border-[#DCE3EC]'}`} />
                               </div>
                             )}
                           </div>

@@ -2286,8 +2286,14 @@ export default function App() {
     isGstEnabled: activeHotel.isGstEnabled ?? true,
     defaultGstRate: activeHotel.defaultGstRate ?? 5,
     foodGstRate: activeHotel.foodGstRate ?? 5,
+    inHouseKitchenAvailable: activeHotel.inHouseKitchenAvailable,
+    inHouseRestaurantAvailable: activeHotel.inHouseRestaurantAvailable,
+    posOutletName: activeHotel.posOutletName,
+    posA4InvoiceEnabled: activeHotel.posA4InvoiceEnabled ?? true,
+    posDefaultInvoiceFormat: activeHotel.posDefaultInvoiceFormat ?? 'thermal',
     roomRateIncludesGst: activeHotel.roomRateIncludesGst ?? false,
     taxOnAncillary: activeHotel.taxOnAncillary ?? true,
+    waterBottleEnabled: activeHotel.waterBottleEnabled ?? false,
     waterBottleRate: activeHotel.waterBottleRate !== undefined ? Number(activeHotel.waterBottleRate) : 20,
     grcPrefix: activeHotel.grcPrefix || 'GRC',
     nextGrcSequence: activeHotel.nextGrcSequence || 1,
@@ -2314,6 +2320,7 @@ export default function App() {
     defaultGstRate: 5,
     foodGstRate: 5,
     gstSlabs: [0, 5, 12, 18],
+    waterBottleEnabled: false,
     autoMarkDirtyOnCheckout: true,
     allowBackDatedCheckIn: false,
     invoiceConditions: normalizeInvoiceConditions(undefined, {
@@ -3189,12 +3196,24 @@ export default function App() {
               : h.inHouseRestaurantAvailable,
           posOutletName:
             updated.posOutletName !== undefined ? updated.posOutletName : h.posOutletName,
+          posA4InvoiceEnabled:
+            updated.posA4InvoiceEnabled !== undefined
+              ? Boolean(updated.posA4InvoiceEnabled)
+              : (h.posA4InvoiceEnabled ?? true),
+          posDefaultInvoiceFormat:
+            updated.posDefaultInvoiceFormat !== undefined
+              ? updated.posDefaultInvoiceFormat
+              : (h.posDefaultInvoiceFormat ?? 'thermal'),
           gstSlabs: Array.isArray(updated.gstSlabs) && updated.gstSlabs.length > 0 ? updated.gstSlabs : h.gstSlabs,
           // Single Bill Calculator settings (My Profile Settings → Billing)
           invoicePrefix: updated.invoicePrefix !== undefined ? updated.invoicePrefix : h.invoicePrefix,
           nextInvoiceSequence: updated.nextInvoiceSequence !== undefined ? Number(updated.nextInvoiceSequence) : h.nextInvoiceSequence,
           roomRateIncludesGst: updated.roomRateIncludesGst !== undefined ? Boolean(updated.roomRateIncludesGst) : h.roomRateIncludesGst,
           taxOnAncillary: updated.taxOnAncillary !== undefined ? Boolean(updated.taxOnAncillary) : h.taxOnAncillary,
+          waterBottleEnabled:
+            updated.waterBottleEnabled !== undefined
+              ? Boolean(updated.waterBottleEnabled)
+              : (h.waterBottleEnabled ?? false),
           waterBottleRate: updated.waterBottleRate !== undefined ? Number(updated.waterBottleRate) : h.waterBottleRate,
           grcPrefix: updated.grcPrefix !== undefined ? updated.grcPrefix : h.grcPrefix,
           nextGrcSequence: updated.nextGrcSequence !== undefined ? Number(updated.nextGrcSequence) : h.nextGrcSequence,

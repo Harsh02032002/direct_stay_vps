@@ -18,7 +18,8 @@ import {
   Calendar,
   Layers,
   Plus,
-  Trash2
+  Trash2,
+  Droplets
 } from 'lucide-react';
 import { Hotel, HotelSettings, UserRole } from '../../types';
 import { showToast } from '../../utils/toast';
@@ -81,6 +82,7 @@ export default function MasterSetupView({
   const [hotelCheckOutTime, setHotelCheckOutTime] = useState('11:00 AM');
   const [hotelEarlyCheckInEnabled, setHotelEarlyCheckInEnabled] = useState<boolean>(true);
   const [hotelAllowBackDatedCheckIn, setHotelAllowBackDatedCheckIn] = useState<boolean>(false);
+  const [hotelWaterBottleEnabled, setHotelWaterBottleEnabled] = useState<boolean>(false);
   const [hotelEarlyCheckInType, setHotelEarlyCheckInType] = useState<'hourly' | 'fixed'>('hourly');
   const [hotelEarlyCheckInHourlyRate, setHotelEarlyCheckInHourlyRate] = useState<number>(0);
   const [hotelEarlyCheckInFixedRate, setHotelEarlyCheckInFixedRate] = useState<number>(0);
@@ -116,6 +118,9 @@ export default function MasterSetupView({
     setHotelCheckOutTime(target.checkOutTime || '11:00 AM');
     setHotelEarlyCheckInEnabled(target.earlyCheckInEnabled ?? true);
     setHotelAllowBackDatedCheckIn(target.allowBackDatedCheckIn ?? false);
+    setHotelWaterBottleEnabled(
+      target.waterBottleEnabled ?? hotelSettings?.waterBottleEnabled ?? false
+    );
     setHotelEarlyCheckInType(target.earlyCheckInType || 'hourly');
     setHotelEarlyCheckInHourlyRate(
       target.earlyCheckInHourlyRate !== undefined ? Number(target.earlyCheckInHourlyRate) : 0
@@ -134,7 +139,7 @@ export default function MasterSetupView({
     setCustomFloors(savedFloors);
 
     setHotelUsername(target.username || 'admin');
-  }, [activeHotel, hotelSettings?.customFloors]);
+  }, [activeHotel, hotelSettings?.customFloors, hotelSettings?.waterBottleEnabled]);
 
   const handleAddCustomFloor = () => {
     const clean = newFloorInput.trim();
@@ -205,6 +210,7 @@ export default function MasterSetupView({
         checkOutTime: hotelCheckOutTime.trim(),
         earlyCheckInEnabled: hotelEarlyCheckInEnabled,
         allowBackDatedCheckIn: hotelAllowBackDatedCheckIn,
+        waterBottleEnabled: hotelWaterBottleEnabled,
         earlyCheckInType: hotelEarlyCheckInType,
         earlyCheckInHourlyRate: Math.max(0, Number(hotelEarlyCheckInHourlyRate) || 0),
         earlyCheckInFixedRate: Math.max(0, Number(hotelEarlyCheckInFixedRate) || 0),
@@ -240,6 +246,7 @@ export default function MasterSetupView({
           checkOutTime: hotelCheckOutTime.trim(),
           earlyCheckInEnabled: hotelEarlyCheckInEnabled,
           allowBackDatedCheckIn: hotelAllowBackDatedCheckIn,
+          waterBottleEnabled: hotelWaterBottleEnabled,
           earlyCheckInType: hotelEarlyCheckInType,
           earlyCheckInHourlyRate: Math.max(0, Number(hotelEarlyCheckInHourlyRate) || 0),
           earlyCheckInFixedRate: Math.max(0, Number(hotelEarlyCheckInFixedRate) || 0),
@@ -504,6 +511,36 @@ export default function MasterSetupView({
                 checked={hotelAllowBackDatedCheckIn}
                 onChange={(e) => setHotelAllowBackDatedCheckIn(e.target.checked)}
                 className="w-5 h-5 mt-1 text-amber-600 rounded border-luxury-brown-300 focus:ring-amber-500 cursor-pointer"
+              />
+            </div>
+          </div>
+
+          {/* Water Bottle Tracking ON/OFF Policy Card */}
+          <div className="p-4 rounded-2xl bg-sky-50/50 border border-sky-200/70 space-y-2">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <label className="text-xs font-bold text-luxury-brown-950 flex items-center gap-1.5">
+                  <Droplets className="w-4 h-4 text-sky-600" />
+                  Enable Water Bottle Tracking &amp; Billing (Check-In / Front Desk / Checkout)
+                  <span
+                    className={`ml-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase ${
+                      hotelWaterBottleEnabled
+                        ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                        : 'bg-slate-100 text-slate-600 border border-slate-300'
+                    }`}
+                  >
+                    {hotelWaterBottleEnabled ? 'ON' : 'OFF'}
+                  </span>
+                </label>
+                <p className="text-[11px] text-luxury-brown-600 mt-0.5">
+                  Turn OFF if your property does not track complimentary/chargeable mineral water bottles at check-in, front desk, or checkout. Historical water records on past invoices remain preserved.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={hotelWaterBottleEnabled}
+                onChange={(e) => setHotelWaterBottleEnabled(e.target.checked)}
+                className="w-5 h-5 mt-1 text-sky-600 rounded border-luxury-brown-300 focus:ring-sky-500 cursor-pointer"
               />
             </div>
           </div>

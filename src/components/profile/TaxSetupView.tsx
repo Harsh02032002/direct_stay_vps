@@ -52,6 +52,7 @@ export default function TaxSetupView({
   const [hotelFoodGstRate, setHotelFoodGstRate] = useState<number>(5);
   const [hotelRoomRateIncludesGst, setHotelRoomRateIncludesGst] = useState<boolean>(false);
   const [hotelTaxOnAncillary, setHotelTaxOnAncillary] = useState<boolean>(true);
+  const [hotelWaterBottleEnabled, setHotelWaterBottleEnabled] = useState<boolean>(false);
   const [hotelWaterBottleRate, setHotelWaterBottleRate] = useState<number>(20);
   const [hotelInvoicePrefix, setHotelInvoicePrefix] = useState('INV');
   const [hotelNextInvoiceSequence, setHotelNextInvoiceSequence] = useState<number>(1001);
@@ -91,6 +92,9 @@ export default function TaxSetupView({
         : hotelSettings?.taxOnAncillary !== undefined
         ? Boolean(hotelSettings.taxOnAncillary)
         : true
+    );
+    setHotelWaterBottleEnabled(
+      activeHotel.waterBottleEnabled ?? hotelSettings?.waterBottleEnabled ?? false
     );
     setHotelWaterBottleRate(
       activeHotel.waterBottleRate !== undefined
@@ -171,6 +175,7 @@ export default function TaxSetupView({
         foodGstRate: cleanFoodGst,
         roomRateIncludesGst: hotelRoomRateIncludesGst,
         taxOnAncillary: hotelTaxOnAncillary,
+        waterBottleEnabled: hotelWaterBottleEnabled,
         waterBottleRate: cleanWaterRate,
         invoicePrefix: cleanPrefix,
         nextInvoiceSequence: cleanNextInvSeq,
@@ -201,6 +206,7 @@ export default function TaxSetupView({
           foodGstRate: cleanFoodGst,
           roomRateIncludesGst: hotelRoomRateIncludesGst,
           taxOnAncillary: hotelTaxOnAncillary,
+          waterBottleEnabled: hotelWaterBottleEnabled,
           waterBottleRate: cleanWaterRate,
           invoicePrefix: cleanPrefix,
           nextInvoiceSequence: cleanNextInvSeq,
@@ -553,18 +559,49 @@ export default function TaxSetupView({
             </div>
           </div>
 
-          <div className="pt-2">
-            <label className="text-xs font-bold text-luxury-brown-800 flex items-center gap-1.5">
-              <Droplets className="w-3.5 h-3.5 text-blue-600" />
-              Standard Water Bottle / Minibar Rate (₹ per bottle)
-            </label>
-            <input
-              type="number"
-              min={0}
-              value={hotelWaterBottleRate}
-              onChange={(e) => setHotelWaterBottleRate(Number(e.target.value))}
-              className="w-full md:w-60 text-xs bg-white border border-luxury-brown-100 rounded-xl px-4 py-2.5 font-mono mt-1"
-            />
+          <div className="pt-2 space-y-3">
+            <div className="p-3.5 rounded-2xl bg-sky-50/60 border border-sky-200/80 flex items-start justify-between gap-4">
+              <div>
+                <label className="text-xs font-bold text-luxury-brown-950 flex items-center gap-1.5">
+                  <Droplets className="w-3.5 h-3.5 text-sky-600" />
+                  Enable Water Bottle Tracking &amp; Billing
+                  <span
+                    className={`ml-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase ${
+                      hotelWaterBottleEnabled
+                        ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                        : 'bg-slate-100 text-slate-600 border border-slate-300'
+                    }`}
+                  >
+                    {hotelWaterBottleEnabled ? 'ON' : 'OFF'}
+                  </span>
+                </label>
+                <p className="text-[11px] text-luxury-brown-600 mt-0.5">
+                  Switch OFF to hide Water Bottle allocation &amp; billing options from Check-In, Front Desk, and Checkout screens for this hotel.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={hotelWaterBottleEnabled}
+                onChange={(e) => setHotelWaterBottleEnabled(e.target.checked)}
+                className="w-5 h-5 mt-0.5 text-sky-600 rounded border-luxury-brown-300 focus:ring-sky-500 cursor-pointer"
+              />
+            </div>
+
+            {hotelWaterBottleEnabled && (
+              <div>
+                <label className="text-xs font-bold text-luxury-brown-800 flex items-center gap-1.5">
+                  <Droplets className="w-3.5 h-3.5 text-blue-600" />
+                  Standard Water Bottle / Minibar Rate (₹ per bottle)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={hotelWaterBottleRate}
+                  onChange={(e) => setHotelWaterBottleRate(Number(e.target.value))}
+                  className="w-full md:w-60 text-xs bg-white border border-luxury-brown-100 rounded-xl px-4 py-2.5 font-mono mt-1"
+                />
+              </div>
+            )}
           </div>
         </div>
 

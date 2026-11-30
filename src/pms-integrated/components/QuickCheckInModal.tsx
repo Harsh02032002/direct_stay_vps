@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { X, Plus, Upload, UserCheck, Trash2, CheckCircle2, Lock, AlertTriangle, Clock } from 'lucide-react';
 import { BookingRecord, GuestPerson, RoomAsset } from '../types';
 import { showToast } from '../../utils/toast';
+import { getIdInputHint, sanitizeIdNumberInput, validateIdProofNumber } from '../../utils/idValidation';
 import { SAMPLE_AADHAAR_SVG_URL } from '../mock-data/initialData';
 import { useHotelTaxSettings } from '../utils/taxSettings';
 import { BillSettings, normalizeBillSettings } from '../../utils/billCalculator';
@@ -190,10 +191,33 @@ export default function QuickCheckInModal({
         `${loggedInUser} (${currentRole}) authorised check-in override on ${desc} for Booking #${booking.bookingNo}. Reason: ${overrideReason.trim()}`
       );
     }
+    // Validate all guest ID numbers according to each guest's selected ID proof type
+    const normalizedGuests = [...guests];
+    for (let i = 0; i < normalizedGuests.length; i++) {
+      const g = normalizedGuests[i];
+      const num = String(g.documentNumber || '').trim();
+      if (!num) continue;
+      const orig = booking.guests?.find((og) => og.id === g.id) || booking.guests?.[i];
+      const unchanged =
+        Boolean(orig) &&
+        String(orig?.documentNumber || '').trim() === num &&
+        String(orig?.documentType || 'Aadhaar Card') === String(g.documentType || 'Aadhaar Card');
+      if (!unchanged) {
+        const check = validateIdProofNumber(g.documentType || 'Aadhaar Card', num, {
+          guestLabel: g.name || `Guest #${i + 1}`,
+        });
+        if (!check.valid) {
+          showToast(check.error || 'Invalid Guest ID proof number.', 'error');
+          return;
+        }
+        normalizedGuests[i] = { ...g, documentNumber: check.normalized };
+      }
+    }
+
     const datePart = checkInDateInput || new Date().toISOString().slice(0, 10);
     const timePart = checkInTimeInput || getCurrentHHMM();
     const formattedTime = `${datePart}, ${timePart}`;
-    onConfirmCheckIn(booking.id, guests, formattedTime, withGst, effectiveGstRate);
+    onConfirmCheckIn(booking.id, normalizedGuests, formattedTime, withGst, effectiveGstRate);
     onClose();
   };
 
@@ -437,10 +461,21 @@ export default function QuickCheckInModal({
                 <div className="flex items-center justify-between gap-2 pt-1">
                   <input
                     type="text"
+                    inputMode={getIdInputHint(g.documentType).inputMode}
+                    maxLength={getIdInputHint(g.documentType).maxLength}
                     value={g.documentNumber}
-                    onChange={(e) => handleUpdateGuest(idx, { documentNumber: e.target.value })}
-                    placeholder="Enter Aadhaar / Passport / ID Number"
-                    className="flex-1 px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white font-mono font-bold"
+                    onChange={(e) =>
+                      handleUpdateGuest(idx, {
+                        documentNumber: sanitizeIdNumberInput(g.documentType, e.target.value),
+                      })
+                    }
+                    placeholder={getIdInputHint(g.documentType).placeholder}
+                    className={`flex-1 px-2.5 py-1.5 text-xs border rounded-lg bg-white font-mono font-bold ${
+                      g.documentNumber?.trim() &&
+                      !validateIdProofNumber(g.documentType, g.documentNumber).valid
+                        ? 'border-rose-400 text-rose-800'
+                        : 'border-slate-300'
+                    }`}
                   />
                   <label className="px-3 py-1.5 bg-[#FBF4E0] hover:bg-[#F6E9C8] text-[#8B691E] border border-[#C49A3A]/40 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0">
                     <Upload className="w-3.5 h-3.5" />

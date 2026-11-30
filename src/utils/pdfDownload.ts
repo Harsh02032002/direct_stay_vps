@@ -1137,6 +1137,24 @@ export function invoiceRecordToPrintHtml(
         bookingRecord?.gstNumber ||
         ''
     ),
+    guestNationality: String(
+      invoice.nationality || checkinRecord?.nationality || bookingRecord?.nationality || ''
+    ).trim() || undefined,
+    comingFrom: String(
+      invoice.comingFrom || checkinRecord?.comingFrom || bookingRecord?.comingFrom || ''
+    ).trim() || undefined,
+    goingTo: String(
+      invoice.goingTo || checkinRecord?.goingTo || bookingRecord?.goingTo || ''
+    ).trim() || undefined,
+    tourNo: String(
+      invoice.tourNo ||
+        checkinRecord?.tourNo ||
+        bookingRecord?.tourNo ||
+        invoice.voucherNumber ||
+        checkinRecord?.voucherNumber ||
+        bookingRecord?.voucherNumber ||
+        ''
+    ).trim() || undefined,
     roomLabel,
     roomNumber: roomBase,
     roomType: roomType || 'Standard Room',

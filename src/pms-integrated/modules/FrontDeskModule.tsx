@@ -56,8 +56,18 @@ import {
   formatDate,
   calculateNights,
   getDayName,
+  getLocalTodayDateStr,
+  hasBookingDateOverlap,
   hasDateOverlap,
 } from '../utils/formatters';
+import { showToast } from '../../utils/toast';
+import {
+  getIdInputHint,
+  sanitizeGstinInput,
+  sanitizeIdNumberInput,
+  validateCorporateGstin,
+  validateIdProofNumber,
+} from '../../utils/idValidation';
 import { useHotelTaxSettings } from '../utils/taxSettings';
 import { BillSettings, normalizeBillSettings, r2 } from '../../utils/billCalculator';
 
@@ -70,6 +80,7 @@ interface FrontDeskModuleProps {
   checkins?: GuestCheckIn[];
   tasks?: HousekeepingTask[];
   waterLogs: WaterBottleLogEntry[];
+  waterBottleEnabled?: boolean;
   billSettings?: BillSettings;
   loggedInUser?: string;
   onPrintGrc?: (booking: BookingRecord) => void;
@@ -101,7 +112,7 @@ interface FrontDeskModuleProps {
   ) => void;
   onOpenRoomOrder: (booking: BookingRecord) => void;
   onAddWaterLog: (entry: Omit<WaterBottleLogEntry, 'id'>) => void;
-  onExtendStay?: (bookingId: string, extraDays: number) => void;
+  onExtendStay?: (bookingId: string, extraDays: number) => boolean | void;
   onChangeRoom?: (bookingId: string, oldRoomNumber: string, newRoomNumber: string) => void;
   onCancelOrNoShowBooking?: (
     bookingId: string,
@@ -134,6 +145,7 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
   checkins = [],
   tasks = [],
   waterLogs,
+  waterBottleEnabled = false,
   billSettings,
   loggedInUser,
   onPrintGrc,
@@ -239,6 +251,9 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
   const [customerName, setCustomerName] = useState('');
   const [email, setEmail] = useState('');
   const [address, setAddress] = useState('');
+  const [comingFrom, setComingFrom] = useState('');
+  const [goingTo, setGoingTo] = useState('');
+  const [tourNo, setTourNo] = useState('');
   const [source, setSource] = useState<BookingSource>('WALK-IN');
   const [sourceBookingId, setSourceBookingId] = useState('');
   const [discountType, setDiscountType] = useState<'flat' | 'percent'>('flat');
@@ -347,6 +362,9 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
       setCustomerName(eb.customerName);
       setEmail(eb.email);
       setAddress(eb.address);
+      setComingFrom(eb.comingFrom || '');
+      setGoingTo(eb.goingTo || '');
+      setTourNo(eb.tourNo || eb.voucherNumber || '');
       setSource(eb.source);
       setSourceBookingId(eb.sourceBookingId || '');
       setDiscountType(eb.discountType);
@@ -448,16 +466,127 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
     return foundPlan ? foundPlan.price : grp.basePrice;
   };
 
-  // Strict Overlap Validation: Check if a room is already booked for overlapping dates
+  // Strict Overlap Validation: Check if a room is already booked or has an active continuing/open stay for overlapping dates
   const findOverlappingBookingForRoom = (roomNumber: string): BookingRecord | undefined => {
-    return bookings.find((b) => {
+    const cleanRoom = String(roomNumber || '').trim();
+    if (!cleanRoom) return undefined;
+    const todayLocal = getLocalTodayDateStr();
+    const candidateRange = {
+      checkInDate,
+      checkOutDate: isOpenStay ? '' : checkOutDate,
+      isOpenStay,
+      isActiveInHouse: false,
+    };
+
+    const bookingConflict = bookings.find((b) => {
       if (b.id === editingId) return false;
-      if (b.status === 'Checked Out' || b.status === 'Cancelled' || b.status === 'No-Show') {
+      if (
+        b.isCheckedOut ||
+        b.status === 'Checked Out' ||
+        b.status === 'Cancelled' ||
+        b.status === 'No-Show'
+      ) {
         return false;
       }
-      if (!b.roomNumbers.includes(roomNumber)) return false;
-      return hasDateOverlap(checkInDate, checkOutDate, b.checkInDate, b.checkOutDate);
+      const bRooms = (b.roomNumbers || []).map((rn) => String(rn).trim());
+      if (!bRooms.includes(cleanRoom)) return false;
+      return hasBookingDateOverlap(
+        candidateRange,
+        {
+          checkInDate: b.checkInDate,
+          checkOutDate: b.isOpenStay ? '' : b.checkOutDate,
+          isOpenStay: Boolean(b.isOpenStay),
+          isActiveInHouse: Boolean(b.isCheckedIn && !b.isCheckedOut),
+        },
+        todayLocal
+      );
     });
+    if (bookingConflict) return bookingConflict;
+
+    // Fallback check against active check-ins in case a standalone walk-in record exists outside bookings[]
+    const checkinConflict = (checkins || []).find((c) => {
+      if (!c || c.checkedOutDateTime) return false;
+      if (c.id === editingId || (c as any).bookingId === editingId) return false;
+      const st = String(c.status || '').toLowerCase().replace(/[\s_-]/g, '');
+      if (st === 'checkedout' || st === 'completed' || st === 'cancelled' || (c as any).isCheckedOut) {
+        return false;
+      }
+      const cRooms = [
+        String(c.roomNumber || '').trim(),
+        ...((c.bookedRooms || []).map((br) => String(br.roomNumber || '').trim())),
+      ].filter(Boolean);
+      if (!cRooms.includes(cleanRoom)) return false;
+      const cOpenStay = Boolean((c as any).isOpenStay) || !String(c.checkOutDate || '').trim();
+      return hasBookingDateOverlap(
+        candidateRange,
+        {
+          checkInDate: c.checkInDate || todayLocal,
+          checkOutDate: cOpenStay ? '' : c.checkOutDate,
+          isOpenStay: cOpenStay,
+          isActiveInHouse: true,
+        },
+        todayLocal
+      );
+    });
+
+    if (checkinConflict) {
+      return {
+        id: checkinConflict.id,
+        bookingNo: (checkinConflict as any).bookingNo || checkinConflict.id,
+        customerName: checkinConflict.guestName || 'In-House Guest',
+        mobile: checkinConflict.mobile || '',
+        checkInDate: checkinConflict.checkInDate || todayLocal,
+        checkOutDate: checkinConflict.checkOutDate || '',
+        isOpenStay: Boolean((checkinConflict as any).isOpenStay) || !String(checkinConflict.checkOutDate || '').trim(),
+        isCheckedIn: true,
+        isCheckedOut: false,
+        status: 'Checked In',
+        roomNumbers: [cleanRoom],
+      } as BookingRecord;
+    }
+
+    return undefined;
+  };
+
+  const openBookingForEdit = (booking: BookingRecord) => {
+    setEditingId(booking.id);
+    setBookingType(booking.bookingType);
+    setCompanyName(booking.companyName || '');
+    setCompanyGst(booking.companyGst || '');
+    setGstInvoice(booking.gstInvoice);
+    setGstSlab(booking.taxRate || 5);
+    setCheckInDate(booking.checkInDate);
+    setCheckOutDate(booking.checkOutDate);
+    setIsOpenStay(Boolean(booking.isOpenStay));
+    setNumGuests(booking.numGuests);
+    setMobile(booking.mobile);
+    setCustomerName(booking.customerName);
+    setEmail(booking.email);
+    setAddress(booking.address);
+    setComingFrom(booking.comingFrom || '');
+    setGoingTo(booking.goingTo || '');
+    setTourNo(booking.tourNo || booking.voucherNumber || '');
+    setSource(booking.source);
+    setRequirements(booking.requirements);
+    const priG = booking.guests?.[0];
+    setPrimaryDocType(priG?.documentType || 'Aadhaar Card');
+    setPrimaryDocNumber(priG?.documentNumber || '');
+    setPrimaryDocImage(priG?.documentImageUrl);
+    setAdditionalOccupants(
+      (booking.guests || []).slice(1).map((cg) => ({
+        id: cg.id,
+        name: cg.name,
+        age: cg.age || 26,
+        gender: cg.gender || 'Female',
+        idNumber: cg.documentNumber || '',
+        docType: cg.documentType || 'Aadhaar Card',
+        docImage: cg.documentImageUrl,
+      }))
+    );
+    onSubTabChange('reservations');
+    setTimeout(() => {
+      document.getElementById('frontdesk-booking-form')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
   };
 
   const handleToggleRoomChip = (reqId: string, roomNumber: string) => {
@@ -607,18 +736,86 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
 
     const finalRooms = Array.from(new Set(normalizedRequirements.flatMap((r) => r.assignedRooms)));
 
-    // Strict Overlap Check before saving
+    // Strict Overlap & Continuing-Booking Check before saving
     for (const rn of finalRooms) {
       const conflict = findOverlappingBookingForRoom(rn);
       if (conflict) {
-        alert(
-          `Room ${rn} is already reserved under Booking ${conflict.bookingNo} (${conflict.customerName}) for ${conflict.checkInDate} to ${conflict.checkOutDate}. Please select another available room chip.`
+        const rangeLabel = conflict.isOpenStay
+          ? `${conflict.checkInDate} → Continuing / Open Stay`
+          : `${conflict.checkInDate} to ${conflict.checkOutDate}`;
+        showToast(
+          `Room ${rn} already has ${conflict.isOpenStay ? 'a continuing booking' : 'a reservation'} under Booking ${conflict.bookingNo} (${conflict.customerName}) for ${rangeLabel}. Please choose another available room or edit that reservation.`,
+          'error',
+          7000,
+          'Same-Room Booking Conflict'
         );
         return;
       }
     }
 
     const existingBooking = editingId ? bookings.find((b) => b.id === editingId) : undefined;
+
+    // ID-Type-Specific Validation (Aadhaar = 12 numeric digits, PAN, Passport, DL, Voter ID, etc.)
+    const existingPriNum = String(existingBooking?.guests?.[0]?.documentNumber || '').trim();
+    const existingPriType = String(existingBooking?.guests?.[0]?.documentType || 'Aadhaar Card');
+    const enteredPriNum = primaryDocNumber.trim();
+    const priIdChanged =
+      !existingBooking ||
+      enteredPriNum !== existingPriNum ||
+      String(primaryDocType || 'Aadhaar Card') !== existingPriType;
+
+    let normalizedPriDocNum = enteredPriNum || existingPriNum || '';
+    if (enteredPriNum && priIdChanged) {
+      const priCheck = validateIdProofNumber(primaryDocType || 'Aadhaar Card', enteredPriNum, {
+        guestLabel: customerName.trim() || 'Primary Guest',
+      });
+      if (!priCheck.valid) {
+        showToast(priCheck.error || 'Invalid Guest ID proof number.', 'error', 6000, 'Invalid ID Proof');
+        return;
+      }
+      normalizedPriDocNum = priCheck.normalized;
+    }
+
+    // Validate Co-Occupant IDs when entered
+    const normalizedCoOccIdMap = new Map<string, string>();
+    for (let i = 0; i < additionalOccupants.length; i++) {
+      const occ = additionalOccupants[i];
+      if (!occ.name.trim()) continue;
+      const occIdNum = String(occ.idNumber || '').trim();
+      if (!occIdNum) continue;
+      const prevOcc = existingBooking?.guests?.find((g) => g.id === occ.id);
+      const occUnchanged =
+        Boolean(existingBooking && prevOcc) &&
+        String(prevOcc?.documentNumber || '').trim() === occIdNum &&
+        String(prevOcc?.documentType || 'Aadhaar Card') === String(occ.docType || 'Aadhaar Card');
+      if (!occUnchanged) {
+        const occCheck = validateIdProofNumber(occ.docType || 'Aadhaar Card', occIdNum, {
+          guestLabel: occ.name.trim() || `Co-Guest #${i + 2}`,
+        });
+        if (!occCheck.valid) {
+          showToast(occCheck.error || 'Invalid Co-Guest ID proof number.', 'error', 6000, 'Invalid ID Proof');
+          return;
+        }
+        normalizedCoOccIdMap.set(occ.id, occCheck.normalized);
+      }
+    }
+
+    // Separate Corporate GSTIN Validation
+    let normalizedCompanyGst: string | undefined =
+      bookingType === 'Corporate' ? companyGst.trim().toUpperCase() || undefined : undefined;
+    if (bookingType === 'Corporate' && companyGst.trim()) {
+      const prevGst = String(existingBooking?.companyGst || '').trim().toUpperCase();
+      const nextGst = companyGst.trim().toUpperCase();
+      if (!existingBooking || nextGst !== prevGst) {
+        const gstCheck = validateCorporateGstin(nextGst, { label: 'Corporate GSTIN' });
+        if (!gstCheck.valid) {
+          showToast(gstCheck.error || 'Invalid Corporate GSTIN.', 'error', 6000, 'Invalid GSTIN');
+          return;
+        }
+        normalizedCompanyGst = gstCheck.normalized;
+      }
+    }
+
     const bookingNo = existingBooking
       ? existingBooking.bookingNo
       : `#${bookings.length + 101}`;
@@ -636,8 +833,7 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
       dob: existingPrimary?.dob || '1994-05-12',
       isAdult: true,
       documentType: primaryDocType || 'Aadhaar Card',
-      documentNumber:
-        primaryDocNumber.trim() || existingPrimary?.documentNumber || '',
+      documentNumber: normalizedPriDocNum,
       documentImageUrl: primaryDocImage || existingPrimary?.documentImageUrl,
     };
 
@@ -653,7 +849,7 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
         dob: '1996-01-01',
         isAdult: o.age >= 12,
         documentType: o.docType || 'Aadhaar Card',
-        documentNumber: o.idNumber || '',
+        documentNumber: normalizedCoOccIdMap.get(o.id) ?? (o.idNumber || ''),
         documentImageUrl: o.docImage,
       }));
 
@@ -666,12 +862,16 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
       billId: existingBooking ? existingBooking.billId : `20261100${Math.floor(100 + Math.random() * 899)}`,
       bookingType,
       companyName: bookingType === 'Corporate' ? companyName : undefined,
-      companyGst: bookingType === 'Corporate' ? companyGst : undefined,
+      companyGst: normalizedCompanyGst,
       gstInvoice,
       customerName: customerName.trim() || 'Walk-In Guest',
       mobile: mobile.trim() || '9829011223',
       email: email.trim() || 'guest@directstay.in',
       address,
+      comingFrom: comingFrom.trim() || undefined,
+      goingTo: goingTo.trim() || undefined,
+      tourNo: tourNo.trim() || undefined,
+      voucherNumber: tourNo.trim() || existingBooking?.voucherNumber || undefined,
       numGuests: Math.max(numGuests, 1 + coGuests.length),
       adults: Math.max(numGuests, 1 + coGuests.length),
       children: 0,
@@ -1013,12 +1213,14 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      if (onExtendStay) onExtendStay(ib.id, 1);
-                      setLifecycleBanner(
-                        `12:00 PM Daily Action: Extended ${ib.customerName} (Room ${ib.roomNumbers.join(
-                          ', '
-                        )}) by +1 Night with 5% GST.`
-                      );
+                      const extended = onExtendStay ? onExtendStay(ib.id, 1) : true;
+                      if (extended !== false) {
+                        setLifecycleBanner(
+                          `12:00 PM Daily Action: Extended ${ib.customerName} (Room ${ib.roomNumbers.join(
+                            ', '
+                          )}) by +1 Night with 5% GST.`
+                        );
+                      }
                     }}
                     className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
                   >
@@ -1118,6 +1320,15 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
                       </td>
                       <td className="py-3 px-3 text-right">
                         <div className="flex flex-wrap items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openBookingForEdit(b)}
+                            className="px-2 py-1.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-800 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                            title="Edit Reservation Dates, Rooms & Guest Details"
+                          >
+                            <Edit3 className="w-3 h-3 shrink-0" />
+                            <span>Edit</span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => onOpenCheckIn(b)}
@@ -1467,6 +1678,9 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
                                     setCustomerName(booking.customerName);
                                     setEmail(booking.email);
                                     setAddress(booking.address);
+                                    setComingFrom(booking.comingFrom || '');
+                                    setGoingTo(booking.goingTo || '');
+                                    setTourNo(booking.tourNo || booking.voucherNumber || '');
                                     setSource(booking.source);
                                     setRequirements(booking.requirements);
                                     const priG = booking.guests?.[0];
@@ -2025,10 +2239,20 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
                     <input
                       type="text"
                       value={companyGst}
-                      onChange={(e) => setCompanyGst(e.target.value)}
-                      placeholder="e.g. 08AABCT3518Q1ZV"
-                      className="w-full px-3 py-2 rounded-xl border border-indigo-200 bg-white text-xs font-semibold uppercase"
+                      maxLength={15}
+                      onChange={(e) => setCompanyGst(sanitizeGstinInput(e.target.value))}
+                      placeholder="e.g. 08AABCT3518Q1ZV (15 chars)"
+                      className={`w-full px-3 py-2 rounded-xl border bg-white text-xs font-mono font-semibold uppercase ${
+                        companyGst.trim() && !validateCorporateGstin(companyGst).valid
+                          ? 'border-rose-400 text-rose-800'
+                          : 'border-indigo-200'
+                      }`}
                     />
+                    {companyGst.trim() && !validateCorporateGstin(companyGst).valid && (
+                      <p className="text-[10px] text-rose-600 font-semibold mt-0.5">
+                        {validateCorporateGstin(companyGst).error}
+                      </p>
+                    )}
                   </div>
                 </div>
               )}
@@ -2087,6 +2311,46 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
                 </div>
               </div>
 
+              {/* Guest Travel Details: Coming From | Going To | Tour Number */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                    Coming From
+                  </label>
+                  <input
+                    type="text"
+                    value={comingFrom}
+                    onChange={(e) => setComingFrom(e.target.value)}
+                    placeholder="e.g. Delhi / Origin City"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                    Going To
+                  </label>
+                  <input
+                    type="text"
+                    value={goingTo}
+                    onChange={(e) => setGoingTo(e.target.value)}
+                    placeholder="e.g. Jaipur / Next City"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                    Tour Number
+                  </label>
+                  <input
+                    type="text"
+                    value={tourNo}
+                    onChange={(e) => setTourNo(e.target.value.toUpperCase())}
+                    placeholder="e.g. TOUR-2026-109"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono font-semibold"
+                  />
+                </div>
+              </div>
+
               {/* Primary Guest Identity Document (Aadhaar / Passport / Govt ID Upload) */}
               <div className="p-4 rounded-xl bg-[#FAF6EE] border border-[#E2D6BE] space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2125,16 +2389,35 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
                   </div>
 
                   <div className="sm:col-span-5">
-                    <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">
-                      ID / Aadhaar / Passport Number
-                    </label>
-                    <input
-                      type="text"
-                      value={primaryDocNumber}
-                      onChange={(e) => setPrimaryDocNumber(e.target.value)}
-                      placeholder="e.g. 4829 7731 9012"
-                      className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-mono font-bold"
-                    />
+                    {(() => {
+                      const hint = getIdInputHint(primaryDocType);
+                      const check = primaryDocNumber.trim()
+                        ? validateIdProofNumber(primaryDocType, primaryDocNumber)
+                        : { valid: true, error: undefined as string | undefined };
+                      return (
+                        <>
+                          <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">
+                            ID / Aadhaar / Passport Number
+                          </label>
+                          <input
+                            type="text"
+                            inputMode={hint.inputMode}
+                            maxLength={hint.maxLength}
+                            value={primaryDocNumber}
+                            onChange={(e) =>
+                              setPrimaryDocNumber(sanitizeIdNumberInput(primaryDocType, e.target.value))
+                            }
+                            placeholder={hint.placeholder}
+                            className={`w-full px-3 py-2 rounded-xl border bg-white text-xs font-mono font-bold ${
+                              !check.valid ? 'border-rose-400 text-rose-800' : 'border-slate-200'
+                            }`}
+                          />
+                          {!check.valid && (
+                            <p className="text-[10px] text-rose-600 font-semibold mt-0.5">{check.error}</p>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
 
                   <div className="sm:col-span-3 pt-4">
@@ -2265,15 +2548,25 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
                     </select>
                     <input
                       type="text"
+                      inputMode={getIdInputHint(occ.docType || 'Aadhaar Card').inputMode}
+                      maxLength={getIdInputHint(occ.docType || 'Aadhaar Card').maxLength}
                       value={occ.idNumber}
                       onChange={(e) =>
                         setAdditionalOccupants((prev) =>
                           prev.map((o) =>
-                            o.id === occ.id ? { ...o, idNumber: e.target.value } : o
+                            o.id === occ.id
+                              ? {
+                                  ...o,
+                                  idNumber: sanitizeIdNumberInput(
+                                    o.docType || 'Aadhaar Card',
+                                    e.target.value
+                                  ),
+                                }
+                              : o
                           )
                         )
                       }
-                      placeholder="Aadhaar / ID No."
+                      placeholder={getIdInputHint(occ.docType || 'Aadhaar Card').placeholder}
                       className="col-span-2 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono"
                     />
                     <label className="col-span-2 px-2 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold text-[10px] flex items-center justify-center gap-1 cursor-pointer">
@@ -2497,21 +2790,34 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
                           {categoryRooms.map((room) => {
                             const isSelected = req.assignedRooms.includes(room.number);
                             const overlappingBkg = findOverlappingBookingForRoom(room.number);
+                            const isSelectedConflict = isSelected && Boolean(overlappingBkg);
                             const isOtherBooking = !isSelected && Boolean(overlappingBkg);
                             const isBlocked = room.status === 'Out of Service';
                             const isDirty = room.status === 'Dirty';
+                            const conflictRangeLabel = overlappingBkg
+                              ? overlappingBkg.isOpenStay
+                                ? `${overlappingBkg.checkInDate} → Continuing / Open Stay`
+                                : `${overlappingBkg.checkInDate} → ${overlappingBkg.checkOutDate}`
+                              : '';
 
                             return (
                               <button
                                 type="button"
                                 key={room.id}
                                 disabled={isOtherBooking || isBlocked}
+                                title={
+                                  overlappingBkg
+                                    ? `Conflict: Room ${room.number} has Booking ${overlappingBkg.bookingNo} (${overlappingBkg.customerName}) for ${conflictRangeLabel}`
+                                    : `${room.name} (${room.category})`
+                                }
                                 onClick={() => handleToggleRoomChip(req.id, room.number)}
                                 className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition flex items-center gap-1.5 ${
-                                  isSelected
+                                  isSelectedConflict
+                                    ? 'bg-rose-600 text-white border-rose-700 shadow-sm cursor-pointer'
+                                    : isSelected
                                     ? 'bg-slate-900 text-amber-400 border-slate-900 shadow-sm cursor-pointer'
                                     : isOtherBooking
-                                    ? 'bg-slate-200 text-slate-500 border-slate-300 cursor-not-allowed'
+                                    ? 'bg-rose-50 text-rose-700 border-rose-200 cursor-not-allowed'
                                     : isBlocked
                                     ? 'bg-rose-50 text-rose-400 border-rose-200 cursor-not-allowed'
                                     : isDirty
@@ -2521,9 +2827,17 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
                               >
                                 <BedDouble className="w-3.5 h-3.5" />
                                 <span>{room.name}</span>
-                                {isOtherBooking && (
-                                  <span className="px-1.5 py-0.2 rounded bg-slate-300 text-slate-700 text-[9px]">
-                                    Overlap ({overlappingBkg?.customerName.split(' ')[0]})
+                                {(isOtherBooking || isSelectedConflict) && overlappingBkg && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[9px] ${
+                                      isSelectedConflict
+                                        ? 'bg-rose-900/60 text-white'
+                                        : 'bg-rose-200 text-rose-900'
+                                    }`}
+                                  >
+                                    {overlappingBkg.isOpenStay
+                                      ? `Continuing (${overlappingBkg.customerName.split(' ')[0]})`
+                                      : `Overlap (${overlappingBkg.customerName.split(' ')[0]})`}
                                   </span>
                                 )}
                                 {isDirty && !isSelected && (
@@ -2531,11 +2845,68 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
                                     Dirty
                                   </span>
                                 )}
-                                {isSelected && <CheckCircle2 className="w-3.5 h-3.5 text-amber-400" />}
+                                {isSelected && !isSelectedConflict && <CheckCircle2 className="w-3.5 h-3.5 text-amber-400" />}
                               </button>
                             );
                           })}
                         </div>
+                        {(() => {
+                          const conflictsInCat = categoryRooms
+                            .map((rm) => ({ room: rm, conflict: findOverlappingBookingForRoom(rm.number) }))
+                            .filter((x): x is { room: RoomAsset; conflict: BookingRecord } => Boolean(x.conflict));
+                          if (conflictsInCat.length === 0) return null;
+                          const uniqueConflicts = Array.from(
+                            new Map(conflictsInCat.map((item) => [item.conflict.id, item])).values()
+                          );
+                          return (
+                            <div className="mt-2.5 p-2.5 rounded-xl bg-amber-50/90 border border-amber-300/80 space-y-1.5 text-[11px]">
+                              <div className="font-bold text-amber-950 flex items-center gap-1.5">
+                                <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                                <span>
+                                  {conflictsInCat.length} room{conflictsInCat.length === 1 ? '' : 's'} locked for selected dates ({checkInDate} → {isOpenStay ? 'Continuing Stay' : checkOutDate})
+                                </span>
+                              </div>
+                              <div className="space-y-1">
+                                {uniqueConflicts.slice(0, 4).map(({ room, conflict }) => {
+                                  const canDirectEdit =
+                                    bookings.some((bk) => bk.id === conflict.id) &&
+                                    !conflict.isCheckedOut &&
+                                    conflict.status !== 'Cancelled' &&
+                                    conflict.status !== 'No-Show';
+                                  return (
+                                    <div
+                                      key={conflict.id}
+                                      className="flex flex-wrap items-center justify-between gap-2 bg-white/90 px-2.5 py-1.5 rounded-lg border border-amber-200"
+                                    >
+                                      <span className="text-slate-700">
+                                        <strong>Rm {conflict.roomNumbers?.join(', ') || room.number}</strong> •{' '}
+                                        <span className="font-mono font-bold text-slate-900">{conflict.bookingNo}</span>{' '}
+                                        ({conflict.customerName}) —{' '}
+                                        <span className="font-semibold text-rose-700">
+                                          {conflict.checkInDate} → {conflict.isOpenStay ? 'Continuing / Open Stay' : conflict.checkOutDate}
+                                        </span>
+                                      </span>
+                                      {canDirectEdit && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            conflict.isCheckedIn
+                                              ? onSelectBooking(conflict)
+                                              : openBookingForEdit(conflict)
+                                          }
+                                          className="px-2 py-0.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer shrink-0"
+                                        >
+                                          <Edit3 className="w-2.5 h-2.5" />
+                                          <span>{conflict.isCheckedIn ? 'View / Manage Stay' : 'Edit Reservation'}</span>
+                                        </button>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </div>
                     </div>
                   );
@@ -2776,6 +3147,9 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
                         setMobile('');
                         setEmail('');
                         setAddress('');
+                        setComingFrom('');
+                        setGoingTo('');
+                        setTourNo('');
                         setAdvancePaid(0);
                       }
                     }}
@@ -2947,6 +3321,22 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
 
         return (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            {!waterBottleEnabled ? (
+              <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm space-y-3 h-fit">
+                <div className="flex items-center gap-2 text-slate-900 font-bold text-sm">
+                  <Droplets className="w-4 h-4 text-slate-400" />
+                  <span>Water Bottle Tracking is OFF</span>
+                </div>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Water bottle allocation and billing is currently turned <strong>OFF</strong> for this hotel. To enable mineral water tracking at Check-In, Front Desk, and Checkout, turn ON{' '}
+                  <strong>Enable Water Bottle Tracking &amp; Billing</strong> under{' '}
+                  <strong>Settings → Master Setup</strong> (or <strong>Tax &amp; Billing</strong>).
+                </p>
+                <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-500">
+                  Existing historical water bottle records remain safely preserved in the ledger on the right.
+                </div>
+              </div>
+            ) : (
             <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm space-y-4 h-fit">
               <div>
                 <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
@@ -3099,6 +3489,7 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
                 </button>
               </div>
             </div>
+            )}
 
             <div className="lg:col-span-2 space-y-4 min-w-0">
               {/* Room-Wise Water Summary */}
@@ -3747,6 +4138,9 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
                     setMobile(bk.mobile);
                     setEmail(bk.email);
                     setAddress(bk.address);
+                    setComingFrom(bk.comingFrom || '');
+                    setGoingTo(bk.goingTo || '');
+                    setTourNo(bk.tourNo || bk.voucherNumber || '');
                     setCheckInDate(bk.checkInDate);
                     setCheckOutDate(bk.checkOutDate);
                     onSubTabChange('reservations');

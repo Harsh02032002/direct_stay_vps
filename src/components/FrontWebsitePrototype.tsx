@@ -19,7 +19,8 @@ import {
   HotelierGuideArticle,
   applySeoHeadTags,
   trackSeoConversionEvent,
-  detectLeadSource
+  detectLeadSource,
+  isDirectFreeRegistrationPath
 } from '../utils/seoManager';
 
 interface MobileSwipeGalleryProps {
@@ -698,7 +699,12 @@ export default function FrontWebsite({
   const [showWizard, setShowWizard] = useState(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
-      return params.has('onboard') || params.has('step') || params.has('setup');
+      return (
+        params.has('onboard') ||
+        params.has('step') ||
+        params.has('setup') ||
+        isDirectFreeRegistrationPath(window.location.pathname)
+      );
     }
     return false;
   });
@@ -721,7 +727,11 @@ export default function FrontWebsite({
   useEffect(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
-      if (params.has('onboard') || params.has('step') || params.has('setup')) {
+      const isDirectReg = isDirectFreeRegistrationPath(window.location.pathname);
+      if (isDirectReg || params.has('onboard') || params.has('step') || params.has('setup')) {
+        if (isDirectReg) {
+          setSelectedPlan('Trial');
+        }
         setShowWizard(true);
         const st = params.get('step');
         if (st === 'inventory' || st === '2') setCurrentStep('inventory');

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { X, Trash2, Calendar, Users, ArrowRight, Clock, CalendarCheck, UserCheck, BedDouble } from 'lucide-react';
-import { AssetGroup, BookedCategoryRequirement, MealPlanType, RoomAsset } from '../types';
-import { calculateNights, formatINR, getDayName } from '../utils/formatters';
+import { X, Trash2, Calendar, Users, ArrowRight, Clock, CalendarCheck, UserCheck, BedDouble, AlertTriangle } from 'lucide-react';
+import { AssetGroup, BookedCategoryRequirement, BookingRecord, MealPlanType, RoomAsset } from '../types';
+import { calculateNights, formatINR, getDayName, getLocalTodayDateStr, hasBookingDateOverlap } from '../utils/formatters';
 import { useHotelTaxSettings } from '../utils/taxSettings';
 import { BillSettings, normalizeBillSettings, r2 } from '../../utils/billCalculator';
 
@@ -10,6 +10,7 @@ interface QuickAddBookingModalProps {
   onClose: () => void;
   assetGroups: AssetGroup[];
   rooms?: RoomAsset[];
+  bookings?: BookingRecord[];
   preselectedRoom?: RoomAsset | null;
   initialBookingMode?: 'reservations' | 'walkin';
   billSettings?: BillSettings;
@@ -37,6 +38,7 @@ export default function QuickAddBookingModal({
   onClose,
   assetGroups,
   rooms = [],
+  bookings = [],
   preselectedRoom,
   initialBookingMode = 'reservations',
   billSettings,
@@ -160,18 +162,62 @@ export default function QuickAddBookingModal({
     return foundPlan && foundPlan.price > 0 ? foundPlan.price : grp.basePrice;
   };
 
+  const findConflictForRoom = (roomNumber: string): BookingRecord | undefined => {
+    const cleanNum = String(roomNumber || '').trim();
+    if (!cleanNum) return undefined;
+    const todayLocal = getLocalTodayDateStr();
+    return bookings.find((b) => {
+      if (
+        b.isCheckedOut ||
+        b.status === 'Checked Out' ||
+        b.status === 'Cancelled' ||
+        b.status === 'No-Show'
+      ) {
+        return false;
+      }
+      const bRooms = (b.roomNumbers || []).map((rn) => String(rn).trim());
+      if (!bRooms.includes(cleanNum)) return false;
+      return hasBookingDateOverlap(
+        {
+          checkInDate,
+          checkOutDate: isOpenStay ? '' : checkOutDate,
+          isOpenStay,
+          isActiveInHouse: false,
+        },
+        {
+          checkInDate: b.checkInDate,
+          checkOutDate: b.isOpenStay ? '' : b.checkOutDate,
+          isOpenStay: Boolean(b.isOpenStay),
+          isActiveInHouse: Boolean(b.isCheckedIn && !b.isCheckedOut),
+        },
+        todayLocal
+      );
+    });
+  };
+
   const handleAddRequirement = () => {
     const unitPrice = getPlanPrice(selectedCategory, selectedPlan);
     const alreadyAssigned = new Set(requirements.flatMap((r) => r.assignedRooms));
     const matchingRooms = rooms
-      .filter((r) => r.category === selectedCategory && !alreadyAssigned.has(r.number) && r.status !== 'Out of Service')
+      .filter(
+        (r) =>
+          r.category === selectedCategory &&
+          !alreadyAssigned.has(r.number) &&
+          r.status !== 'Out of Service' &&
+          !findConflictForRoom(r.number)
+      )
       .slice(0, Math.max(1, selectedQty))
       .map((r) => r.number);
 
     // If only the initial default row is present and user hasn't added anything else, replace it if it's a different category with no explicit multi-room intent
     if (requirements.length === 1 && requirements[0].id === 'req-init-1' && requirements[0].categoryName !== selectedCategory) {
       const singleRooms = rooms
-        .filter((r) => r.category === selectedCategory && r.status !== 'Out of Service')
+        .filter(
+          (r) =>
+            r.category === selectedCategory &&
+            r.status !== 'Out of Service' &&
+            !findConflictForRoom(r.number)
+        )
         .slice(0, Math.max(1, selectedQty))
         .map((r) => r.number);
       setRequirements([
@@ -731,6 +777,39 @@ export default function QuickAddBookingModal({
                 {formatINRDecimal(approxTotalCost)}
               </span>
             </div>
+
+            {(() => {
+              const allAssigned: string[] = Array.from(
+                new Set<string>(requirements.flatMap((r) => r.assignedRooms))
+              );
+              const assignedConflicts = allAssigned
+                .map((rn) => ({ rn, conflict: findConflictForRoom(rn) }))
+                .filter((x): x is { rn: string; conflict: BookingRecord } => Boolean(x.conflict));
+              const reqShortage = requirements.find((r) => r.assignedRooms.length < r.qty);
+              if (assignedConflicts.length === 0 && !reqShortage) return null;
+              return (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-[11px] space-y-1">
+                  <div className="font-bold flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                    <span>Same-Room / Continuing Booking Conflict Detected</span>
+                  </div>
+                  {assignedConflicts.map(({ rn, conflict }) => (
+                    <div key={`${rn}-${conflict.id}`}>
+                      • <strong>Room {rn}</strong> has Booking{' '}
+                      <strong className="font-mono">{conflict.bookingNo}</strong> ({conflict.customerName}) —{' '}
+                      {conflict.checkInDate} →{' '}
+                      {conflict.isOpenStay ? 'Continuing / Open Stay' : conflict.checkOutDate}.
+                    </div>
+                  ))}
+                  {reqShortage && assignedConflicts.length === 0 && (
+                    <div>
+                      • Only <strong>{reqShortage.assignedRooms.length}</strong> conflict-free room(s) available in{' '}
+                      <strong>{reqShortage.categoryName}</strong> for {checkInDate} → {isOpenStay ? 'Continuing Stay' : checkOutDate} (requested {reqShortage.qty}). You can review/adjust rooms on the next step.
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <button

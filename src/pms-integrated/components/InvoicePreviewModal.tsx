@@ -561,6 +561,7 @@ export default function InvoicePreviewModal({
           rawInvoice?.dateCreated ||
           rawInvoice?.date ||
           booking.checkOutDate,
+        invoice: rawInvoice || invoiceRecord || null,
         booking: rawBooking || booking,
         checkin: rawCheckin || null,
         folio: effectiveFolio,

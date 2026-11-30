@@ -1,9 +1,13 @@
 import type { HotelSettings } from '../types';
 
+export type PosInvoiceFormat = 'thermal' | 'a4';
+
 export interface PosFacilitySettings {
   inHouseKitchenAvailable: boolean;
   inHouseRestaurantAvailable: boolean;
   posOutletName: string;
+  posA4InvoiceEnabled: boolean;
+  posDefaultInvoiceFormat: PosInvoiceFormat;
 }
 
 export interface PosResolvedCapabilities extends PosFacilitySettings {
@@ -150,10 +154,24 @@ export function normalizePosFacilitySettings(
     (typeof stored?.posOutletName === 'string' && stored.posOutletName.trim()) ||
     defaultOutlet;
 
+  const posA4InvoiceEnabled =
+    hotelSettings?.posA4InvoiceEnabled !== undefined
+      ? Boolean(hotelSettings.posA4InvoiceEnabled)
+      : stored?.posA4InvoiceEnabled !== undefined
+      ? Boolean(stored.posA4InvoiceEnabled)
+      : true;
+
+  const rawDefaultFmt =
+    hotelSettings?.posDefaultInvoiceFormat ?? stored?.posDefaultInvoiceFormat ?? 'thermal';
+  const posDefaultInvoiceFormat: PosInvoiceFormat =
+    posA4InvoiceEnabled && rawDefaultFmt === 'a4' ? 'a4' : 'thermal';
+
   return {
     inHouseKitchenAvailable,
     inHouseRestaurantAvailable,
     posOutletName,
+    posA4InvoiceEnabled,
+    posDefaultInvoiceFormat,
   };
 }
 

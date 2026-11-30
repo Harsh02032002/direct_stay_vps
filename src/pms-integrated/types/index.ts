@@ -197,6 +197,9 @@ export interface BookingRecord {
   city?: string;
   state?: string;
   nationality?: string;
+  comingFrom?: string;
+  goingTo?: string;
+  tourNo?: string;
   voucherNumber?: string;
   hasExtraBed?: boolean;
   extraBedCount?: number;
@@ -219,6 +222,10 @@ export interface InvoiceRecord {
   mobile: string;
   companyName?: string;
   gstNumber?: string;
+  nationality?: string;
+  comingFrom?: string;
+  goingTo?: string;
+  tourNo?: string;
   roomNumbers: string[];
   checkInDateTime: string;
   checkOutDateTime: string;
@@ -409,6 +416,7 @@ export interface PosOrderRecord {
   items: {
     itemId: string;
     name: string;
+    category?: string;
     qty: number;
     price: number;
     total: number;
@@ -453,6 +461,9 @@ export interface PosOrderRecord {
   gstRate?: number;
   customerGstin?: string;
   companyName?: string;
+  customerAddress?: string;
+  tourNo?: string;
+  nationality?: string;
   voidedAt?: string;
   voidReason?: string;
   voidedBy?: string;

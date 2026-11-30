@@ -27,9 +27,13 @@ export interface InvoicePrintData {
   guestAddress?: string;
   guestCity?: string;
   guestState?: string;
+  guestNationality?: string;
   placeOfSupply?: string;
   companyName?: string;
   companyGstin?: string;
+  comingFrom?: string;
+  goingTo?: string;
+  tourNo?: string;
   roomLabel: string; // "402 (POD)"
   roomNumber?: string;
   roomType?: string;
@@ -76,6 +80,9 @@ export interface GrcPrintData {
   taxMode?: 'Include' | 'Exclude' | string;
   bookingNo?: string;
   company?: string;
+  comingFrom?: string;
+  goingTo?: string;
+  tourNo?: string;
   voucherNo?: string;
   guestIdType?: string;
   guestIdNumber?: string;
@@ -465,6 +472,21 @@ ${BASE_CSS}
               <td style="font-weight:700; color:#222; vertical-align:top;">Room No:</td>
               <td style="color:#000; font-weight:700;">${esc(d.roomNumber || d.roomLabel)}</td>
             </tr>
+            ${d.comingFrom ? `
+            <tr>
+              <td style="font-weight:700; color:#222; vertical-align:top;">Coming From:</td>
+              <td style="color:#000;">${esc(d.comingFrom)}</td>
+            </tr>` : ''}
+            ${d.goingTo ? `
+            <tr>
+              <td style="font-weight:700; color:#222; vertical-align:top;">Going To:</td>
+              <td style="color:#000;">${esc(d.goingTo)}</td>
+            </tr>` : ''}
+            ${d.tourNo ? `
+            <tr>
+              <td style="font-weight:700; color:#222; vertical-align:top;">Tour No.:</td>
+              <td style="color:#000; font-family:monospace; font-weight:700;">${esc(d.tourNo)}</td>
+            </tr>` : ''}
           </table>
         </td>
       </tr>
@@ -665,6 +687,7 @@ export function renderGrcHtml(d: GrcPrintData): string {
     ${row('No. of Person', `Adults : ${d.adults ?? ''}/ Child: ${d.children ?? ''}`)}
     ${row('Arrival Date', d.arrival || '')}
     ${row('Exp. Departure', d.departure || '')}
+    ${d.comingFrom || d.goingTo ? row('Coming From', d.comingFrom || '—', 'Going To :', d.goingTo || '—') : ''}
   </table>
 
   <div class="bold" style="margin-top:8px">FOR OFFICE USE ONLY</div>
@@ -672,7 +695,7 @@ export function renderGrcHtml(d: GrcPrintData): string {
     ${office('Room No.', d.roomNo || '—', 'Room Type', d.roomType || 'Standard')}
     ${office('Room Charge', (d.roomCharge !== '' && d.roomCharge !== undefined && d.roomCharge !== null) ? (typeof d.roomCharge === 'number' || !isNaN(Number(d.roomCharge)) ? `₹${Number(d.roomCharge).toLocaleString('en-IN')}` : String(d.roomCharge)) : '—', 'Plan Name', d.planName || 'EP')}
     ${office('Tax', d.taxMode || '—', 'Booking No.', d.bookingNo || '—')}
-    ${office('Company', d.company || 'Walk-in', 'Voucher No.', d.voucherNo || '—')}
+    ${office('Company', d.company || 'Walk-in', d.tourNo ? 'Tour No.' : 'Voucher No.', d.tourNo || d.voucherNo || '—')}
     ${office('Guest ID', String(d.guestIdType || 'Government ID').toUpperCase(), 'ID Number', d.guestIdNumber || '—')}
   </table>
 

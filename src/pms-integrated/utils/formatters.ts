@@ -44,6 +44,78 @@ export const isDateInRange = (dateStr: string, startStr: string, endStr: string)
   return true;
 };
 
+export const getLocalTodayDateStr = (now: Date = new Date()): string => {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
+
+export const resolveActualCheckOutDate = (params: {
+  checkInDate?: string;
+  plannedCheckOutDate?: string;
+  isOpenStay?: boolean;
+  actualDateStr?: string;
+}): { effectiveCheckOutDate: string; wasAutoUpdated: boolean } => {
+  const today = String(params.actualDateStr || getLocalTodayDateStr()).slice(0, 10);
+  const inStr = String(params.checkInDate || '').slice(0, 10);
+  const outStr = String(params.plannedCheckOutDate || '').slice(0, 10);
+
+  if (!inStr || today >= inStr) {
+    if (Boolean(params.isOpenStay) || !outStr || today <= outStr) {
+      return {
+        effectiveCheckOutDate: today,
+        wasAutoUpdated: Boolean(outStr && outStr !== today) || Boolean(params.isOpenStay),
+      };
+    }
+  }
+  return {
+    effectiveCheckOutDate: outStr || today,
+    wasAutoUpdated: false,
+  };
+};
+
+export interface BookingDateRangeLike {
+  checkInDate?: string;
+  checkOutDate?: string;
+  isOpenStay?: boolean;
+  isActiveInHouse?: boolean;
+}
+
+export const hasBookingDateOverlap = (
+  a: BookingDateRangeLike,
+  b: BookingDateRangeLike,
+  todayStr: string = getLocalTodayDateStr()
+): boolean => {
+  const startA = String(a.checkInDate || '').slice(0, 10);
+  const startB = String(b.checkInDate || '').slice(0, 10);
+  if (!startA || !startB) return false;
+
+  const openA = Boolean(a.isOpenStay) || !String(a.checkOutDate || '').trim();
+  const openB = Boolean(b.isOpenStay) || !String(b.checkOutDate || '').trim();
+
+  const rawEndA = String(a.checkOutDate || '').slice(0, 10);
+  const rawEndB = String(b.checkOutDate || '').slice(0, 10);
+
+  let effEndA = rawEndA && rawEndA > startA ? rawEndA : addDaysStr(startA, 1);
+  let effEndB = rawEndB && rawEndB > startB ? rawEndB : addDaysStr(startB, 1);
+
+  const tomorrow = addDaysStr(todayStr, 1);
+  if (a.isActiveInHouse && effEndA <= todayStr) {
+    effEndA = tomorrow;
+  }
+  if (b.isActiveInHouse && effEndB <= todayStr) {
+    effEndB = tomorrow;
+  }
+
+  // Open-ended continuing stay conflicts with any stay that does not finish on or before its start date
+  if (openA && openB) return true;
+  if (openA) return effEndB > startA;
+  if (openB) return effEndA > startB;
+
+  return startA < effEndB && effEndA > startB;
+};
+
 export const hasDateOverlap = (startA: string, endA: string, startB: string, endB: string): boolean => {
   if (!startA || !startB) return false;
   const effEndA = endA || addDaysStr(startA, 1);

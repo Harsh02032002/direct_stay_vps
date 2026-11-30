@@ -184,8 +184,11 @@ export interface Hotel {
   inHouseKitchenAvailable?: boolean;
   inHouseRestaurantAvailable?: boolean;
   posOutletName?: string;
+  posA4InvoiceEnabled?: boolean;
+  posDefaultInvoiceFormat?: 'thermal' | 'a4';
   roomRateIncludesGst?: boolean;
   taxOnAncillary?: boolean;
+  waterBottleEnabled?: boolean;
   waterBottleRate?: number;
   grcPrefix?: string;
   nextGrcSequence?: number;
@@ -401,6 +404,7 @@ export interface Booking {
   purposeOfVisit?: string;
   comingFrom?: string;
   goingTo?: string;
+  tourNo?: string;
   arrivalDateInIndia?: string;
   durationOfStayInIndia?: string;
   dob?: string;
@@ -622,6 +626,7 @@ export interface GuestCheckIn {
   purposeOfVisit?: string;
   comingFrom?: string;
   goingTo?: string;
+  tourNo?: string;
   arrivalDateInIndia?: string;
   durationOfStayInIndia?: string;
   maleCount?: number;
@@ -917,6 +922,9 @@ export interface Invoice {
   guestAddress?: string;
   companyName?: string;
   nationality?: string;
+  comingFrom?: string;
+  goingTo?: string;
+  tourNo?: string;
   voucherNumber?: string;
   grcNumber?: string;
   arrivalTime?: string;
@@ -1142,8 +1150,11 @@ export interface HotelSettings {
   inHouseKitchenAvailable?: boolean;
   inHouseRestaurantAvailable?: boolean;
   posOutletName?: string;
+  posA4InvoiceEnabled?: boolean;
+  posDefaultInvoiceFormat?: 'thermal' | 'a4';
   roomRateIncludesGst?: boolean;
   taxOnAncillary?: boolean;
+  waterBottleEnabled?: boolean;
   waterBottleRate?: number;
   grcPrefix?: string;
   nextGrcSequence?: number;
@@ -1625,6 +1636,11 @@ export interface PosOrder {
   guestName?: string;
   customerPhone?: string;
   deliveryAddress?: string;
+  customerAddress?: string;
+  companyName?: string;
+  customerGstin?: string;
+  tourNo?: string;
+  nationality?: string;
   waiterName?: string;
   items: PosOrderItem[];
   subtotal: number;

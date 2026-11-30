@@ -16,6 +16,7 @@ import {
   BedDouble, CalendarDays, Utensils, Sliders, Ban
 } from 'lucide-react';
 import { showToast } from '../utils/toast';
+import { getLocalTodayDateStr, resolveActualCheckOutDate } from '../pms-integrated/utils/formatters';
 import { evaluateAndBuildInvoice, normalizeInvoiceConditions, deduplicateInvoicesByBooking } from '../utils/invoiceConditions';
 import { buildGuestGrcHtml, invoiceRecordToPrintHtml } from '../utils/pdfDownload';
 import { openPrintWindow } from '../utils/printDocument';
@@ -1025,9 +1026,16 @@ export default function TodayBookingsView({
     // 1. Mark Check-in as checked-out (do NOT insert fake payment records when Marked as Due — keep invoiceStatus and paymentStatus separate)
     const checkOutTime = new Date().toISOString();
     const finalPayments = [...(workingCheckIn.payments || [])];
+    const { effectiveCheckOutDate: resolvedEarlyOutDate } = resolveActualCheckOutDate({
+      checkInDate: workingCheckIn.checkInDate || checkoutBooking.checkInDate,
+      plannedCheckOutDate: workingCheckIn.checkOutDate || checkoutBooking.checkOutDate,
+      isOpenStay: (workingCheckIn as any).isOpenStay || (checkoutBooking as any).isOpenStay,
+      actualDateStr: getLocalTodayDateStr(),
+    });
 
     const finalizedCheckIn: GuestCheckIn = {
       ...workingCheckIn,
+      checkOutDate: resolvedEarlyOutDate,
       payments: finalPayments,
       pendingAmount: summary.dueAmount > 0 ? summary.dueAmount : 0,
       checkedOutDateTime: checkOutTime,
@@ -1066,6 +1074,7 @@ export default function TodayBookingsView({
         if (b.id === checkoutBooking.id) {
           return {
             ...b,
+            checkOutDate: resolvedEarlyOutDate,
             isCheckedIn: false,
             status: 'CheckedOut' as any,
             isCompleted: true
@@ -1094,6 +1103,7 @@ export default function TodayBookingsView({
       hotelId: finalizedCheckIn.hotelId || checkoutBooking.hotelId || hotelSettings?.id,
       booking: {
         ...checkoutBooking,
+        checkOutDate: resolvedEarlyOutDate,
         isCheckedIn: false,
         status: 'CheckedOut' as any,
         isCompleted: true

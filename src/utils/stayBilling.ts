@@ -249,33 +249,52 @@ export function toInvoicePrintData(params: {
   hotel: AnyRec | null | undefined;
   invoiceNumber: string;
   invoiceDate?: string;
+  invoice?: AnyRec | null;
   booking?: AnyRec | null;
   checkin?: AnyRec | null;
   folio: CollectStayResult;
   bill: BillResult;
   roomType?: string;
 }): InvoicePrintData {
+  const inv = params.invoice || {};
   const b = params.booking || {};
   const c = params.checkin || {};
-  const addr = [c.address || b.address, [c.city, c.state].filter(Boolean).join(', '), c.pincode].filter(Boolean).join('\n');
+  const addr = [c.address || b.address || inv.guestAddress, [c.city || b.city, c.state || b.state].filter(Boolean).join(', '), c.pincode || b.pincode].filter(Boolean).join('\n');
   const roomType = params.roomType || c.roomType || b.roomType || b.requirements?.[0]?.categoryName || '';
   const pax =
     (Number(c.adults || b.adults || 0) + Number(c.children || b.children || 0)) ||
     Number(b.numGuests || 0) ||
     1;
+  const comingFrom = String(inv.comingFrom || c.comingFrom || b.comingFrom || '').trim();
+  const goingTo = String(inv.goingTo || c.goingTo || b.goingTo || '').trim();
+  const tourNo = String(
+    inv.tourNo || c.tourNo || b.tourNo || inv.voucherNumber || c.voucherNumber || b.voucherNumber || ''
+  ).trim();
   return {
     hotel: hotelToPrintHotel(params.hotel),
     invoiceNumber: params.invoiceNumber,
     invoiceDate: formatDateLabel(params.invoiceDate || new Date().toISOString().slice(0, 10)),
     reservationNo: String(b.bookingNo || b.id || c.bookingId || c.id || ''),
-    guestName: String(c.guestName || b.guestName || b.customerName || 'Guest'),
-    guestMobile: String(c.mobile || c.phone || b.mobile || ''),
+    guestName: String(c.guestName || b.guestName || b.customerName || inv.guestName || inv.customerName || 'Guest'),
+    guestMobile: String(c.mobile || c.phone || b.mobile || inv.guestMobile || inv.mobile || ''),
+    guestEmail: String(inv.guestEmail || inv.email || c.emailAddress || c.email || b.emailAddress || b.email || b.guestEmail || ''),
     guestAddress: addr,
+    guestCity: String(c.city || b.city || ''),
+    guestState: String(c.state || b.state || ''),
+    guestNationality: String(inv.nationality || c.nationality || b.nationality || '').trim() || undefined,
     placeOfSupply: String(c.state || b.state || (params.hotel as AnyRec)?.state || ''),
-    companyName: String(c.companyName || b.companyName || ''),
-    companyGstin: String(c.gstNumber || b.companyGst || b.gstNumber || ''),
+    companyName: String(inv.companyName || c.companyName || b.companyName || ''),
+    companyGstin: String(inv.guestGstNumber || inv.gstNumber || c.gstNumber || b.companyGst || b.gstNumber || ''),
+    comingFrom: comingFrom || undefined,
+    goingTo: goingTo || undefined,
+    tourNo: tourNo || undefined,
     roomLabel: `${params.folio.roomNumbers.join(', ')}${roomType ? ` (${roomType})` : ''}`,
+    roomNumber: params.folio.roomNumbers.join(', '),
+    roomType: roomType || undefined,
     pax,
+    adults: c.adults ?? b.adults,
+    children: c.children ?? b.children,
+    bookingSource: String(inv.bookingSource || c.bookingSource || b.bookingSource || b.source || 'Walkin'),
     checkIn: fmtDateTime(params.folio.checkInDate, c.checkInTime || c.arrivalTime || b.checkInTime),
     checkOut: fmtDateTime(params.folio.checkOutDate, c.checkedOutDateTime ? new Date(c.checkedOutDateTime).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : c.checkOutTime || b.checkOutTime),
     nights: params.folio.nights,
@@ -558,7 +577,10 @@ export function toGrcPrintData(params: {
     taxMode: resolveGrcTaxLabel({ booking: b, checkin: c, settings: params.settings }),
     bookingNo: String(b.bookingNo || b.id || c.bookingId || c.id || c.bookingNo || '').replace(/^#/, ''),
     company: String(c.companyName || b.companyName || 'Walk-in'),
-    voucherNo: String(c.voucherNumber || b.voucherNumber || b.sourceBookingId || ''),
+    comingFrom: String(c.comingFrom || b.comingFrom || '').trim() || undefined,
+    goingTo: String(c.goingTo || b.goingTo || '').trim() || undefined,
+    tourNo: String(c.tourNo || b.tourNo || '').trim() || undefined,
+    voucherNo: String(c.tourNo || b.tourNo || c.voucherNumber || b.voucherNumber || b.sourceBookingId || ''),
     guestIdType: String(c.idType || c.idProofType || primary.documentType || primary.idType || b.idType || b.idProofType || (c.aadhaarNumber || b.aadhaarNumber ? 'Aadhaar Card' : '') || (c.passportNumber || b.passportNumber ? 'Passport' : '') || 'Government ID'),
     guestIdNumber: String(c.idNumber || c.idProofNumber || c.aadhaarNumber || c.passportNumber || primary.documentNumber || primary.idNumber || b.aadhaarNumber || b.idNumber || b.idProofNumber || b.passportNumber || b.documentNumber || ''),
     checkInTime: String(h.checkInTime || '12pm noon'),
