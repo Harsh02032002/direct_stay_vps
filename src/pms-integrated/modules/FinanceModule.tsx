@@ -72,7 +72,13 @@ import {
   Download,
 } from 'lucide-react';
 import { r2 } from '../../utils/billCalculator';
-import { computeFinanceHubBillingSummary } from '../../utils/financeHubBilling';
+import {
+  callAuthoritativeBillingApi,
+  fetchAuthoritativeBillingApi,
+  generateIdempotencyKey,
+  hasAuthSessionToken,
+  publishAuthoritativeStatePatch,
+} from '../../utils/billingApi';
 import { openPrintWindow } from '../../utils/printDocument';
 
 interface FinanceModuleProps {
@@ -120,6 +126,7 @@ interface FinanceModuleProps {
     referenceNo?: string;
     notes?: string;
   }) => void;
+  hotelId?: string;
 }
 
 const EXPENSE_CATEGORIES = [
@@ -194,6 +201,7 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
   onPayVendorBill,
   onAddMiscIncome,
   onTransferFunds,
+  hotelId,
 }) => {
   const todayStr = getTodayIst();
 
@@ -265,6 +273,48 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
       setToDate('');
     }
   };
+
+  const [authHub, setAuthHub] = useState<any>(null);
+  const [authHubStatus, setAuthHubStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [authHubError, setAuthHubError] = useState<string | null>(null);
+  const [authReload, setAuthReload] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!hasAuthSessionToken()) {
+      setAuthHub(null);
+      setAuthHubStatus('error');
+      setAuthHubError('Authoritative finance totals require an active session.');
+      return;
+    }
+    setAuthHubStatus('loading');
+    const qs = new URLSearchParams();
+    const hid =
+      hotelId ||
+      (typeof window !== 'undefined'
+        ? window.sessionStorage.getItem('pms_hotel_id') || window.localStorage.getItem('pms_hotel_id') || ''
+        : '');
+    if (hid) qs.set('hotelId', hid);
+    if (fromDate) qs.set('fromDate', fromDate);
+    if (toDate) qs.set('toDate', toDate);
+    if (fromDate && fromDate === toDate) qs.set('date', fromDate);
+    fetchAuthoritativeBillingApi<any>(`/api/finance/hub-summary?${qs.toString()}`)
+      .then((data) => {
+        if (cancelled) return;
+        setAuthHub(data);
+        setAuthHubStatus('ready');
+        setAuthHubError(null);
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setAuthHub(null);
+        setAuthHubStatus('error');
+        setAuthHubError(err?.message || 'Authoritative finance totals failed to load.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hotelId, fromDate, toDate, authReload, expenses, invoices, bookings, pettyCash, ownerLedger, reimbursements, vendorBills]);
 
   // Local synced state
   const [localExpenses, setLocalExpenses] = useState<FinanceExpenseRecord[]>(expenses);
@@ -705,39 +755,40 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
   // 6. TOTAL COLLECTIONS, REVENUE, EXPENSES & NET LIQUIDITY
   // ===========================================================================
   // Total Hotel Collections (Actual money collected across all modules)
-  const totalHotelCollections = useMemo(() => {
-    return r2(allIncomeTransactions.reduce((s, t) => s + t.amount, 0));
-  }, [allIncomeTransactions]);
+  const totalHotelCollections =
+    authHubStatus === 'ready' && authHub?.financialSummary
+      ? r2(authHub.financialSummary.profitability.totalOperatingCashInflow)
+      : 0;
 
-  // Authoritative Finance Hub Billing, Pre-Tax Revenue, GST & Pending Due
-  // Syncs directly from active (non-superseded, non-credit-note) invoices when present so
-  // invoice reissues (e.g. INV/1 -> INV/2 + INV/2-F) immediately reflect in Finance Overview,
-  // P&L, GST Compliance, and Pending Balance Due while preserving all payment transactions.
-  const financeHubBilling = useMemo(
-    () =>
-      computeFinanceHubBillingSummary({
-        bookings,
-        invoices,
-        posOrders,
-        laundryOrders,
-        miscIncome: localMiscIncome,
-        expenses: localExpenses,
-        vendorBills: localVendorBills,
-        inSelectedRange,
-      }),
-    [
-      bookings,
-      invoices,
-      posOrders,
-      laundryOrders,
-      localMiscIncome,
-      localExpenses,
-      localVendorBills,
-      datePreset,
-      fromDate,
-      toDate,
-    ]
-  );
+  const blockedHubBilling = {
+    operatingRevenueBreakdown: {
+      roomPreTax: 0,
+      roomAddOnsPreTax: 0,
+      counterPosPreTax: 0,
+      counterLaundryPreTax: 0,
+      miscPreTax: 0,
+      refunds: 0,
+      totalPreTax: 0,
+    },
+    totalOperatingRevenue: 0,
+    gstBreakdown: {
+      outputTaxable: 0,
+      outputCgst: 0,
+      outputSgst: 0,
+      totalOutputGst: 0,
+      inputTaxable: 0,
+      inputCgst: 0,
+      inputSgst: 0,
+      totalInputItc: 0,
+      netGstPayable: 0,
+      itcCarriedForward: 0,
+    },
+    totalBillingGross: 0,
+    pendingDueItems: [] as Array<{ id: string; bookingNo: string; customerName: string; dueAmount: number }>,
+    totalPendingBalanceDue: 0,
+  };
+  const financeHubBilling =
+    authHubStatus === 'ready' && authHub?.billingSummary ? authHub.billingSummary : blockedHubBilling;
 
   const operatingRevenueBreakdown = financeHubBilling.operatingRevenueBreakdown;
   const totalOperatingRevenue = financeHubBilling.totalOperatingRevenue;
@@ -746,9 +797,10 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
 
   // Total Operating Expenses (Paid operational expenses + paid staff claims + direct petty spend)
   // CRITICAL: Owner drawings are excluded, and expenses already deducted from Petty Cash are not double-counted!
-  const totalOperatingExpenses = useMemo(() => {
-    return r2(totalPaidExpensesOutflow + directPettyCashSpendsOnly + totalPaidReimbursements);
-  }, [totalPaidExpensesOutflow, directPettyCashSpendsOnly, totalPaidReimbursements]);
+  const totalOperatingExpenses =
+    authHubStatus === 'ready' && authHub?.financialSummary
+      ? r2(authHub.financialSummary.expenses.totalOperatingExpensesAccrued)
+      : 0;
 
   // GOP & EBITDA
   const grossOperatingProfit = r2(totalOperatingRevenue - totalOperatingExpenses);
@@ -756,7 +808,7 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
     totalOperatingRevenue > 0 ? Math.round((grossOperatingProfit / totalOperatingRevenue) * 100) : 0;
 
   // Mode-wise Inflows & Outflows
-  const modeBreakdown = useMemo(() => {
+  const localModeBreakdown = useMemo(() => {
     const map: Record<string, { inflow: number; outflow: number }> = {
       Cash: { inflow: 0, outflow: 0 },
       UPI: { inflow: 0, outflow: 0 },
@@ -847,6 +899,20 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
     filteredVendorBills,
     filteredVouchers,
   ]);
+
+  const zeroMode = { inflow: 0, outflow: 0 };
+  const serverMethods = authHubStatus === 'ready' ? authHub?.financialSummary?.cashAndBank?.byMethod : null;
+  const modeBreakdown = serverMethods
+    ? {
+        Cash: serverMethods.Cash || zeroMode,
+        UPI: serverMethods.UPI || zeroMode,
+        Card: serverMethods.Card || zeroMode,
+        'Bank Transfer': {
+          inflow: r2((serverMethods['Bank Transfer']?.inflow || 0) + (serverMethods.Cheque?.inflow || 0)),
+          outflow: r2((serverMethods['Bank Transfer']?.outflow || 0) + (serverMethods.Cheque?.outflow || 0)),
+        },
+      }
+    : { Cash: zeroMode, UPI: zeroMode, Card: zeroMode, 'Bank Transfer': zeroMode };
 
   // Live effective accounts with real-time Inflows, Outflows & Current Balance from modeBreakdown
   const effectiveAccounts: CashBankAccountRecord[] = useMemo(() => {
@@ -2022,7 +2088,32 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
     setLocalDailyClosings((prev) => [newClosing, ...prev]);
     if (onAddDailyClosing) onAddDailyClosing(newClosing);
 
-    triggerToast(`Shift Cash Closing completed for ${newClosing.date}! Status: ${closingStatus} (Variance: ₹${diff.toLocaleString('en-IN')})`);
+    callAuthoritativeBillingApi('/api/reports/daily-closing', {
+      hotelId,
+      date: newClosing.date,
+      openingCash: newClosing.openingCash,
+      actualCash: actualCounted,
+      notes: dcRemarks,
+      closedBy: newClosing.closedBy,
+      idempotencyKey: generateIdempotencyKey('SHIFT'),
+    })
+      .then((saved: any) => {
+        if (Array.isArray(saved?.dailyClosings)) {
+          publishAuthoritativeStatePatch({
+            hotelId: saved.hotelId || hotelId,
+            stateRevision: saved.stateRevision,
+            dailyClosings: saved.dailyClosings,
+            auditLogs: saved.auditLogs,
+          });
+        }
+        setAuthReload((n) => n + 1);
+        triggerToast(
+          `Shift Cash Closing saved on the server for ${newClosing.date}. Status: ${saved?.closing?.status || closingStatus}.`
+        );
+      })
+      .catch((err: any) => {
+        triggerToast(err?.message || 'Server rejected the shift closing. The drawer total was not stored.');
+      });
   };
 
   const SUB_TABS = [
@@ -2187,6 +2278,13 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
          ===================================================================== */}
       {effectiveSubTab === 'dashboard' && (
         <div className="space-y-5">
+          {authHubStatus !== 'ready' && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+              {authHubStatus === 'loading'
+                ? 'Loading authoritative finance totals from the server.'
+                : authHubError || 'Authoritative finance totals are unavailable. Local totals are not shown.'}
+            </div>
+          )}
           {/* 5 BIG CRYSTAL-CLEAR HOTEL HISAAB CARDS */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5 gap-3.5">
             {/* 1. Total Billing (Invoices) */}

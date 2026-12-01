@@ -18,6 +18,7 @@ export interface AuthoritativeStatePatchEvent {
   notifications?: any[];
   expenses?: any[];
   pettyCash?: any[];
+  dailyClosings?: any[];
   inventoryProducts?: any[];
   inventoryStockMovements?: any[];
 }
@@ -101,6 +102,7 @@ export function publishAuthoritativeStatePatch(patch: AuthoritativeStatePatchEve
     'notifications',
     'expenses',
     'pettyCash',
+    'dailyClosings',
     'inventoryProducts',
     'inventoryStockMovements',
   ];
@@ -161,6 +163,36 @@ export async function callAuthoritativeBillingApi<T = any>(
     data = null;
   }
 
+  if (!res.ok || data?.success === false) {
+    throw new AuthoritativeApiError(
+      data?.error || data?.blockedReason || `Request failed (${res.status})`,
+      res.status,
+      data
+    );
+  }
+  if (data?.stateRevision !== undefined) {
+    setClientKnownStateRevision(Number(data.stateRevision));
+  }
+  return data as T;
+}
+
+/** Fetches an authoritative GET report with the active session. */
+export async function fetchAuthoritativeBillingApi<T = any>(endpoint: string): Promise<T> {
+  if (typeof fetch !== 'function') {
+    throw new AuthoritativeApiError('Fetch unavailable in current environment.', 0);
+  }
+  const headers = getAuthHeaders();
+  const res = await fetch(endpoint, {
+    method: 'GET',
+    credentials: 'include',
+    headers,
+  });
+  let data: any = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
   if (!res.ok || data?.success === false) {
     throw new AuthoritativeApiError(
       data?.error || data?.blockedReason || `Request failed (${res.status})`,

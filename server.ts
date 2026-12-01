@@ -76,6 +76,11 @@ import {
   executeAuthoritativeUndoCheckout,
   upsertPaymentLedgerEntries,
 } from "./src/server/paymentLedger";
+import {
+  buildAuthoritativeDailyCollectionReport,
+  buildAuthoritativeHubSummary,
+  executeAuthoritativeDailyClosing,
+} from "./src/server/financeReports";
 
 dotenv.config();
 
@@ -9880,34 +9885,20 @@ async function startServer() {
 
     try {
       const db = await getMongoDatabase();
-      const doc = await db
-        .collection("pms_app_state")
-        .findOne({ _id: "FULL_PMS_BACKUP" as any });
-      const currentState = doc && doc.data ? doc.data : {};
-
-      const summary = computeHotelFinancialSummary({
+      const hub = await buildAuthoritativeHubSummary(db, {
         hotelId: auth.effectiveHotelId,
-        invoices: currentState.invoices || [],
-        checkins: currentState.checkins || [],
-        bookings: currentState.bookings || [],
-        posOrders: currentState.posOrders || [],
-        expenses: currentState.expenses || [],
-        inventoryPurchases: currentState.inventoryPurchases || [],
-        inventorySuppliers: currentState.inventorySuppliers || [],
-        pettyCash: currentState.pettyCash || [],
-        cashBankAccounts: currentState.cashBankAccounts || [],
-        vouchers: currentState.vouchers || [],
-        vendors: currentState.vendors || [],
-        ownerPayments: currentState.ownerPayments || [],
-        reimbursements: currentState.reimbursements || [],
-        dailyClosings: currentState.dailyClosings || [],
-        auditLogs: currentState.auditLogs || [],
+        fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
+        toDate: req.query.toDate ? String(req.query.toDate) : undefined,
+        date: req.query.date ? String(req.query.date) : undefined,
       });
-
       return res.status(200).json({
         success: true,
+        stateRevision: hub.stateRevision,
         hotelId: auth.effectiveHotelId,
-        summary,
+        summary: hub.financialSummary,
+        billingSummary: hub.billingSummary,
+        dayFinancials: hub.dayFinancials,
+        cashDrawer: hub.cashDrawer,
       });
     } catch (err: any) {
       return res.status(500).json({
@@ -9916,6 +9907,76 @@ async function startServer() {
       });
     }
   });
+
+  app.get("/api/finance/hub-summary", async (req, res) => {
+    const auth = verifyFinanceAccess(req);
+    if (!auth.ok || !auth.effectiveHotelId) {
+      return res.status(auth.status).json({ success: false, error: auth.error });
+    }
+    try {
+      const db = await getMongoDatabase();
+      const hub = await buildAuthoritativeHubSummary(db, {
+        hotelId: auth.effectiveHotelId,
+        fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
+        toDate: req.query.toDate ? String(req.query.toDate) : undefined,
+        date: req.query.date ? String(req.query.date) : undefined,
+      });
+      return res.status(200).json({ success: true, ...hub });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to compute Finance Hub summary",
+      });
+    }
+  });
+
+  app.get("/api/reports/daily-collection", async (req, res) => {
+    const auth = verifyFinanceAccess(req);
+    if (!auth.ok || !auth.effectiveHotelId) {
+      return res.status(auth.status).json({ success: false, error: auth.error });
+    }
+    try {
+      const db = await getMongoDatabase();
+      const report = await buildAuthoritativeDailyCollectionReport(db, {
+        hotelId: auth.effectiveHotelId,
+        selectedDate: req.query.date ? String(req.query.date) : undefined,
+        searchTerm: req.query.search ? String(req.query.search) : "",
+      });
+      return res.status(200).json({ success: true, ...report });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to generate Daily Collection report",
+      });
+    }
+  });
+
+  const handleClosingRoute = (mode: "daily_closing" | "night_audit") => async (req: any, res: any) => {
+    const auth = verifyFinanceAccess(req);
+    if (!auth.ok || !auth.caller || !auth.effectiveHotelId) {
+      return res.status(auth.status).json({ success: false, error: auth.error });
+    }
+    try {
+      const db = await getMongoDatabase();
+      const out = await executeAuthoritativeDailyClosing(buildStayOpsDeps(db), {
+        hotelId: auth.effectiveHotelId,
+        caller: auth.caller as any,
+        payload: req.body || {},
+        mode,
+        idempotencyKey: req.body?.idempotencyKey || (req.headers["x-idempotency-key"] as string | undefined),
+        expectedRevision: req.body?.expectedRevision,
+      });
+      return res.status(out.status).json(out.body);
+    } catch (err: any) {
+      return handleStayOpsHttpError(
+        res,
+        err,
+        mode === "night_audit" ? "Failed to record Night Audit closing." : "Failed to record Daily Cash Closing."
+      );
+    }
+  };
+  app.post("/api/reports/daily-closing", handleClosingRoute("daily_closing"));
+  app.post("/api/reports/night-audit", handleClosingRoute("night_audit"));
 
   // 2. POST /api/finance/expenses — Create Expense (Separates Recording, Approval & Payment)
   app.post("/api/finance/expenses", async (req, res) => {

@@ -28,7 +28,8 @@ import {
   ClipboardList,
 } from 'lucide-react';
 import { BookingRecord, HousekeepingTask, RoomAsset, RoomBlockRecord } from '../types';
-import { getTodayIst, formatDdmmyyyy } from '../../utils/reportingDates';
+import { getTodayIst, formatDdmmyyyy, addDaysIst } from '../../utils/reportingDates';
+import { fetchAuthoritativeBillingApi, hasAuthSessionToken } from '../../utils/billingApi';
 import { formatCurrency } from '../utils/formatters';
 import type { Booking, GuestCheckIn, Invoice, PosOrder, Room } from '../../types';
 import {
@@ -204,6 +205,59 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
       hotelSettings,
     ]
   );
+
+  const [serverDay, setServerDay] = useState<any>(null);
+  const [serverYesterday, setServerYesterday] = useState<any>(null);
+  const [dashboardFinanceNote, setDashboardFinanceNote] = useState('Loading authoritative dashboard totals.');
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!hasAuthSessionToken()) {
+      setServerDay(null);
+      setServerYesterday(null);
+      setDashboardFinanceNote('Authoritative dashboard totals require an active session.');
+      return;
+    }
+    const hotelId = hotelSettings?.id || hotelSettings?.hotelId || '';
+    const load = (date: string) => {
+      const qs = new URLSearchParams({ date });
+      if (hotelId) qs.set('hotelId', String(hotelId));
+      return fetchAuthoritativeBillingApi<any>(`/api/finance/hub-summary?${qs.toString()}`);
+    };
+    Promise.all([load(selectedDate), load(addDaysIst(selectedDate, -1))])
+      .then(([today, yesterday]) => {
+        if (cancelled) return;
+        setServerDay(today?.dayFinancials || null);
+        setServerYesterday(yesterday?.dayFinancials || null);
+        setDashboardFinanceNote(today?.dayFinancials ? '' : 'Authoritative dashboard totals were empty.');
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setServerDay(null);
+        setServerYesterday(null);
+        setDashboardFinanceNote(err?.message || 'Authoritative dashboard totals failed to load.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDate, hotelSettings, appInvoices, appCheckins, appBookings, appPosOrders]);
+
+  const financialKpis = serverDay
+    ? {
+        revenue: Number(serverDay.totalBilling) || 0,
+        room: Number(serverDay.roomRevenue) || 0,
+        adr:
+          metrics.inHouseRoomsCount > 0
+            ? Math.round((Number(serverDay.roomRevenue) || 0) / metrics.inHouseRoomsCount)
+            : 0,
+        revpar:
+          metrics.roomStatus.totalRooms > 0
+            ? Math.round((Number(serverDay.roomRevenue) || 0) / metrics.roomStatus.totalRooms)
+            : 0,
+        yesterdayRevenue: Number(serverYesterday?.totalBilling) || 0,
+        yesterdayRoom: Number(serverYesterday?.roomRevenue) || 0,
+      }
+    : null;
 
   // Live search results across guests, rooms, and reservations
   const searchResults = useMemo(() => {
@@ -532,6 +586,11 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
       {/* ==================================================================== */}
       {/* ROW 1: TOP 6 KPI CARDS                                               */}
       {/* ==================================================================== */}
+      {dashboardFinanceNote && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2 text-xs text-amber-950">
+          {dashboardFinanceNote} Local revenue, ADR, and RevPAR are not shown.
+        </div>
+      )}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3">
         {/* 1. Today's Revenue */}
         <div
@@ -542,7 +601,7 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
             Today&apos;s Revenue
           </div>
           <div className="text-2xl font-extrabold text-[#17120F] mt-1 tracking-tight">
-            {formatCurrency(metrics.todaysRevenue)}
+            {formatCurrency(financialKpis?.revenue || 0)}
           </div>
           <div className="flex items-center justify-between gap-1.5 mt-2 pt-1.5 border-t border-slate-100 text-[11px] text-slate-500">
             <span className="truncate">
@@ -563,7 +622,7 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
             ADR Today
           </div>
           <div className="text-2xl font-extrabold text-[#17120F] mt-1 tracking-tight">
-            {formatCurrency(metrics.adrToday)}
+            {formatCurrency(financialKpis?.adr || 0)}
           </div>
           <div className="flex items-center justify-between gap-1.5 mt-2 pt-1.5 border-t border-slate-100 text-[11px] text-slate-500">
             <span className="truncate">
@@ -582,7 +641,7 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
             RevPAR Today
           </div>
           <div className="text-2xl font-extrabold text-[#17120F] mt-1 tracking-tight">
-            {formatCurrency(metrics.revParToday)}
+            {formatCurrency(financialKpis?.revpar || 0)}
           </div>
           <div className="flex items-center justify-between gap-1.5 mt-2 pt-1.5 border-t border-slate-100 text-[11px] text-slate-500">
             <span className="truncate">

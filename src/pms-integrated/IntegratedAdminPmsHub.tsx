@@ -6840,6 +6840,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
 
       {(activeTab === 'finance' || activeTab === 'expenses') && (
         <FinanceModule
+          hotelId={selectedHotelId}
           activeSubTab={activeTab === 'expenses' ? 'expenses' : financeSubTab}
           onSubTabChange={(sub) => {
             setActiveTab('finance');

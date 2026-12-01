@@ -1412,6 +1412,7 @@ export default function App() {
       applyCollection(patch.notifications, setRawNotifications, 'notifications');
       applyCollection(patch.expenses, setRawExpenses, 'expenses');
       applyCollection(patch.pettyCash, setRawPettyCash, 'pettyCash');
+      applyCollection(patch.dailyClosings, setRawDailyClosings, 'dailyClosings');
       applyCollection(patch.inventoryProducts, setRawInventoryProducts, 'inventoryProducts');
       applyCollection(patch.inventoryStockMovements, setRawInventoryStockMovements, 'inventoryStockMovements');
 

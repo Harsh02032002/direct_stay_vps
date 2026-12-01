@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   TrendingUp,
   TrendingDown,
@@ -49,6 +49,7 @@ import {
   SystemWebsiteConfig,
 } from '../types';
 import { computeHotelFinancialSummary, isCapitalContributionType } from '../utils/financeEngine';
+import { fetchAuthoritativeBillingApi, hasAuthSessionToken } from '../utils/billingApi';
 import { showToast as triggerGlobalToast } from '../utils/toast';
 import AuditLogsView, { formatAuditTimestamp, sortAuditLogsChronologically } from './AuditLogsView';
 import SubscriptionInvoiceModal from './SubscriptionInvoiceModal';
@@ -94,6 +95,17 @@ interface HotelOwnerViewProps {
   onUpdateOwnerPayments: (updatedPayments: OwnerDirectorPayment[]) => void;
   onAddAuditLog: (action: string, details: string) => void;
   onNavigateToProfile: () => void;
+}
+
+function zeroDisplayedFinance(value: any): any {
+  if (typeof value === 'number') return 0;
+  if (Array.isArray(value)) return [];
+  if (value && typeof value === 'object') {
+    const out: any = {};
+    for (const key of Object.keys(value)) out[key] = zeroDisplayedFinance(value[key]);
+    return out;
+  }
+  return value;
 }
 
 export default function HotelOwnerView({
@@ -155,8 +167,7 @@ export default function HotelOwnerView({
     setTimeout(() => setToastMsg(null), 4000);
   };
 
-  // Single Source of Truth Financial Summary (Shared with Finance Hub)
-  const financeSummary = computeHotelFinancialSummary({
+  const localFinanceSummary = computeHotelFinancialSummary({
     hotelId: hotel?.id || 'hotel-1',
     invoices,
     checkins,
@@ -172,6 +183,35 @@ export default function HotelOwnerView({
     reimbursements,
     auditLogs,
   });
+  const [remoteFinanceSummary, setRemoteFinanceSummary] = useState<any>(null);
+  const [ownerFinanceNote, setOwnerFinanceNote] = useState('Loading authoritative owner totals.');
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!hasAuthSessionToken()) {
+      setRemoteFinanceSummary(null);
+      setOwnerFinanceNote('Authoritative owner totals require an active session.');
+      return;
+    }
+    const qs = new URLSearchParams();
+    if (hotel?.id) qs.set('hotelId', hotel.id);
+    fetchAuthoritativeBillingApi<any>(`/api/finance/summary?${qs.toString()}`)
+      .then((data) => {
+        if (cancelled) return;
+        setRemoteFinanceSummary(data?.summary || data?.financialSummary || null);
+        setOwnerFinanceNote('');
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setRemoteFinanceSummary(null);
+        setOwnerFinanceNote(err?.message || 'Authoritative owner totals failed to load.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hotel?.id, invoices, expenses, ownerPayments, posOrders, bookings, checkins]);
+
+  const financeSummary = remoteFinanceSummary || zeroDisplayedFinance(localFinanceSummary);
 
   const invoiceRevenue =
     financeSummary.revenue.roomRevenue +
@@ -486,6 +526,11 @@ export default function HotelOwnerView({
           );
         })}
       </div>
+      {ownerFinanceNote && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+          {ownerFinanceNote} Local financial totals are not shown.
+        </div>
+      )}
 
       {/* Toast Message */}
       {toastMsg && (

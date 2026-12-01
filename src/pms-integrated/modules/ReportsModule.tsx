@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Download,
   Printer,
@@ -27,6 +27,12 @@ import { exportToCsv, formatCurrency, formatDate } from '../utils/formatters';
 import { useHotelTaxSettings } from '../utils/taxSettings';
 import type { GuestCheckIn, PosItem, PosOrder, Room } from '../../types';
 import DailyCollectionSheet from '../../components/DailyCollectionSheet';
+import {
+  callAuthoritativeBillingApi,
+  fetchAuthoritativeBillingApi,
+  generateIdempotencyKey,
+  publishAuthoritativeStatePatch,
+} from '../../utils/billingApi';
 import { ReportsHub } from './ReportsHub';
 import {
   REPORTS_CATALOG,
@@ -240,6 +246,31 @@ export const ReportsModule: React.FC<ReportsModuleProps> = ({
   const [nightAuditDrawerCash, setNightAuditDrawerCash] = useState<number | ''>('');
   const [nightAuditRemarks, setNightAuditRemarks] = useState('');
   const [nightAuditSuccessBanner, setNightAuditSuccessBanner] = useState<string | null>(null);
+  const [nightDrawer, setNightDrawer] = useState<any>(null);
+  const [nightDrawerNote, setNightDrawerNote] = useState('');
+
+  useEffect(() => {
+    if (currentTab !== 'night_audit') return;
+    let cancelled = false;
+    const date = toDate || getTodayIst();
+    const qs = new URLSearchParams({ date });
+    if (hotelId) qs.set('hotelId', hotelId);
+    setNightDrawerNote('Loading authoritative cash drawer.');
+    fetchAuthoritativeBillingApi<any>(`/api/reports/daily-collection?${qs.toString()}`)
+      .then((report) => {
+        if (cancelled) return;
+        setNightDrawer(report);
+        setNightDrawerNote('');
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setNightDrawer(null);
+        setNightDrawerNote(err?.message || 'Authoritative night-audit drawer failed to load.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentTab, toDate, hotelId, appInvoices, appCheckins, appExpenses]);
 
   const dailySalesRecords = useMemo(() => {
     return bookings
@@ -1801,11 +1832,11 @@ export const ReportsModule: React.FC<ReportsModuleProps> = ({
 
       {/* 10. NIGHT AUDIT FLASH REPORT */}
       {currentTab === 'night_audit' && (() => {
-        const pureCashCollected = filteredPayments
-          .filter((p) => p.paymentType === 'Cash' || (p as any).method === 'Cash')
-          .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
-        const openingCashFloat = 5000;
-        const expectedClosingCash = openingCashFloat + pureCashCollected;
+        const openingCashFloat = Number(nightDrawer?.openingBalance) || 0;
+        const pureCashCollected = Number(nightDrawer?.totals?.cash) || 0;
+        const expectedClosingCash = Number(nightDrawer?.expectedClosingCash) || 0;
+        const digitalCollected =
+          (Number(nightDrawer?.totals?.upi) || 0) + (Number(nightDrawer?.totals?.icici) || 0);
 
         // Night Audit: Room Tariff & Food Price Deviation (fixed catalog vs actually charged)
         const naStays = appCheckins.filter((c) => {
@@ -1930,6 +1961,11 @@ export const ReportsModule: React.FC<ReportsModuleProps> = ({
               </div>
             )}
 
+            {nightDrawerNote && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+                {nightDrawerNote} A fixed opening float is not used.
+              </div>
+            )}
             {/* Cash Drawer Reconciliation Grid */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-amber-50/50 p-3.5 rounded-2xl border border-amber-200">
               <div className="p-3 bg-white rounded-xl border border-amber-200 shadow-2xs">
@@ -1945,11 +1981,7 @@ export const ReportsModule: React.FC<ReportsModuleProps> = ({
               <div className="p-3 bg-white rounded-xl border border-slate-200 shadow-2xs">
                 <span className="text-[10px] font-mono uppercase text-slate-500 block font-bold">3. Digital / UPI Payments</span>
                 <span className="text-lg font-serif font-bold text-indigo-700 mt-0.5 block">
-                  {formatCurrency(
-                    filteredPayments
-                      .filter((p) => p.paymentType !== 'Cash' && (p as any).method !== 'Cash')
-                      .reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
-                  )}
+                  {formatCurrency(digitalCollected)}
                 </span>
                 <span className="text-[9.5px] text-indigo-500 block">Bank / UPI / Card settlements</span>
               </div>
@@ -2229,16 +2261,31 @@ export const ReportsModule: React.FC<ReportsModuleProps> = ({
                       onClick={() => {
                         const counted = Number(nightAuditDrawerCash) || 0;
                         const diff = counted - expectedClosingCash;
-                        const timestamp = new Date().toISOString();
-                        try {
-                          sessionStorage.setItem('directstay_last_night_audit', timestamp);
-                          sessionStorage.setItem('directstay_last_audit_cash', String(counted));
-                        } catch (_) {}
-                        setShowNightAuditModal(false);
-                        setNightAuditSuccessBanner(
-                          `✓ Business Day Successfully Closed (Night Audit Run). Audit Date: ${formatDate(toDate)} | Counted Cash: ${formatCurrency(counted)} | Variance: ${diff === 0 ? 'Balanced' : formatCurrency(diff)}`
-                        );
-                        alert(`🌙 Night Audit Complete!\n\nBusiness Day ${formatDate(toDate)} has been closed.\nDrawer Cash: ${formatCurrency(counted)}\nVariance: ${diff === 0 ? '₹0 Balanced' : `${formatCurrency(diff)}`}\nNight Audit flash report logged.`);
+                        callAuthoritativeBillingApi<any>('/api/reports/night-audit', {
+                          hotelId,
+                          date: toDate || getTodayIst(),
+                          actualCash: counted,
+                          notes: nightAuditRemarks,
+                          idempotencyKey: generateIdempotencyKey('NA'),
+                        })
+                          .then((saved) => {
+                            if (Array.isArray(saved?.dailyClosings)) {
+                              publishAuthoritativeStatePatch({
+                                hotelId: saved.hotelId || hotelId,
+                                stateRevision: saved.stateRevision,
+                                dailyClosings: saved.dailyClosings,
+                                auditLogs: saved.auditLogs,
+                              });
+                            }
+                            const variance = Number(saved?.closing?.discrepancy ?? diff);
+                            setShowNightAuditModal(false);
+                            setNightAuditSuccessBanner(
+                              `Business day closed. Audit date ${formatDate(toDate)} | Counted cash ${formatCurrency(counted)} | Variance ${variance === 0 ? 'Balanced' : formatCurrency(variance)}`
+                            );
+                          })
+                          .catch((err: any) => {
+                            alert(err?.message || 'Night Audit was not saved.');
+                          });
                       }}
                       className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-lg shadow-sm cursor-pointer"
                     >
