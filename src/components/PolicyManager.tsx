@@ -4,6 +4,14 @@ import { ShieldAlert, BookOpen, Edit2, Check, Printer, AlertTriangle, Percent, P
 import { showToast } from '../utils/toast';
 import { normalizeInvoiceConditions } from '../utils/invoiceConditions';
 import { useHotelTaxSettings } from '../pms-integrated/utils/taxSettings';
+import {
+  InvoiceNumberingSettings,
+  MAX_STATUTORY_INVOICE_NUMBER_LENGTH,
+  normalizeInvoiceNumberingSettings,
+  resolveDynamicFinancialYear,
+  sanitizeInvoicePrefix,
+  validateInvoiceNumberingSettings,
+} from '../utils/invoiceNumbering';
 
 interface PolicyManagerProps {
   policies: HotelPolicy[];
@@ -58,6 +66,71 @@ export default function PolicyManager({
       : [0, 5, 12, 18]
   );
   const [newSlabInput, setNewSlabInput] = useState<string>('');
+
+  // Dynamic GST vs Non-GST (Bill of Supply) Invoice Numbering Settings (hotel-specific, admin-only)
+  const [invNumSettings, setInvNumSettings] = useState<InvoiceNumberingSettings>(() =>
+    normalizeInvoiceNumberingSettings(hotelSettings)
+  );
+  const [invNumMeta, setInvNumMeta] = useState<{
+    maxExistingGstSeq: number;
+    maxExistingNonGstSeq: number;
+    currentFinancialYear: string;
+  }>({
+    maxExistingGstSeq: 0,
+    maxExistingNonGstSeq: 0,
+    currentFinancialYear: resolveDynamicFinancialYear().fyLabel,
+  });
+  const [invNumError, setInvNumError] = useState<string>('');
+
+  const isAuthorizedAdmin =
+    currentRole === 'Admin' ||
+    (currentRole as string) === 'Owner' ||
+    currentRole === 'SuperAdmin';
+
+  useEffect(() => {
+    setInvNumSettings(normalizeInvoiceNumberingSettings(hotelSettings));
+  }, [hotelSettings?.id, hotelSettings?.invoiceNumberingSettings]);
+
+  useEffect(() => {
+    const hId = hotelSettings?.id;
+    if (!hId || !isAuthorizedAdmin) return;
+    let cancelled = false;
+    const headers: Record<string, string> = {};
+    try {
+      const token =
+        window.sessionStorage?.getItem('pms_session_token') ||
+        window.sessionStorage?.getItem('pms_auth_token') ||
+        window.localStorage?.getItem('pms_auth_token');
+      const role = window.sessionStorage?.getItem('pms_role') || String(currentRole || '');
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+        headers['x-session-token'] = token;
+      }
+      if (role) headers['x-user-role'] = role;
+      headers['x-hotel-id'] = String(hId);
+      headers['x-target-hotel-id'] = String(hId);
+    } catch {
+      // ignore storage errors
+    }
+    fetch(`/api/hotels/${encodeURIComponent(hId)}/invoice-numbering-settings`, {
+      credentials: 'include',
+      headers,
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        if (cancelled || !json?.success) return;
+        if (json.settings) setInvNumSettings(normalizeInvoiceNumberingSettings(json.settings));
+        setInvNumMeta({
+          maxExistingGstSeq: Number(json.maxExistingGstSeq || 0),
+          maxExistingNonGstSeq: Number(json.maxExistingNonGstSeq || 0),
+          currentFinancialYear: String(json.currentFinancialYear || resolveDynamicFinancialYear().fyLabel),
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [hotelSettings?.id, isAuthorizedAdmin, currentRole]);
 
   useEffect(() => {
     if (hotelSettings) {
@@ -135,12 +208,80 @@ export default function PolicyManager({
     }
   };
 
-  const handleSaveGstSettings = (e: React.FormEvent) => {
+  const handleSaveGstSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!onUpdateHotelSettings || !hotelSettings) {
       showToast('Settings context unavailable.', 'error');
       return;
     }
+
+    // Validate Dynamic GST / Non-GST Invoice Numbering Settings (admin-only, statutory 16-char & duplicate guard)
+    let persistedNumbering = hotelSettings.invoiceNumberingSettings;
+    if (isAuthorizedAdmin) {
+      const normalizedNum = normalizeInvoiceNumberingSettings(invNumSettings);
+      const localCheck = validateInvoiceNumberingSettings(normalizedNum, {
+        maxExistingGstSeq: invNumMeta.maxExistingGstSeq,
+        maxExistingNonGstSeq: invNumMeta.maxExistingNonGstSeq,
+      });
+      if (!localCheck.valid) {
+        const msg = localCheck.errors.join(' ');
+        setInvNumError(msg);
+        showToast(msg, 'error');
+        return;
+      }
+      setInvNumError('');
+
+      if (hotelSettings.id) {
+        try {
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          const token =
+            window.sessionStorage?.getItem('pms_session_token') ||
+            window.sessionStorage?.getItem('pms_auth_token') ||
+            window.localStorage?.getItem('pms_auth_token');
+          const role = window.sessionStorage?.getItem('pms_role') || String(currentRole || '');
+          if (token) {
+            headers.Authorization = `Bearer ${token}`;
+            headers['x-session-token'] = token;
+          }
+          if (role) headers['x-user-role'] = role;
+          headers['x-hotel-id'] = String(hotelSettings.id);
+          headers['x-target-hotel-id'] = String(hotelSettings.id);
+
+          const res = await fetch(
+            `/api/hotels/${encodeURIComponent(hotelSettings.id)}/invoice-numbering-settings`,
+            {
+              method: 'PUT',
+              credentials: 'include',
+              headers,
+              body: JSON.stringify(normalizedNum),
+            }
+          );
+          const json = await res.json().catch(() => null);
+          if (!res.ok) {
+            const errMsg = json?.error || 'Failed to validate invoice numbering settings on server.';
+            setInvNumError(errMsg);
+            showToast(errMsg, 'error');
+            return;
+          }
+          if (json?.settings) {
+            persistedNumbering = json.settings;
+            setInvNumSettings(normalizeInvoiceNumberingSettings(json.settings));
+            setInvNumMeta({
+              maxExistingGstSeq: Number(json.maxExistingGstSeq ?? invNumMeta.maxExistingGstSeq),
+              maxExistingNonGstSeq: Number(json.maxExistingNonGstSeq ?? invNumMeta.maxExistingNonGstSeq),
+              currentFinancialYear: String(json.currentFinancialYear || invNumMeta.currentFinancialYear),
+            });
+          } else {
+            persistedNumbering = normalizedNum;
+          }
+        } catch {
+          persistedNumbering = normalizedNum;
+        }
+      } else {
+        persistedNumbering = normalizedNum;
+      }
+    }
+
     const cleanDefault = Math.max(0, Math.min(100, Number(defaultGstRate) || 0));
     const cleanFood = Math.max(0, Math.min(100, Number(foodGstRate) || 0));
     const finalSlabs = Array.from(new Set([0, ...gstSlabs, cleanDefault])).sort((a, b) => a - b);
@@ -179,7 +320,14 @@ export default function PolicyManager({
       dateFormat: dateFormat || 'DD/MM/YYYY',
       businessDate: businessDate || new Date().toISOString().split('T')[0],
       gstSlabs: finalSlabs,
-      invoiceConditions: syncedInvoiceConditions
+      invoiceConditions: syncedInvoiceConditions,
+      ...(persistedNumbering
+        ? {
+            invoiceNumberingSettings: persistedNumbering,
+            invoicePrefix: persistedNumbering.gstPrefix,
+            nextInvoiceSequence: persistedNumbering.gstStartingNumber,
+          }
+        : {}),
     });
   };
 
@@ -748,11 +896,226 @@ export default function PolicyManager({
                     type="submit"
                     className="w-full py-2.5 px-4 bg-[#15805D] hover:bg-[#11694B] !text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 shadow-md transition-all cursor-pointer"
                   >
-                    <Save className="w-4 h-4" /> Save Dynamic GST, Timezone & Early Check-In Settings
+                    <Save className="w-4 h-4" /> Save Dynamic GST, Invoice Numbering &amp; Hotel Settings
                   </button>
                 </div>
               </div>
             </div>
+
+            {/* Dynamic GST & Non-GST (Bill of Supply) Invoice Numbering Settings — Admin Only */}
+            {isAuthorizedAdmin && (() => {
+              const liveValidation = validateInvoiceNumberingSettings(invNumSettings, {
+                maxExistingGstSeq: invNumMeta.maxExistingGstSeq,
+                maxExistingNonGstSeq: invNumMeta.maxExistingNonGstSeq,
+              });
+              const liveFy = resolveDynamicFinancialYear(
+                new Date(),
+                invNumSettings.financialYearStartMonth,
+                invNumSettings.financialYearLabel
+              );
+              return (
+                <div className="pt-4 border-t border-luxury-brown-100 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-xs font-mono uppercase font-extrabold text-[#263449]">
+                        Dynamic Invoice Numbering Series (Independent GST &amp; Non-GST / Bill of Supply)
+                      </h4>
+                      <p className="text-[11px] text-slate-500">
+                        Separate hotel-specific counters for GST Tax Invoices and Non-GST Bills of Supply (max {MAX_STATUTORY_INVOICE_NUMBER_LENGTH} chars per GST Rule 46). Historical invoices are never renumbered.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                      <span className="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 font-bold">
+                        GST Preview: {liveValidation.sampleGstNumber} ({liveValidation.sampleGstNumber.length}/{MAX_STATUTORY_INVOICE_NUMBER_LENGTH})
+                      </span>
+                      <span className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 font-bold">
+                        Non-GST Preview: {liveValidation.sampleNonGstNumber} ({liveValidation.sampleNonGstNumber.length}/{MAX_STATUTORY_INVOICE_NUMBER_LENGTH})
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-[#FAFBFD] border border-luxury-brown-100 rounded-xl p-4">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-mono uppercase font-bold text-[#263449] block">
+                        GST Invoice Prefix *
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={10}
+                        value={invNumSettings.gstPrefix}
+                        onChange={(e) =>
+                          setInvNumSettings((prev) => ({
+                            ...prev,
+                            gstPrefix: sanitizeInvoicePrefix(e.target.value, ''),
+                          }))
+                        }
+                        placeholder="GST"
+                        className="w-full px-3 py-2 border border-luxury-brown-200 rounded-xl text-xs font-mono font-bold uppercase bg-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-mono uppercase font-bold text-[#263449] block">
+                        GST Starting Number *
+                      </label>
+                      <input
+                        type="number"
+                        min={Math.max(1, invNumMeta.maxExistingGstSeq + 1)}
+                        value={invNumSettings.gstStartingNumber}
+                        onChange={(e) =>
+                          setInvNumSettings((prev) => ({
+                            ...prev,
+                            gstStartingNumber: Math.max(1, Math.floor(Number(e.target.value) || 1)),
+                          }))
+                        }
+                        className="w-full px-3 py-2 border border-luxury-brown-200 rounded-xl text-xs font-mono font-bold bg-white"
+                      />
+                      {invNumMeta.maxExistingGstSeq > 0 && (
+                        <span className="text-[10px] text-slate-500 block">
+                          Last issued GST seq: #{invNumMeta.maxExistingGstSeq} (min {invNumMeta.maxExistingGstSeq + 1})
+                        </span>
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-mono uppercase font-bold text-[#263449] block">
+                        Non-GST / BOS Prefix *
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={10}
+                        value={invNumSettings.nonGstPrefix}
+                        onChange={(e) =>
+                          setInvNumSettings((prev) => ({
+                            ...prev,
+                            nonGstPrefix: sanitizeInvoicePrefix(e.target.value, ''),
+                          }))
+                        }
+                        placeholder="BOS"
+                        className="w-full px-3 py-2 border border-luxury-brown-200 rounded-xl text-xs font-mono font-bold uppercase bg-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-mono uppercase font-bold text-[#263449] block">
+                        Non-GST Starting Number *
+                      </label>
+                      <input
+                        type="number"
+                        min={Math.max(1, invNumMeta.maxExistingNonGstSeq + 1)}
+                        value={invNumSettings.nonGstStartingNumber}
+                        onChange={(e) =>
+                          setInvNumSettings((prev) => ({
+                            ...prev,
+                            nonGstStartingNumber: Math.max(1, Math.floor(Number(e.target.value) || 1)),
+                          }))
+                        }
+                        className="w-full px-3 py-2 border border-luxury-brown-200 rounded-xl text-xs font-mono font-bold bg-white"
+                      />
+                      {invNumMeta.maxExistingNonGstSeq > 0 && (
+                        <span className="text-[10px] text-slate-500 block">
+                          Last issued Non-GST seq: #{invNumMeta.maxExistingNonGstSeq} (min {invNumMeta.maxExistingNonGstSeq + 1})
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-mono uppercase font-bold text-[#263449] block">
+                        Number Padding (Digits)
+                      </label>
+                      <select
+                        value={invNumSettings.numberPadding}
+                        onChange={(e) =>
+                          setInvNumSettings((prev) => ({
+                            ...prev,
+                            numberPadding: Math.max(1, Math.min(8, Number(e.target.value) || 4)),
+                          }))
+                        }
+                        className="w-full px-3 py-2 border border-luxury-brown-200 rounded-xl text-xs font-mono font-bold bg-white"
+                      >
+                        <option value={3}>3 Digits (001)</option>
+                        <option value={4}>4 Digits (0001)</option>
+                        <option value={5}>5 Digits (00001)</option>
+                        <option value={6}>6 Digits (000001)</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-mono uppercase font-bold text-[#263449] block">
+                        Financial Year Start Month
+                      </label>
+                      <select
+                        value={invNumSettings.financialYearStartMonth}
+                        onChange={(e) =>
+                          setInvNumSettings((prev) => ({
+                            ...prev,
+                            financialYearStartMonth: Math.max(1, Math.min(12, Number(e.target.value) || 4)),
+                          }))
+                        }
+                        className="w-full px-3 py-2 border border-luxury-brown-200 rounded-xl text-xs font-mono font-bold bg-white"
+                      >
+                        <option value={4}>April (Indian FY Apr–Mar • {liveFy.fyLabel})</option>
+                        <option value={1}>January (Calendar Year Jan–Dec)</option>
+                        <option value={7}>July (Jul–Jun)</option>
+                        <option value={10}>October (Oct–Sep)</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-mono uppercase font-bold text-[#263449] block">
+                        Separator &amp; FY Format
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <select
+                          value={invNumSettings.separator}
+                          onChange={(e) =>
+                            setInvNumSettings((prev) => ({
+                              ...prev,
+                              separator: e.target.value === '/' ? '/' : '-',
+                            }))
+                          }
+                          className="w-20 px-2.5 py-2 border border-luxury-brown-200 rounded-xl text-xs font-mono font-bold bg-white"
+                        >
+                          <option value="-">Hyphen (-)</option>
+                          <option value="/">Slash (/)</option>
+                        </select>
+                        <label className="flex items-center gap-1.5 text-[11px] font-semibold text-[#263449] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={invNumSettings.includeFinancialYearInNumber}
+                            onChange={(e) =>
+                              setInvNumSettings((prev) => ({
+                                ...prev,
+                                includeFinancialYearInNumber: e.target.checked,
+                              }))
+                            }
+                            className="w-3.5 h-3.5 accent-[#C49A3A]"
+                          />
+                          <span>Include FY ({liveFy.compactFy})</span>
+                        </label>
+                      </div>
+                    </div>
+                    <div className="space-y-1 flex flex-col justify-center">
+                      <label className="flex items-center gap-2 p-2.5 bg-white border border-luxury-brown-200 rounded-xl cursor-pointer text-xs font-bold text-[#263449]">
+                        <input
+                          type="checkbox"
+                          checked={invNumSettings.autoResetOnFinancialYear}
+                          onChange={(e) =>
+                            setInvNumSettings((prev) => ({
+                              ...prev,
+                              autoResetOnFinancialYear: e.target.checked,
+                            }))
+                          }
+                          className="w-4 h-4 accent-[#15805D]"
+                        />
+                        <span>Auto Reset Sequence on New FY</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {(invNumError || !liveValidation.valid) && (
+                    <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-800">
+                      ⚠️ {invNumError || liveValidation.errors.join(' ')}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </form>
       )}

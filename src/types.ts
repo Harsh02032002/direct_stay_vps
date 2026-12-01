@@ -178,6 +178,18 @@ export interface Hotel {
   };
   invoicePrefix?: string;
   nextInvoiceSequence?: number;
+  invoiceNumberingSettings?: {
+    gstPrefix: string;
+    gstStartingNumber: number;
+    nonGstPrefix: string;
+    nonGstStartingNumber: number;
+    numberPadding: number;
+    separator?: '-' | '/';
+    financialYearStartMonth: number;
+    financialYearLabel?: string;
+    includeFinancialYearInNumber?: boolean;
+    autoResetOnFinancialYear: boolean;
+  };
   isGstEnabled?: boolean;
   defaultGstRate?: number;
   foodGstRate?: number;
@@ -913,6 +925,9 @@ export interface Invoice {
   pendingAmount?: number;
   paymentMethod?: string;
   invoiceType?: 'Booking Invoice' | 'Stay Checkout Invoice' | 'Proforma Invoice' | 'Tax Invoice' | 'Bill of Supply' | 'Credit Note';
+  invoiceSeries?: 'GST' | 'NON_GST';
+  financialYear?: string;
+  exemptionReason?: string;
   isCreditNote?: boolean;
   isWithoutGst?: boolean;
   isSeparateInvoice?: boolean;
@@ -1144,6 +1159,18 @@ export interface HotelSettings {
   lastNightAuditAt?: string;
   invoicePrefix?: string;
   nextInvoiceSequence?: number;
+  invoiceNumberingSettings?: {
+    gstPrefix: string;
+    gstStartingNumber: number;
+    nonGstPrefix: string;
+    nonGstStartingNumber: number;
+    numberPadding: number;
+    separator?: '-' | '/';
+    financialYearStartMonth: number;
+    financialYearLabel?: string;
+    includeFinancialYearInNumber?: boolean;
+    autoResetOnFinancialYear: boolean;
+  };
   isGstEnabled?: boolean;
   defaultGstRate?: number;
   foodGstRate?: number;

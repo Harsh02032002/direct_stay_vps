@@ -17,6 +17,11 @@
  *  5. Discount reduces the room slab first, then the remaining slabs in order.
  *  6. All money is rounded to 2 decimals (paise). No hidden round-off.
  */
+import {
+  DEFAULT_INVOICE_NUMBERING_SETTINGS,
+  InvoiceNumberingSettings,
+  normalizeInvoiceNumberingSettings,
+} from './invoiceNumbering';
 
 export type BillChargeKind =
   | 'room'
@@ -71,6 +76,7 @@ export interface BillSettings {
   otherSac: string;
   invoicePrefix: string;
   nextInvoiceSequence: number;
+  invoiceNumbering?: InvoiceNumberingSettings;
   grcPrefix: string;
   nextGrcSequence: number;
   waterBottleRate: number;
@@ -164,6 +170,7 @@ export const DEFAULT_BILL_SETTINGS: BillSettings = {
   otherSac: '996311',
   invoicePrefix: 'INV',
   nextInvoiceSequence: 1001,
+  invoiceNumbering: { ...DEFAULT_INVOICE_NUMBERING_SETTINGS },
   grcPrefix: 'GRC',
   nextGrcSequence: 1,
   waterBottleRate: 20,
@@ -242,6 +249,7 @@ export function normalizeBillSettings(...sources: Array<Record<string, any> | nu
     otherSac: String(firstDefined(merged.otherSac, DEFAULT_BILL_SETTINGS.otherSac)),
     invoicePrefix: prefixRaw.replace(/[-/\s]+$/, '') || DEFAULT_BILL_SETTINGS.invoicePrefix,
     nextInvoiceSequence: Math.max(1, Math.floor(num(firstDefined(merged.nextInvoiceSequence, merged.startingInvoiceNumber), DEFAULT_BILL_SETTINGS.nextInvoiceSequence))),
+    invoiceNumbering: normalizeInvoiceNumberingSettings(merged),
     grcPrefix: String(firstDefined(merged.grcPrefix, DEFAULT_BILL_SETTINGS.grcPrefix)).replace(/[-/\s]+$/, ''),
     nextGrcSequence: Math.max(1, Math.floor(num(merged.nextGrcSequence, DEFAULT_BILL_SETTINGS.nextGrcSequence))),
     waterBottleRate: Math.max(0, num(merged.waterBottleRate, DEFAULT_BILL_SETTINGS.waterBottleRate)),

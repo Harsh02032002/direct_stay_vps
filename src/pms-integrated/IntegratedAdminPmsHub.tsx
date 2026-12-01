@@ -1876,6 +1876,9 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         parentInvoiceId: anyInv.parentInvoiceId,
         invoiceStatus: anyInv.invoiceStatus,
         invoiceType: anyInv.invoiceType,
+        invoiceSeries: anyInv.invoiceSeries,
+        financialYear: anyInv.financialYear,
+        exemptionReason: anyInv.exemptionReason,
         isCreditNote: isCreditNoteInv,
         isSuperseded: resolvedTotals.isSuperseded,
         supersededByInvoiceId: anyInv.supersededByInvoiceId,
@@ -2838,7 +2841,12 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
     const todayStr = new Date().toISOString().slice(0, 10);
     const nowIso = new Date().toISOString();
     const newInvId = `INV-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
-    const { invoiceNumber: newInvNumber } = allocateInvoiceNumber(appInvoices, billSettings);
+    const { invoiceNumber: newInvNumber } = allocateInvoiceNumber(appInvoices, billSettings, new Date(), {
+      series: withGst ? 'GST' : 'NON_GST',
+      gstEnabled: withGst,
+      isWithoutGst: !withGst,
+      hotelId: selectedHotelId,
+    });
 
     const rawAppBkg = appBookings.find((ab) => ab.id === targetBkg.id);
     const linkedCheckin = appCheckins.find(
@@ -3474,7 +3482,12 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
     const resolvedInvId = existingPrimaryInv?.id || `INV-${Date.now()}`;
     const resolvedInvNumber =
       existingPrimaryInv?.invoiceNumber ||
-      allocateInvoiceNumber(appInvoices, billSettings).invoiceNumber;
+      allocateInvoiceNumber(appInvoices, billSettings, new Date(), {
+        series: bill.isGstInvoice ? 'GST' : 'NON_GST',
+        gstEnabled: bill.isGstInvoice,
+        isWithoutGst: !bill.isGstInvoice,
+        hotelId: selectedHotelId,
+      }).invoiceNumber;
 
     const effectivePayMethod: PaymentMethod =
       newPaymentItems[0]?.paymentMethod ||

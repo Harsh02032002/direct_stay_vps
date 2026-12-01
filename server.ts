@@ -37,6 +37,17 @@ import {
   deduplicateInvoicesByBooking,
 } from "./src/utils/invoiceConditions";
 import { validateBookingOrCheckinRecord } from "./src/utils/idValidation";
+import {
+  InvoiceNumberSeries,
+  InvoiceNumberingSettings,
+  normalizeInvoiceNumberingSettings,
+  validateInvoiceNumberingSettings,
+  formatDynamicInvoiceNumber,
+  resolveDynamicFinancialYear,
+  getMaxSequenceForSeries,
+  classifyExistingInvoiceSeries,
+  resolveLegalInvoiceSeries,
+} from "./src/utils/invoiceNumbering";
 
 dotenv.config();
 
@@ -2998,6 +3009,599 @@ async function startServer() {
     }
   });
 
+  // =========================================================================
+  // DYNAMIC GST & NON-GST INVOICE NUMBERING (Atomic MongoDB Counters + Registry)
+  // Independent per (hotelId, series: 'GST' | 'NON_GST', financialYear).
+  // Concurrency-safe across simultaneous multi-staff billing; never reuses
+  // cancelled/superseded numbers; never mutates historical invoices.
+  // =========================================================================
+  let invoiceRegistryIndexReady = false;
+  const ensureInvoiceRegistryIndex = async (db: Db) => {
+    if (invoiceRegistryIndexReady) return;
+    try {
+      await db
+        .collection("invoice_registry")
+        .createIndex({ hotelId: 1, invoiceNumberUpper: 1 }, { unique: true, name: "uniq_hotel_invoice_number" });
+      await db
+        .collection("invoice_registry")
+        .createIndex({ hotelId: 1, series: 1, financialYear: 1 }, { name: "idx_hotel_series_fy" });
+      invoiceRegistryIndexReady = true;
+    } catch {
+      // Ignore if index already exists with equivalent keys
+      invoiceRegistryIndexReady = true;
+    }
+  };
+
+  const getRegistryMaxSeqForSeries = async (
+    db: Db,
+    opts: {
+      hotelId: string;
+      series: InvoiceNumberSeries;
+      prefix: string;
+      financialYear: string;
+      autoResetOnFinancialYear: boolean;
+    }
+  ): Promise<number> => {
+    const filter: Record<string, any> = {
+      hotelId: opts.hotelId,
+      series: opts.series,
+      prefix: opts.prefix,
+    };
+    if (opts.autoResetOnFinancialYear) {
+      filter.financialYear = opts.financialYear;
+    }
+    const topDoc = await db
+      .collection("invoice_registry")
+      .find(filter)
+      .sort({ sequence: -1 })
+      .limit(1)
+      .next();
+    return Math.max(0, Number(topDoc?.sequence || 0));
+  };
+
+  const allocateAtomicInvoiceNumberFromDb = async (
+    db: Db,
+    opts: {
+      hotelId: string;
+      series: InvoiceNumberSeries;
+      settings: InvoiceNumberingSettings;
+      existingInvoices?: any[];
+      invoiceId?: string | null;
+      bookingId?: string | null;
+      suffix?: string;
+      exemptionReason?: string;
+      allocatedBy?: string;
+      date?: Date;
+    }
+  ): Promise<{ invoiceNumber: string; sequence: number; financialYear: string; series: InvoiceNumberSeries }> => {
+    await ensureInvoiceRegistryIndex(db);
+    const targetDate = opts.date && !Number.isNaN(opts.date.getTime()) ? opts.date : new Date();
+    const fy = resolveDynamicFinancialYear(
+      targetDate,
+      opts.settings.financialYearStartMonth,
+      opts.settings.financialYearLabel
+    );
+    const seriesPrefix = opts.series === "GST" ? opts.settings.gstPrefix : opts.settings.nonGstPrefix;
+    const startNum = opts.series === "GST" ? opts.settings.gstStartingNumber : opts.settings.nonGstStartingNumber;
+    const counterScope = opts.settings.autoResetOnFinancialYear ? fy.fyLabel : "CONTINUOUS";
+    const counterId = `${opts.hotelId}:${opts.series}:${counterScope}`;
+
+    const scanned = getMaxSequenceForSeries({
+      existingInvoices: opts.existingInvoices || [],
+      series: opts.series,
+      settings: opts.settings,
+      hotelId: opts.hotelId,
+      date: targetDate,
+    });
+    const registryMaxSeq = await getRegistryMaxSeqForSeries(db, {
+      hotelId: opts.hotelId,
+      series: opts.series,
+      prefix: seriesPrefix,
+      financialYear: fy.fyLabel,
+      autoResetOnFinancialYear: opts.settings.autoResetOnFinancialYear,
+    });
+
+    const floorSeq = Math.max(0, startNum - 1, scanned.maxSequence, registryMaxSeq);
+    const nowIso = new Date().toISOString();
+
+    // Atomically floor counter at >= floorSeq without ever decreasing an active counter
+    try {
+      await db.collection("invoice_counters").updateOne(
+        { _id: counterId as any },
+        {
+          $max: { seq: floorSeq },
+          $setOnInsert: {
+            hotelId: opts.hotelId,
+            series: opts.series,
+            financialYear: fy.fyLabel,
+            counterScope,
+            prefix: seriesPrefix,
+            padding: opts.settings.numberPadding,
+            createdAt: nowIso,
+          },
+        },
+        { upsert: true }
+      );
+    } catch (upsertErr: any) {
+      if (upsertErr?.code === 11000) {
+        await db.collection("invoice_counters").updateOne(
+          { _id: counterId as any },
+          { $max: { seq: floorSeq } }
+        );
+      } else {
+        throw upsertErr;
+      }
+    }
+
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const updated = await db.collection("invoice_counters").findOneAndUpdate(
+        { _id: counterId as any },
+        {
+          $inc: { seq: 1 },
+          $set: {
+            hotelId: opts.hotelId,
+            series: opts.series,
+            financialYear: fy.fyLabel,
+            counterScope,
+            prefix: seriesPrefix,
+            padding: opts.settings.numberPadding,
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        { upsert: true, returnDocument: "after" }
+      );
+      const seqDoc =
+        updated && typeof updated === "object" && "value" in updated ? (updated as any).value : updated;
+      const seq = Number(seqDoc?.seq || floorSeq + 1);
+      const formatted = formatDynamicInvoiceNumber({
+        series: opts.series,
+        sequence: seq,
+        settings: opts.settings,
+        date: targetDate,
+        suffix: opts.suffix,
+      });
+      const upper = formatted.invoiceNumber.toUpperCase();
+
+      if (scanned.usedNumbers.has(upper)) {
+        continue;
+      }
+
+      try {
+        await db.collection("invoice_registry").insertOne({
+          hotelId: opts.hotelId,
+          invoiceNumber: formatted.invoiceNumber,
+          invoiceNumberUpper: upper,
+          series: opts.series,
+          prefix: seriesPrefix,
+          financialYear: fy.fyLabel,
+          sequence: seq,
+          invoiceId: opts.invoiceId || null,
+          bookingId: opts.bookingId || null,
+          status: "Finalized",
+          exemptionReason: opts.exemptionReason || null,
+          allocatedBy: opts.allocatedBy || "System",
+          createdAt: new Date().toISOString(),
+        });
+        scanned.usedNumbers.add(upper);
+        return {
+          invoiceNumber: formatted.invoiceNumber,
+          sequence: seq,
+          financialYear: fy.fyLabel,
+          series: opts.series,
+        };
+      } catch (insErr: any) {
+        if (insErr?.code === 11000) {
+          // Concurrent staff request or cancelled historical number claimed this slot — advance atomically
+          scanned.usedNumbers.add(upper);
+          continue;
+        }
+        throw insErr;
+      }
+    }
+    throw new Error(`Unable to allocate unique ${opts.series} invoice number after 100 atomic attempts.`);
+  };
+
+  // Atomic Invoice Number Allocation API (called ONLY upon invoice finalization; idempotent on reprints)
+  app.post("/api/invoices/allocate", async (req, res) => {
+    const caller = resolveCallerIdentity(req);
+    if (!caller.authenticated) {
+      return res.status(401).json({
+        success: false,
+        error: "Unauthorized: Valid authentication session required to allocate invoice numbers.",
+      });
+    }
+
+    const body = req.body || {};
+    if (body.isFinalizing === false) {
+      return res.status(400).json({
+        success: false,
+        error: "Invoice numbers are allocated only when an invoice is finalized (drafts do not consume numbers).",
+      });
+    }
+
+    const requestedHotelId = String(body.hotelId || "").trim();
+    const hotelId =
+      caller.role === "SuperAdmin" && requestedHotelId
+        ? requestedHotelId
+        : String(caller.hotelId || requestedHotelId || "hotel-1");
+
+    if (
+      requestedHotelId &&
+      caller.role !== "SuperAdmin" &&
+      caller.hotelId &&
+      caller.hotelId !== requestedHotelId
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: "Forbidden: Cannot allocate invoice numbers for another property.",
+      });
+    }
+
+    const invoiceId = String(body.invoiceId || "").trim() || null;
+    const bookingId = String(body.bookingId || "").trim() || null;
+    const suffix = String(body.suffix || "").trim() || undefined;
+    const targetDate = body.invoiceDate ? new Date(body.invoiceDate) : new Date();
+
+    try {
+      const db = await getMongoDatabase();
+      await ensureInvoiceRegistryIndex(db);
+      const stateDoc = await db
+        .collection("pms_app_state")
+        .findOne({ _id: "FULL_PMS_BACKUP" as any });
+      const stateData = stateDoc && stateDoc.data ? stateDoc.data : {};
+      const hotelsArr: any[] = Array.isArray(stateData.hotels) ? stateData.hotels : [];
+      const invoicesArr: any[] = Array.isArray(stateData.invoices) ? stateData.invoices : [];
+      const hotelObj =
+        hotelsArr.find((h: any) => h && h.id === hotelId) ||
+        (await db.collection("hotels").findOne({ id: hotelId }));
+
+      // Idempotency / Reprint protection: if invoiceId already has a finalized official number, return it unchanged
+      if (invoiceId) {
+        const existingStateInv = invoicesArr.find(
+          (i: any) =>
+            i &&
+            String(i.id || "") === invoiceId &&
+            (!i.hotelId || String(i.hotelId) === hotelId) &&
+            String(i.invoiceNumber || "").trim() &&
+            !String(i.invoiceNumber || "").toUpperCase().startsWith("FOLIO/")
+        );
+        if (existingStateInv?.invoiceNumber) {
+          return res.json({
+            success: true,
+            invoiceNumber: String(existingStateInv.invoiceNumber).trim(),
+            series: classifyExistingInvoiceSeries(existingStateInv) || "GST",
+            financialYear: existingStateInv.financialYear || undefined,
+            alreadyAssigned: true,
+          });
+        }
+        const existingReg = await db.collection("invoice_registry").findOne({
+          hotelId,
+          invoiceId,
+        });
+        if (existingReg?.invoiceNumber) {
+          return res.json({
+            success: true,
+            invoiceNumber: existingReg.invoiceNumber,
+            sequence: existingReg.sequence,
+            series: existingReg.series,
+            financialYear: existingReg.financialYear,
+            alreadyAssigned: true,
+          });
+        }
+      }
+
+      const requestedSeriesRaw = String(body.series || "").toUpperCase().trim();
+      const legalCheck = resolveLegalInvoiceSeries({
+        gstEnabled:
+          requestedSeriesRaw === "GST"
+            ? true
+            : requestedSeriesRaw === "NON_GST"
+            ? false
+            : body.gstEnabled,
+        isWithoutGst:
+          requestedSeriesRaw === "NON_GST" ? true : Boolean(body.isWithoutGst),
+        totalTax: Number(body.totalTax || 0),
+        taxableAmount: Number(body.taxableAmount || 0),
+        invoiceType: body.invoiceType,
+        hotelGstNumber: hotelObj?.gstNumber,
+        hotelIsGstEnabled: hotelObj?.isGstEnabled,
+        exemptionReason: body.exemptionReason,
+        isExemptTransaction: body.isExemptTransaction,
+      });
+
+      if (legalCheck.complianceError) {
+        return res.status(400).json({
+          success: false,
+          error: legalCheck.complianceError,
+        });
+      }
+
+      const numberingSettings = normalizeInvoiceNumberingSettings(hotelObj);
+      const allocated = await allocateAtomicInvoiceNumberFromDb(db, {
+        hotelId,
+        series: legalCheck.series,
+        settings: numberingSettings,
+        existingInvoices: invoicesArr,
+        invoiceId,
+        bookingId,
+        suffix,
+        exemptionReason: legalCheck.exemptionReason,
+        allocatedBy: caller.username || caller.role || "Staff",
+        date: targetDate,
+      });
+
+      // Record auditable allocation entry
+      await db.collection("audit_logs").insertOne({
+        id: `AUD-INVNUM-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        hotelId,
+        timestamp: new Date().toISOString(),
+        user: caller.username || caller.role || "System",
+        role: caller.role,
+        action: "Invoice Number Allocated",
+        details: `Allocated ${allocated.series} invoice number ${allocated.invoiceNumber} (FY ${allocated.financialYear}${
+          legalCheck.exemptionReason ? `, Exemption: ${legalCheck.exemptionReason}` : ""
+        }).`,
+      }).catch(() => {});
+
+      return res.json({
+        success: true,
+        invoiceNumber: allocated.invoiceNumber,
+        sequence: allocated.sequence,
+        financialYear: allocated.financialYear,
+        series: allocated.series,
+        invoiceType: legalCheck.invoiceType,
+        alreadyAssigned: false,
+      });
+    } catch (err: any) {
+      console.error("[Invoice Allocate] Error:", err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to allocate invoice number.",
+      });
+    }
+  });
+
+  // Read hotel-specific dynamic invoice numbering settings + safe starting minimums
+  app.get("/api/hotels/:hotelId/invoice-numbering-settings", async (req, res) => {
+    const caller = resolveCallerIdentity(req);
+    if (!caller.authenticated) {
+      return res.status(401).json({ success: false, error: "Unauthorized" });
+    }
+    const hotelId = String(req.params.hotelId || "").trim();
+    if (!hotelId) {
+      return res.status(400).json({ success: false, error: "Missing hotelId." });
+    }
+    if (caller.role !== "SuperAdmin" && caller.hotelId && caller.hotelId !== hotelId) {
+      return res.status(403).json({ success: false, error: "Forbidden: Cross-property access denied." });
+    }
+    try {
+      const db = await getMongoDatabase();
+      await ensureInvoiceRegistryIndex(db);
+      const stateDoc = await db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any });
+      const stateData = stateDoc && stateDoc.data ? stateDoc.data : {};
+      const hotelsArr: any[] = Array.isArray(stateData.hotels) ? stateData.hotels : [];
+      const invoicesArr: any[] = Array.isArray(stateData.invoices) ? stateData.invoices : [];
+      const hotelObj =
+        hotelsArr.find((h: any) => h && h.id === hotelId) ||
+        (await db.collection("hotels").findOne({ id: hotelId }));
+      const settings = normalizeInvoiceNumberingSettings(hotelObj);
+      const now = new Date();
+      const fy = resolveDynamicFinancialYear(now, settings.financialYearStartMonth, settings.financialYearLabel);
+      const gstScan = getMaxSequenceForSeries({
+        existingInvoices: invoicesArr,
+        series: "GST",
+        settings,
+        hotelId,
+        date: now,
+      });
+      const nonGstScan = getMaxSequenceForSeries({
+        existingInvoices: invoicesArr,
+        series: "NON_GST",
+        settings,
+        hotelId,
+        date: now,
+      });
+      const regGstMax = await getRegistryMaxSeqForSeries(db, {
+        hotelId,
+        series: "GST",
+        prefix: settings.gstPrefix,
+        financialYear: fy.fyLabel,
+        autoResetOnFinancialYear: settings.autoResetOnFinancialYear,
+      });
+      const regNonGstMax = await getRegistryMaxSeqForSeries(db, {
+        hotelId,
+        series: "NON_GST",
+        prefix: settings.nonGstPrefix,
+        financialYear: fy.fyLabel,
+        autoResetOnFinancialYear: settings.autoResetOnFinancialYear,
+      });
+      const maxExistingGstSeq = Math.max(gstScan.maxSequence, regGstMax);
+      const maxExistingNonGstSeq = Math.max(nonGstScan.maxSequence, regNonGstMax);
+
+      return res.json({
+        success: true,
+        hotelId,
+        settings,
+        currentFinancialYear: fy.fyLabel,
+        maxExistingGstSeq,
+        maxExistingNonGstSeq,
+        nextGstPreview: formatDynamicInvoiceNumber({
+          series: "GST",
+          sequence: Math.max(settings.gstStartingNumber, maxExistingGstSeq + 1),
+          settings,
+          date: now,
+        }).invoiceNumber,
+        nextNonGstPreview: formatDynamicInvoiceNumber({
+          series: "NON_GST",
+          sequence: Math.max(settings.nonGstStartingNumber, maxExistingNonGstSeq + 1),
+          settings,
+          date: now,
+        }).invoiceNumber,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to load numbering settings." });
+    }
+  });
+
+  // Update hotel-specific dynamic invoice numbering settings (Authorized Hotel Admins ONLY)
+  app.put("/api/hotels/:hotelId/invoice-numbering-settings", async (req, res) => {
+    const caller = resolveCallerIdentity(req);
+    if (!caller.authenticated) {
+      return res.status(401).json({ success: false, error: "Unauthorized" });
+    }
+    const allowedAdminRoles = new Set(["SuperAdmin", "Admin", "Owner"]);
+    if (!allowedAdminRoles.has(String(caller.role || ""))) {
+      return res.status(403).json({
+        success: false,
+        error: "Forbidden: Only authorized hotel administrators (Admin / Owner / SuperAdmin) may modify invoice numbering settings.",
+      });
+    }
+    const hotelId = String(req.params.hotelId || "").trim();
+    if (!hotelId) {
+      return res.status(400).json({ success: false, error: "Missing hotelId." });
+    }
+    if (caller.role !== "SuperAdmin" && caller.hotelId && caller.hotelId !== hotelId) {
+      return res.status(403).json({
+        success: false,
+        error: "Forbidden: Cannot modify invoice numbering settings for another property.",
+      });
+    }
+
+    try {
+      const result = await withStateWriteLock(async () => {
+        const db = await getMongoDatabase();
+        await ensureInvoiceRegistryIndex(db);
+        const stateDoc = await db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any });
+        const stateData = stateDoc && stateDoc.data ? stateDoc.data : {};
+        const hotelsArr: any[] = Array.isArray(stateData.hotels) ? stateData.hotels : [];
+        const invoicesArr: any[] = Array.isArray(stateData.invoices) ? stateData.invoices : [];
+        const hotelIdx = hotelsArr.findIndex((h: any) => h && h.id === hotelId);
+        const existingHotel =
+          hotelIdx >= 0 ? hotelsArr[hotelIdx] : await db.collection("hotels").findOne({ id: hotelId });
+
+        const nextSettings = normalizeInvoiceNumberingSettings(existingHotel, req.body || {});
+        const now = new Date();
+        const fy = resolveDynamicFinancialYear(
+          now,
+          nextSettings.financialYearStartMonth,
+          nextSettings.financialYearLabel
+        );
+
+        // Compute highest already-allocated sequences for the configured prefixes & FY so duplicates are impossible
+        const gstScan = getMaxSequenceForSeries({
+          existingInvoices: invoicesArr,
+          series: "GST",
+          settings: nextSettings,
+          hotelId,
+          date: now,
+        });
+        const nonGstScan = getMaxSequenceForSeries({
+          existingInvoices: invoicesArr,
+          series: "NON_GST",
+          settings: nextSettings,
+          hotelId,
+          date: now,
+        });
+        const regGstMax = await getRegistryMaxSeqForSeries(db, {
+          hotelId,
+          series: "GST",
+          prefix: nextSettings.gstPrefix,
+          financialYear: fy.fyLabel,
+          autoResetOnFinancialYear: nextSettings.autoResetOnFinancialYear,
+        });
+        const regNonGstMax = await getRegistryMaxSeqForSeries(db, {
+          hotelId,
+          series: "NON_GST",
+          prefix: nextSettings.nonGstPrefix,
+          financialYear: fy.fyLabel,
+          autoResetOnFinancialYear: nextSettings.autoResetOnFinancialYear,
+        });
+
+        const maxExistingGstSeq = Math.max(gstScan.maxSequence, regGstMax);
+        const maxExistingNonGstSeq = Math.max(nonGstScan.maxSequence, regNonGstMax);
+        const validation = validateInvoiceNumberingSettings(nextSettings, {
+          date: now,
+          maxExistingGstSeq,
+          maxExistingNonGstSeq,
+        });
+
+        if (!validation.valid) {
+          return {
+            status: 400,
+            body: {
+              success: false,
+              error: validation.errors.join(" "),
+              errors: validation.errors,
+              maxExistingGstSeq,
+              maxExistingNonGstSeq,
+            },
+          };
+        }
+
+        const nowIso = new Date().toISOString();
+        if (hotelIdx >= 0) {
+          hotelsArr[hotelIdx] = {
+            ...hotelsArr[hotelIdx],
+            invoiceNumberingSettings: nextSettings,
+            invoicePrefix: nextSettings.gstPrefix,
+            nextInvoiceSequence: nextSettings.gstStartingNumber,
+          };
+          stateData.hotels = hotelsArr;
+          const auditArr: any[] = Array.isArray(stateData.auditLogs) ? stateData.auditLogs : [];
+          auditArr.unshift({
+            id: `AUD-INVSET-${Date.now()}`,
+            hotelId,
+            timestamp: nowIso,
+            user: caller.username || caller.role || "Admin",
+            role: caller.role,
+            action: "Invoice Numbering Settings Updated",
+            details: `Updated dynamic numbering: GST=${nextSettings.gstPrefix} (start ${nextSettings.gstStartingNumber}), Non-GST=${nextSettings.nonGstPrefix} (start ${nextSettings.nonGstStartingNumber}), Padding=${nextSettings.numberPadding}, FY=${fy.fyLabel}, AutoReset=${nextSettings.autoResetOnFinancialYear ? "ON" : "OFF"}.`,
+          });
+          stateData.auditLogs = auditArr.slice(0, 2000);
+          await db.collection("pms_app_state").replaceOne(
+            { _id: "FULL_PMS_BACKUP" as any },
+            { _id: "FULL_PMS_BACKUP" as any, data: stateData, updatedAt: nowIso },
+            { upsert: true }
+          );
+        }
+
+        await db.collection("hotels").updateOne(
+          { id: hotelId },
+          {
+            $set: {
+              invoiceNumberingSettings: nextSettings,
+              invoicePrefix: nextSettings.gstPrefix,
+              nextInvoiceSequence: nextSettings.gstStartingNumber,
+              updatedAt: nowIso,
+            },
+          }
+        );
+
+        return {
+          status: 200,
+          body: {
+            success: true,
+            hotelId,
+            settings: nextSettings,
+            currentFinancialYear: fy.fyLabel,
+            maxExistingGstSeq,
+            maxExistingNonGstSeq,
+            sampleGstNumber: validation.sampleGstNumber,
+            sampleNonGstNumber: validation.sampleNonGstNumber,
+          },
+        };
+      });
+
+      return res.status(result.status).json(result.body);
+    } catch (err: any) {
+      console.error("[Invoice Numbering Settings] Error:", err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to save invoice numbering settings.",
+      });
+    }
+  });
+
   // Sync all PMS state & domain collections to MongoDB Atlas
   app.post("/api/db/sync", async (req, res) => {
     const { data } = req.body || {};
@@ -3914,6 +4518,116 @@ async function startServer() {
             }
           }
           mergedStateData.invoices = dedupedInvs;
+
+          // Server-side Dynamic Invoice Number Registry & Duplicate/Cancellation Guard:
+          // - Registers every newly finalized invoice into invoice_registry (never modifying historical invoices)
+          // - Resolves concurrent client-side number collisions atomically via allocateAtomicInvoiceNumberFromDb
+          // - Marks Cancelled / Superseded invoices in invoice_registry WITHOUT deleting them so numbers are NEVER reused
+          try {
+            await ensureInvoiceRegistryIndex(db);
+            const hotelsForInvNum: any[] = Array.isArray(mergedStateData.hotels) ? mergedStateData.hotels : [];
+            const seenFinalNumbersByHotel = new Map<string, string>(); // `${hotelId}::${upper}` -> invId
+            for (const existingInv of dedupedInvs) {
+              if (!existingInv || !existingInv.id || !existingInv.invoiceNumber) continue;
+              const prevMatch = prevInvoicesById.get(String(existingInv.id));
+              if (prevMatch && isFinalizedInvRecord(prevMatch)) {
+                const hId = String(existingInv.hotelId || callerHotelId || "hotel-1");
+                const numU = String(existingInv.invoiceNumber).trim().toUpperCase();
+                seenFinalNumbersByHotel.set(`${hId}::${numU}`, String(existingInv.id));
+                if (existingInv.invoiceStatus === "Cancelled" || existingInv.invoiceStatus === "Superseded" || existingInv.isSuperseded) {
+                  await db.collection("invoice_registry").updateOne(
+                    { hotelId: hId, invoiceNumberUpper: numU },
+                    {
+                      $set: {
+                        status: existingInv.invoiceStatus === "Cancelled" ? "Cancelled" : "Superseded",
+                        updatedAt: new Date().toISOString(),
+                      },
+                    }
+                  );
+                }
+              }
+            }
+
+            for (let idx = 0; idx < dedupedInvs.length; idx++) {
+              const inv = dedupedInvs[idx];
+              if (!inv || !inv.id) continue;
+              const prevInv = prevInvoicesById.get(String(inv.id));
+              if (prevInv && isFinalizedInvRecord(prevInv)) continue; // Already finalized historical invoice — NEVER renumber!
+              if (!isFinalizedInvRecord(inv)) continue; // Drafts / active folios never consume invoice numbers
+              if (inv.isCreditNote === true || String(inv.invoiceType || "").toLowerCase().trim() === "credit note") continue;
+              const invIdStr = String(inv.id);
+              if (invIdStr.startsWith("FOLIO-")) continue;
+
+              const hId = String(inv.hotelId || callerHotelId || "hotel-1");
+              const hotelObjForInv = hotelsForInvNum.find((h: any) => h && h.id === hId);
+              const numSettings = normalizeInvoiceNumberingSettings(hotelObjForInv);
+              const invSeries: InvoiceNumberSeries = classifyExistingInvoiceSeries(inv) || (inv.isWithoutGst ? "NON_GST" : "GST");
+              const rawNum = String(inv.invoiceNumber || "").trim();
+              const numU = rawNum.toUpperCase();
+              const collisionKey = `${hId}::${numU}`;
+              const existingRegDoc = rawNum
+                ? await db.collection("invoice_registry").findOne({ hotelId: hId, invoiceNumberUpper: numU })
+                : null;
+              const collidesWithOther =
+                !rawNum ||
+                numU.startsWith("FOLIO/") ||
+                (seenFinalNumbersByHotel.has(collisionKey) && seenFinalNumbersByHotel.get(collisionKey) !== invIdStr) ||
+                (existingRegDoc && existingRegDoc.invoiceId && String(existingRegDoc.invoiceId) !== invIdStr);
+
+              if (collidesWithOther) {
+                const isFoodSplitSuffix =
+                  String(inv.invoiceScope || "").toLowerCase() === "food_only" || numU.endsWith("-F");
+                const allocated = await allocateAtomicInvoiceNumberFromDb(db, {
+                  hotelId: hId,
+                  series: invSeries,
+                  settings: numSettings,
+                  existingInvoices: dedupedInvs,
+                  invoiceId: invIdStr,
+                  bookingId: inv.bookingId || null,
+                  suffix: isFoodSplitSuffix ? "-F" : undefined,
+                  exemptionReason: inv.exemptionReason,
+                  allocatedBy: caller.username || caller.role || "System",
+                });
+                dedupedInvs[idx] = {
+                  ...inv,
+                  invoiceNumber: allocated.invoiceNumber,
+                  invoiceSeries: allocated.series,
+                  financialYear: allocated.financialYear,
+                };
+                seenFinalNumbersByHotel.set(`${hId}::${allocated.invoiceNumber.toUpperCase()}`, invIdStr);
+              } else {
+                const fy = resolveDynamicFinancialYear(
+                  new Date(),
+                  numSettings.financialYearStartMonth,
+                  numSettings.financialYearLabel
+                );
+                const seriesPrefix = invSeries === "GST" ? numSettings.gstPrefix : numSettings.nonGstPrefix;
+                await db.collection("invoice_registry").updateOne(
+                  { hotelId: hId, invoiceNumberUpper: numU },
+                  {
+                    $setOnInsert: {
+                      hotelId: hId,
+                      invoiceNumber: rawNum,
+                      invoiceNumberUpper: numU,
+                      series: invSeries,
+                      prefix: seriesPrefix,
+                      financialYear: inv.financialYear || fy.fyLabel,
+                      invoiceId: invIdStr,
+                      bookingId: inv.bookingId || null,
+                      status: "Finalized",
+                      exemptionReason: inv.exemptionReason || null,
+                      allocatedBy: caller.username || caller.role || "System",
+                      createdAt: new Date().toISOString(),
+                    },
+                  },
+                  { upsert: true }
+                ).catch(() => {});
+                seenFinalNumbersByHotel.set(collisionKey, invIdStr);
+              }
+            }
+          } catch (regErr) {
+            console.warn("[DB Sync] Invoice registry guard warning:", regErr);
+          }
         }
 
         // Clean up GRC registry entries for explicitly cascade-deleted bookings/checkins
@@ -5134,7 +5848,37 @@ async function startServer() {
           };
         }
 
-        const builtInv = evaluation.invoice!;
+        let builtInv = evaluation.invoice!;
+        // Atomic server-side GST / Non-GST invoice numbering on newly finalized invoices
+        if (
+          !evaluation.updatedExistingInvoice &&
+          (builtInv.isFinalInvoice === true || builtInv.invoiceStatus === "Finalized")
+        ) {
+          const genSeries: InvoiceNumberSeries =
+            builtInv.isWithoutGst === true ||
+            String(builtInv.invoiceType || "").toLowerCase().trim() === "bill of supply" ||
+            Number(builtInv.gst ?? builtInv.taxAmount ?? 0) <= 0
+              ? "NON_GST"
+              : "GST";
+          const genNumSettings = normalizeInvoiceNumberingSettings(hotel);
+          const allocatedGen = await allocateAtomicInvoiceNumberFromDb(db, {
+            hotelId: effectiveHotelId,
+            series: genSeries,
+            settings: genNumSettings,
+            existingInvoices: hotelInvoices,
+            invoiceId: builtInv.id,
+            bookingId: builtInv.bookingId || null,
+            exemptionReason: body.exemptionReason,
+            allocatedBy: caller.username || caller.role || "System",
+          });
+          builtInv = {
+            ...builtInv,
+            invoiceNumber: allocatedGen.invoiceNumber,
+            invoiceSeries: allocatedGen.series,
+            financialYear: allocatedGen.financialYear,
+            ...(body.exemptionReason ? { exemptionReason: String(body.exemptionReason).trim() } : {}),
+          };
+        }
         const otherHotelInvs = invoicesList.filter(
           (i) => i && (i.hotelId || "hotel-1") !== effectiveHotelId
         );

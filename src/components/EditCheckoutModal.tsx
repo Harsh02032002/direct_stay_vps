@@ -574,7 +574,12 @@ export default function EditCheckoutModal({
     );
 
     // Sync Official Stay Invoice & structured paymentHistory
-    const fallbackAllocated = allocateInvoiceNumber(invoices, liveCalc.baseSettings);
+    const fallbackAllocated = allocateInvoiceNumber(invoices, liveCalc.baseSettings, new Date(), {
+      series: liveCalc.bill.isGstInvoice ? 'GST' : 'NON_GST',
+      gstEnabled: liveCalc.bill.isGstInvoice,
+      isWithoutGst: !liveCalc.bill.isGstInvoice,
+      hotelId: guest.hotelId || hotelSettings?.id,
+    });
     const invNum = existingStayInv?.invoiceNumber || fallbackAllocated.invoiceNumber;
 
     const rebuiltInvoice = buildInvoiceRecord({

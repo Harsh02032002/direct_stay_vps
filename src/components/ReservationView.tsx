@@ -635,7 +635,12 @@ export default function ReservationView({
     }
 
     const { stayBill, nightsCount } = buildBookingStayBill(bk);
-    const allocated = allocateInvoiceNumber(invoices || [], billSettings);
+    const allocated = allocateInvoiceNumber(invoices || [], billSettings, new Date(), {
+      series: stayBill.bill.isGstInvoice ? 'GST' : 'NON_GST',
+      gstEnabled: stayBill.bill.isGstInvoice,
+      isWithoutGst: !stayBill.bill.isGstInvoice,
+      hotelId: bk.hotelId || hotelSettings?.id,
+    });
     const invoiceNum = allocated.invoiceNumber;
     const roomNumbers =
       stayBill.folio.roomNumbers.length > 0
@@ -696,7 +701,12 @@ export default function ReservationView({
     if (!viewingInvoice || !onUpdateInvoices) return;
     const targetRate = withGstMode ? (configuredDefaultGst > 0 ? configuredDefaultGst : 5) : 0;
     const matchedBk = bookings.find(b => b.id === viewingInvoice.bookingId);
-    const allocated = allocateInvoiceNumber(invoices || [], billSettings);
+    const allocated = allocateInvoiceNumber(invoices || [], billSettings, new Date(), {
+      series: withGstMode ? 'GST' : 'NON_GST',
+      gstEnabled: withGstMode,
+      isWithoutGst: !withGstMode,
+      hotelId: viewingInvoice.hotelId || hotelSettings?.id,
+    });
     const sepInvNumber = allocated.invoiceNumber;
     const sepId = `INV-SEP-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
 

@@ -20,6 +20,19 @@ import {
 } from './billCalculator';
 import { collectStayCharges, CollectStayInput, CollectStayResult, stayNights } from './folioCollector';
 import { GrcPrintData, InvoicePrintData, PrintHotel } from './printTemplates';
+import {
+  allocateDynamicInvoiceNumberLocal,
+  DEFAULT_INVOICE_NUMBERING_SETTINGS,
+  InvoiceNumberSeries,
+  normalizeInvoiceNumberingSettings,
+  requestAtomicInvoiceNumber,
+  resolveLegalInvoiceSeries,
+} from './invoiceNumbering';
+export {
+  allocateDynamicInvoiceNumberLocal,
+  requestAtomicInvoiceNumber,
+  resolveLegalInvoiceSeries,
+};
 
 type AnyRec = Record<string, any>;
 
@@ -52,13 +65,38 @@ export function buildStayBill(input: Omit<CollectStayInput, 'settings'> & { sett
   return { folio, bill, settings };
 }
 
-/** Allocates the next invoice number for a hotel: PREFIX/1014/2025-26 (never duplicates). */
-export function allocateInvoiceNumber(existingInvoices: AnyRec[], settings: BillSettings, date = new Date()): { invoiceNumber: string; sequence: number } {
-  const seq = nextInvoiceSequence(
-    (existingInvoices || []).map((i) => i?.invoiceNumber),
-    settings.nextInvoiceSequence
-  );
-  return { invoiceNumber: formatInvoiceNumber(settings.invoicePrefix, seq, date), sequence: seq };
+/**
+ * Allocates the next invoice number for a hotel using independent dynamic GST vs Non-GST series:
+ *   - GST series:     e.g. GST-0001, GST-0002, ...
+ *   - Non-GST series: e.g. BOS-0001, BOS-0002, ...
+ * Generating a GST invoice never increments the Non-GST counter, and vice versa.
+ */
+export function allocateInvoiceNumber(
+  existingInvoices: AnyRec[],
+  settings: BillSettings,
+  date = new Date(),
+  opts?: {
+    series?: InvoiceNumberSeries;
+    gstEnabled?: boolean;
+    isWithoutGst?: boolean;
+    hotelId?: string;
+    suffix?: string;
+  }
+): { invoiceNumber: string; sequence: number; financialYear: string; series: InvoiceNumberSeries } {
+  const resolvedSeries: InvoiceNumberSeries =
+    opts?.series ||
+    (opts?.isWithoutGst === true || opts?.gstEnabled === false ? 'NON_GST' : 'GST');
+  const numberingSettings =
+    settings?.invoiceNumbering || normalizeInvoiceNumberingSettings(settings) || DEFAULT_INVOICE_NUMBERING_SETTINGS;
+
+  return allocateDynamicInvoiceNumberLocal({
+    existingInvoices,
+    series: resolvedSeries,
+    settings: numberingSettings,
+    hotelId: opts?.hotelId,
+    date,
+    suffix: opts?.suffix,
+  });
 }
 
 export function allocateGrcNumber(existingGrcNumbers: Array<string | undefined>, settings: BillSettings, date = new Date()): string {
@@ -187,6 +225,7 @@ export function buildInvoiceRecord(params: {
     taxRows: b.taxRows,
     isWithoutGst: !b.isGstInvoice,
     invoiceType: b.isGstInvoice ? 'Tax Invoice' : 'Bill of Supply',
+    invoiceSeries: b.isGstInvoice ? 'GST' : 'NON_GST',
     finalAmount: b.grandTotal,
     totalAmount: b.grandTotal,
     advancePaid: b.receipts,

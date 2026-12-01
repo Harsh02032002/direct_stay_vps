@@ -268,6 +268,9 @@ export interface InvoiceRecord {
   parentInvoiceId?: string;
   invoiceStatus?: 'Draft' | 'Generated' | 'Finalized' | 'Cancelled' | 'Superseded';
   invoiceType?: string;
+  invoiceSeries?: 'GST' | 'NON_GST';
+  financialYear?: string;
+  exemptionReason?: string;
   isCreditNote?: boolean;
   isSuperseded?: boolean;
   supersededByInvoiceId?: string;

@@ -224,12 +224,18 @@ export function assembleReissue(
 
   if (issueRoom) {
     roomId = `INV-${stamp}-${Math.floor(100 + Math.random() * 900)}`;
-    roomNo = allocateInvoiceNumber(invoices, billSettings).invoiceNumber;
+    const roomBillRef = (splitActive ? bills.roomBill : bills.combinedUnsplitBill) as any;
+    roomNo = allocateInvoiceNumber(invoices, billSettings, new Date(), {
+      series: roomBillRef?.isGstInvoice ? 'GST' : 'NON_GST',
+      gstEnabled: Boolean(roomBillRef?.isGstInvoice),
+      isWithoutGst: !roomBillRef?.isGstInvoice,
+      hotelId: clicked.hotelId,
+    }).invoiceNumber;
     const rec = buildInvoiceRecord({
       ...baseMeta,
       id: roomId,
       invoiceNumber: roomNo,
-      bill: (splitActive ? bills.roomBill : bills.combinedUnsplitBill) as any,
+      bill: roomBillRef,
       paymentMethod: methodSummaryOf(pays.roomPays, String(clicked.paymentMethod || 'Cash')),
       isSeparateInvoice: splitActive ? false : Boolean(clicked.isSeparateInvoice),
       parentInvoiceId: splitActive ? undefined : clicked.parentInvoiceId,
@@ -246,11 +252,23 @@ export function assembleReissue(
   }
 
   if (issueFood) {
-    const seqBase = allocateInvoiceNumber(roomNo ? [{ invoiceNumber: roomNo }, ...invoices] : invoices, billSettings).invoiceNumber;
+    const foodBillRef = bills.foodBill as any;
+    const foodAlloc = allocateInvoiceNumber(
+      roomNo ? [{ invoiceNumber: roomNo, isWithoutGst: !((splitActive ? bills.roomBill : bills.combinedUnsplitBill) as any)?.isGstInvoice }, ...invoices] : invoices,
+      billSettings,
+      new Date(),
+      {
+        series: foodBillRef?.isGstInvoice ? 'GST' : 'NON_GST',
+        gstEnabled: Boolean(foodBillRef?.isGstInvoice),
+        isWithoutGst: !foodBillRef?.isGstInvoice,
+        hotelId: clicked.hotelId,
+        suffix: '-F',
+      }
+    );
     const rec = buildInvoiceRecord({
       ...baseMeta,
       id: `INV-FOOD-${stamp}-${Math.floor(100 + Math.random() * 900)}`,
-      invoiceNumber: `${seqBase}-F`,
+      invoiceNumber: foodAlloc.invoiceNumber,
       bill: bills.foodBill as any,
       paymentMethod: methodSummaryOf(pays.foodPays, String(clicked.paymentMethod || 'Cash')),
       isSeparateInvoice: true,

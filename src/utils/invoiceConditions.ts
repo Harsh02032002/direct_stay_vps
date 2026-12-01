@@ -1047,9 +1047,15 @@ export function evaluateAndBuildInvoice(rawInput: EvaluateInvoiceInput): Evaluat
   }
 
   // =========================================================================
-  // CONSTRUCT SINGLE AUTHORITATIVE INVOICE OBJECT (PREFIX/1014/2026-27)
+  // CONSTRUCT SINGLE AUTHORITATIVE INVOICE OBJECT (DYNAMIC GST / NON-GST SERIES)
   // =========================================================================
-  const allocated = allocateInvoiceNumber(existingInvoices, baseBillSettings);
+  const isWithoutGst = !finalBill.isGstInvoice;
+  const allocated = allocateInvoiceNumber(existingInvoices, baseBillSettings, new Date(), {
+    series: isWithoutGst ? 'NON_GST' : 'GST',
+    gstEnabled: !isWithoutGst,
+    isWithoutGst,
+    hotelId: effectiveHotelId,
+  });
   const invoiceNumber =
     (!input.createSeparateInvoice && existingAnyInv?.invoiceNumber) ||
     allocated.invoiceNumber;
@@ -1060,7 +1066,6 @@ export function evaluateAndBuildInvoice(rawInput: EvaluateInvoiceInput): Evaluat
     : existingAnyInv?.id ||
       (baseIdAlreadyExists ? `${baseStayInvoiceId}-R${Date.now()}` : baseStayInvoiceId);
 
-  const isWithoutGst = !finalBill.isGstInvoice;
   const resolvedInvoiceType =
     input.overrideInvoiceType ||
     (existingAnyInv?.invoiceType && !input.createSeparateInvoice

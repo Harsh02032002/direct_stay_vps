@@ -35,6 +35,10 @@ import {
   isFoodSettlementPayment,
   mergeRetainedPaymentsOnUndoCheckout,
 } from '../utils/undoCheckoutLifecycle';
+import {
+  resolveLegalInvoiceSeries,
+  STANDARD_EXEMPTION_REASONS,
+} from '../utils/invoiceNumbering';
 import { defaultGrcTerms, renderGrcHtml } from '../utils/printTemplates';
 import { openPrintWindow } from '../utils/printDocument';
 import { invoiceRecordToPrintHtml, extractDetailedFoodLinesForStay } from '../utils/pdfDownload';
@@ -1287,6 +1291,20 @@ export default function FrontDeskView({
     }
 
     const calc = computeConfirmGuestFinancials(workingGuest, 0, effectiveOvForCalc);
+    const legalSeriesCheck = resolveLegalInvoiceSeries({
+      gstEnabled: calc.gstEnabled,
+      isWithoutGst: !calc.gstEnabled,
+      totalTax: calc.gstAmount,
+      taxableAmount: calc.subtotal,
+      hotelGstNumber: hotelSettings?.gstNumber,
+      hotelIsGstEnabled: hotelSettings?.isGstEnabled,
+      exemptionReason: effectiveOvForCalc.exemptionReason,
+      isExemptTransaction: !calc.gstEnabled,
+    });
+    if (legalSeriesCheck.complianceError) {
+      showToast(legalSeriesCheck.complianceError, 'error');
+      return;
+    }
     const isSplitFoodCheckout = coSplitFoodBill && calc.foodSum > 0;
 
     // Independent Room Bill & Food Bill settlement entries (each supports Single mode OR Hybrid / Split Payment)
@@ -1590,7 +1608,12 @@ export default function FrontDeskView({
       invoiceType: 'Tax Invoice'
     });
 
-    const fallbackAllocated = allocateInvoiceNumber(invoices, calc.baseSettings);
+    const fallbackAllocated = allocateInvoiceNumber(invoices, calc.baseSettings, new Date(), {
+      series: calc.gstEnabled ? 'GST' : 'NON_GST',
+      gstEnabled: calc.gstEnabled,
+      isWithoutGst: !calc.gstEnabled,
+      hotelId: finalizedGuest.hotelId || hotelSettings?.id,
+    });
     const invNum =
       evalResult.invoice?.invoiceNumber ||
       existingInv?.invoiceNumber ||
@@ -1645,6 +1668,9 @@ export default function FrontDeskView({
       ...(checkoutTimeLabel ? { departureTime: checkoutTimeLabel, checkOutTime: checkoutTimeLabel } : {}),
       checkedOutDateTime: nowIso,
       ...(origPlannedCheckOut ? { plannedCheckOutDate: origPlannedCheckOut, isEarlyCheckOut: true } : {}),
+      invoiceSeries: fallbackAllocated.series,
+      financialYear: fallbackAllocated.financialYear,
+      ...(legalSeriesCheck.exemptionReason ? { exemptionReason: legalSeriesCheck.exemptionReason } : {}),
     };
 
     const baseFallbackInvId = `INV-STAY-${finalizedGuest.id}`;
@@ -1901,11 +1927,17 @@ export default function FrontDeskView({
         })),
       };
 
-      const foodInvAlloc = allocateInvoiceNumber([roomSplitInv, ...invoices], calc.baseSettings);
+      const foodInvAlloc = allocateInvoiceNumber([roomSplitInv, ...invoices], calc.baseSettings, new Date(), {
+        series: foodPaidBill.isGstInvoice ? 'GST' : 'NON_GST',
+        gstEnabled: foodPaidBill.isGstInvoice,
+        isWithoutGst: !foodPaidBill.isGstInvoice,
+        hotelId: finalizedGuest.hotelId || hotelSettings?.id,
+        suffix: '-F',
+      });
       const foodSplitInv: Invoice = {
         ...(buildInvoiceRecord({
           id: `INV-FOOD-${finalizedGuest.id}-${Date.now().toString().slice(-4)}`,
-          invoiceNumber: `${foodInvAlloc.invoiceNumber}-F`,
+          invoiceNumber: foodInvAlloc.invoiceNumber,
           hotelId: finalizedGuest.hotelId || hotelSettings?.id,
           bookingId: matchedBooking?.id || finalizedGuest.id,
           checkInId: finalizedGuest.id,
@@ -8423,6 +8455,34 @@ export default function FrontDeskView({
                             <div className="text-[9px] text-slate-500 mt-0.5">Tariff Includes GST</div>
                           </button>
                         </div>
+                        {curGstMode === 'non_gst' && (
+                          <div className="mt-2 p-2.5 rounded-lg bg-amber-50 border border-amber-300 space-y-1.5">
+                            <label className="text-[10px] font-mono uppercase font-bold text-amber-950 block">
+                              Non-GST / Bill of Supply Exemption Reason{hotelSettings?.gstNumber && hotelSettings?.isGstEnabled !== false ? ' * (Required)' : ' (Optional)'}
+                            </label>
+                            <select
+                              value={STANDARD_EXEMPTION_REASONS.includes((coOv.exemptionReason || '') as any) ? coOv.exemptionReason : ''}
+                              onChange={e => {
+                                if (e.target.value) {
+                                  setCoOv(prev => ({ ...prev, exemptionReason: e.target.value }));
+                                }
+                              }}
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-semibold text-[#263449]"
+                            >
+                              <option value="">-- Select Statutory Exemption Reason --</option>
+                              {STANDARD_EXEMPTION_REASONS.map(reason => (
+                                <option key={reason} value={reason}>{reason}</option>
+                              ))}
+                            </select>
+                            <input
+                              type="text"
+                              value={coOv.exemptionReason || ''}
+                              onChange={e => setCoOv(prev => ({ ...prev, exemptionReason: e.target.value }))}
+                              placeholder="Or type legal exemption reason for Non-GST Bill of Supply"
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-amber-300 bg-white text-xs text-[#263449]"
+                            />
+                          </div>
+                        )}
                       </div>
                     );
                   })()}
