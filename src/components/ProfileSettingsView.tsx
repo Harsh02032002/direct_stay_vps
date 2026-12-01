@@ -489,7 +489,9 @@ export default function ProfileSettingsView({
       {effectiveSec === 'tax' && (
         <TaxSetupView
           activeHotel={activeHotel}
+          hotels={hotels}
           hotelSettings={hotelSettings}
+          currentRole={currentRole}
           onUpdateGlobalHotels={onUpdateGlobalHotels}
           onUpdateHotelSettings={onUpdateHotelSettings}
           onAddAuditLog={onAddAuditLog}

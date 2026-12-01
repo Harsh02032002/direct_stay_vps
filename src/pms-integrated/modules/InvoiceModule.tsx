@@ -515,8 +515,9 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
             </h1>
             <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
               Room GST: <strong>{settings.roomGstRate}%</strong> • F&B GST:{' '}
-              <strong>{settings.foodGstRate}%</strong> • Prefix:{' '}
-              <strong>{settings.invoicePrefix}</strong> (Configured in Profile Settings)
+              <strong>{settings.foodGstRate}%</strong> • GST Prefix:{' '}
+              <strong>{settings.invoiceNumbering?.gstPrefix || settings.invoicePrefix}</strong> • Non-GST Prefix:{' '}
+              <strong>{settings.invoiceNumbering?.nonGstPrefix || 'BOS'}</strong> (Profile Settings → Tax Setup)
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">

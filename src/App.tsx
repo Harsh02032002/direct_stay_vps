@@ -2283,6 +2283,7 @@ export default function App() {
     lastNightAuditAt: activeHotel.lastNightAuditAt,
     invoicePrefix: activeHotel.invoicePrefix || 'DS',
     nextInvoiceSequence: activeHotel.nextInvoiceSequence || 1,
+    invoiceNumberingSettings: activeHotel.invoiceNumberingSettings,
     isGstEnabled: activeHotel.isGstEnabled ?? true,
     defaultGstRate: activeHotel.defaultGstRate ?? 5,
     foodGstRate: activeHotel.foodGstRate ?? 5,
@@ -3208,6 +3209,10 @@ export default function App() {
           // Single Bill Calculator settings (My Profile Settings → Billing)
           invoicePrefix: updated.invoicePrefix !== undefined ? updated.invoicePrefix : h.invoicePrefix,
           nextInvoiceSequence: updated.nextInvoiceSequence !== undefined ? Number(updated.nextInvoiceSequence) : h.nextInvoiceSequence,
+          invoiceNumberingSettings:
+            updated.invoiceNumberingSettings !== undefined
+              ? updated.invoiceNumberingSettings
+              : h.invoiceNumberingSettings,
           roomRateIncludesGst: updated.roomRateIncludesGst !== undefined ? Boolean(updated.roomRateIncludesGst) : h.roomRateIncludesGst,
           taxOnAncillary: updated.taxOnAncillary !== undefined ? Boolean(updated.taxOnAncillary) : h.taxOnAncillary,
           waterBottleEnabled:

@@ -100,6 +100,7 @@ export default function PolicyManager({
       const token =
         window.sessionStorage?.getItem('pms_session_token') ||
         window.sessionStorage?.getItem('pms_auth_token') ||
+        window.localStorage?.getItem('pms_session_token') ||
         window.localStorage?.getItem('pms_auth_token');
       const role = window.sessionStorage?.getItem('pms_role') || String(currentRole || '');
       if (token) {
@@ -237,6 +238,7 @@ export default function PolicyManager({
           const token =
             window.sessionStorage?.getItem('pms_session_token') ||
             window.sessionStorage?.getItem('pms_auth_token') ||
+            window.localStorage?.getItem('pms_session_token') ||
             window.localStorage?.getItem('pms_auth_token');
           const role = window.sessionStorage?.getItem('pms_role') || String(currentRole || '');
           if (token) {
