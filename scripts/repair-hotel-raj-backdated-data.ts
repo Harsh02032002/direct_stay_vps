@@ -301,7 +301,10 @@ async function main() {
     console.log(`Backup written to ${backup}`);
 
     await client.withSession((session) => session.withTransaction(async () => {
-      const current = await stateCollection.findOne(idFilter, { session });
+      const current = await stateCollection.findOne(idFilter, {
+        session,
+        projection: { 'data._stateRevision': 1 },
+      });
       if (!current || Number(current.data?._stateRevision || 0) !== Number(document.data?._stateRevision || 0)) {
         throw new Error('Snapshot revision changed since preview. Review a fresh dry-run.');
       }
@@ -309,12 +312,15 @@ async function main() {
         const domainChanges = changes.filter((c) => c.key === key);
         if (!domainChanges.length) continue;
         const collection = db.collection(key);
-        const ops = domainChanges.map(({ before, after }) => ({
-          replaceOne: {
-            filter: { _id: before._id, hotelId: HOTEL_ID },
-            replacement: after,
-          },
-        }));
+        const ops = domainChanges.map(({ before, after }) => {
+          const { _id: _omitId, ...replacementBody } = after;
+          return {
+            replaceOne: {
+              filter: { _id: before._id, hotelId: HOTEL_ID },
+              replacement: replacementBody,
+            },
+          };
+        });
         const res = await collection.bulkWrite(ops, { session, ordered: true });
         if (res.matchedCount !== domainChanges.length) {
           throw new Error(`Domain bulkWrite mismatch for ${key}: matched ${res.matchedCount}/${domainChanges.length}`);
@@ -337,9 +343,12 @@ async function main() {
   }
 }
 
-main().catch((error: Error) => {
-  // Driver failures can include connection details. Print only the error type.
-  if (/^Mongo/.test(error.name)) console.error(`Database operation failed (${error.name}).`);
-  else console.error(error.message);
+main().catch((error: any) => {
+  // Driver failures can include connection details. Print only safe error metadata.
+  if (/^Mongo/.test(String(error?.name || ''))) {
+    console.error(`Database operation failed (${error.name}, code=${error.code ?? 'n/a'}, codeName=${error.codeName ?? 'n/a'}).`);
+  } else {
+    console.error(error?.message || String(error));
+  }
   process.exitCode = 1;
 });
