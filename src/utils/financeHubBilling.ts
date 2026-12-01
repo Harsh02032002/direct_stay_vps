@@ -321,6 +321,14 @@ export function computeFinanceHubBillingSummary(params: {
     }
   });
 
+  // Build O(1) booking lookup so orphan/cross-date invoices can also reconcile against actual stay payments
+  const bookingByKey = new Map<string, BookingRecord>();
+  bookings.forEach((b) => {
+    if (!b) return;
+    if (b.id) bookingByKey.set(String(b.id).trim(), b);
+    if (b.bookingNo) bookingByKey.set(String(b.bookingNo).trim(), b);
+  });
+
   // Include active invoices created/reissued within the selected range whose booking check-in date fell outside it
   const orphanStayGroups = new Map<string, InvoiceRecord[]>();
   activeInvoices.forEach((inv) => {
@@ -348,9 +356,22 @@ export function computeFinanceHubBillingSummary(params: {
       groupGrand = r2(groupGrand + parts.grandTotal);
       groupPaid = r2(groupPaid + parts.amountPaid);
     });
-    const due = Math.max(0, r2(groupGrand - groupPaid));
+    const first = groupInvs[0];
+    const linkedBooking =
+      bookingByKey.get(String(first?.bookingId || '').trim()) ||
+      bookingByKey.get(String(first?.bookingNo || '').trim()) ||
+      bookingByKey.get(String(groupKey).trim());
+    const hasStayLevelInv = groupInvs.some((inv) => !isFoodOnlyFinanceHubInvoice(inv));
+    let linkedBookingPaid = 0;
+    if (linkedBooking && hasStayLevelInv) {
+      linkedBookingPaid =
+        Array.isArray(linkedBooking.payments) && linkedBooking.payments.length > 0
+          ? r2(linkedBooking.payments.reduce((s, p) => s + Math.max(0, Number(p.amount) || 0), 0))
+          : Math.max(0, r2(Number(linkedBooking.amountPaid) || 0));
+    }
+    const effectiveGroupPaid = Math.max(groupPaid, linkedBookingPaid);
+    const due = Math.max(0, r2(groupGrand - effectiveGroupPaid));
     if (due > 0.01) {
-      const first = groupInvs[0];
       pendingDueItems.push({
         id: first.bookingId || groupKey,
         bookingNo: first.bookingNo || first.invoiceNumber || groupKey,
@@ -363,7 +384,7 @@ export function computeFinanceHubBillingSummary(params: {
   // Counter-paid POS ONLY (exclude Room Charge so room-billed POS is never double-counted)
   let counterPosPreTax = 0;
   posOrders.forEach((po) => {
-    if (!inSelectedRange(po.dateTime)) return;
+    if (!inSelectedRange(po.dateTime || (po as any).date || (po as any).createdAt)) return;
     if (po.paymentStatus === 'Paid' && po.paymentMethod !== 'Room Charge') {
       const sub = Number(po.subtotal) || 0;
       const disc = Number(po.discount) || 0;

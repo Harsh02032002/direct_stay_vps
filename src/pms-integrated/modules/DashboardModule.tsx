@@ -237,22 +237,79 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
     };
   }, [selectedDate, dashboardHotelId]);
 
+  const buildServerDelta = (todayVal: number, yesterdayVal: number): KpiDeltaSummary => {
+    const t = Math.round(todayVal);
+    const y = Math.round(yesterdayVal);
+    if (y === 0) {
+      return {
+        yesterdayValue: 0,
+        pctChange: t > 0 ? 100 : 0,
+        direction: t > 0 ? 'up' : 'flat',
+      };
+    }
+    const pct = Math.round(((t - y) / y) * 100);
+    return {
+      yesterdayValue: y,
+      pctChange: pct,
+      direction: pct > 0 ? 'up' : pct < 0 ? 'down' : 'flat',
+    };
+  };
+
   const financialKpis = serverDay
-    ? {
-        revenue: Number(serverDay.totalBilling) || 0,
-        room: Number(serverDay.roomRevenue) || 0,
-        adr:
-          metrics.inHouseRoomsCount > 0
-            ? Math.round((Number(serverDay.roomRevenue) || 0) / metrics.inHouseRoomsCount)
-            : 0,
-        revpar:
-          metrics.roomStatus.totalRooms > 0
-            ? Math.round((Number(serverDay.roomRevenue) || 0) / metrics.roomStatus.totalRooms)
-            : 0,
-        yesterdayRevenue: Number(serverYesterday?.totalBilling) || 0,
-        yesterdayRoom: Number(serverYesterday?.roomRevenue) || 0,
-      }
+    ? (() => {
+        const revToday =
+          serverDay.nightlyRevenue !== undefined
+            ? Number(serverDay.nightlyRevenue) || 0
+            : Number(serverDay.totalBilling) || 0;
+        const revYday =
+          serverYesterday?.nightlyRevenue !== undefined
+            ? Number(serverYesterday.nightlyRevenue) || 0
+            : Number(serverYesterday?.totalBilling) || 0;
+        const roomToday =
+          serverDay.nightlyRoomRevenue !== undefined
+            ? Number(serverDay.nightlyRoomRevenue) || 0
+            : Number(serverDay.roomRevenue) || 0;
+        const roomYday =
+          serverYesterday?.nightlyRoomRevenue !== undefined
+            ? Number(serverYesterday.nightlyRoomRevenue) || 0
+            : Number(serverYesterday?.roomRevenue) || 0;
+        const adrToday =
+          serverDay.adr !== undefined
+            ? Number(serverDay.adr) || 0
+            : metrics.inHouseRoomsCount > 0
+            ? Math.round(roomToday / metrics.inHouseRoomsCount)
+            : 0;
+        const adrYday =
+          serverYesterday?.adr !== undefined
+            ? Number(serverYesterday.adr) || 0
+            : metrics.adrDelta.yesterdayValue;
+        const revparToday =
+          serverDay.revpar !== undefined
+            ? Number(serverDay.revpar) || 0
+            : metrics.roomStatus.totalRooms > 0
+            ? Math.round(roomToday / metrics.roomStatus.totalRooms)
+            : 0;
+        const revparYday =
+          serverYesterday?.revpar !== undefined
+            ? Number(serverYesterday.revpar) || 0
+            : metrics.revParDelta.yesterdayValue;
+        return {
+          revenue: revToday,
+          room: roomToday,
+          adr: adrToday,
+          revpar: revparToday,
+          yesterdayRevenue: revYday,
+          yesterdayRoom: roomYday,
+          revenueDelta: buildServerDelta(revToday, revYday),
+          adrDelta: buildServerDelta(adrToday, adrYday),
+          revParDelta: buildServerDelta(revparToday, revparYday),
+        };
+      })()
     : null;
+
+  const displayRevenueDelta = financialKpis ? financialKpis.revenueDelta : metrics.revenueDelta;
+  const displayAdrDelta = financialKpis ? financialKpis.adrDelta : metrics.adrDelta;
+  const displayRevParDelta = financialKpis ? financialKpis.revParDelta : metrics.revParDelta;
 
   // Live search results across guests, rooms, and reservations
   const searchResults = useMemo(() => {
@@ -369,7 +426,7 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
 
   const categories = useMemo(() => {
     const unique = Array.from(
-      new Set(rooms.map((r) => normalizeCategory(r.category)).filter(Boolean))
+      new Set<string>(rooms.map((r) => normalizeCategory(r.category)).filter(Boolean))
     );
 
     return unique.sort((a, b) => {
@@ -600,11 +657,11 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
           </div>
           <div className="flex items-center justify-between gap-1.5 mt-2 pt-1.5 border-t border-slate-100 text-[11px] text-slate-500">
             <span className="truncate">
-              {metrics.revenueDelta.yesterdayValue > 0
-                ? `vs Y'day ${formatCurrency(metrics.revenueDelta.yesterdayValue)}`
+              {displayRevenueDelta.yesterdayValue > 0
+                ? `vs Y'day ${formatCurrency(displayRevenueDelta.yesterdayValue)}`
                 : 'Room + F&B + Other'}
             </span>
-            {metrics.revenueDelta.pctChange !== null && renderDeltaBadge(metrics.revenueDelta)}
+            {displayRevenueDelta.pctChange !== null && renderDeltaBadge(displayRevenueDelta)}
           </div>
         </div>
 
@@ -621,9 +678,9 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
           </div>
           <div className="flex items-center justify-between gap-1.5 mt-2 pt-1.5 border-t border-slate-100 text-[11px] text-slate-500">
             <span className="truncate">
-              vs Y&apos;day {formatCurrency(metrics.adrDelta.yesterdayValue)}
+              vs Y&apos;day {formatCurrency(displayAdrDelta.yesterdayValue)}
             </span>
-            {renderDeltaBadge(metrics.adrDelta)}
+            {renderDeltaBadge(displayAdrDelta)}
           </div>
         </div>
 
@@ -640,9 +697,9 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
           </div>
           <div className="flex items-center justify-between gap-1.5 mt-2 pt-1.5 border-t border-slate-100 text-[11px] text-slate-500">
             <span className="truncate">
-              vs Y&apos;day {formatCurrency(metrics.revParDelta.yesterdayValue)}
+              vs Y&apos;day {formatCurrency(displayRevParDelta.yesterdayValue)}
             </span>
-            {renderDeltaBadge(metrics.revParDelta)}
+            {renderDeltaBadge(displayRevParDelta)}
           </div>
         </div>
 

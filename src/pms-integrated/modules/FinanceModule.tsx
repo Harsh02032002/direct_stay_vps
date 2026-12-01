@@ -12,6 +12,7 @@ import {
   formatDdmmyyyy,
   getPresetDateRange,
 } from '../../utils/reportingDates';
+import { normalizePaymentDateYmd } from '../../utils/canonicalPayments';
 import {
   BookingRecord,
   CashBankAccountRecord,
@@ -460,11 +461,8 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
           const amt = Number(p.amount) || 0;
           if (amt !== 0) {
             if (p.transactionId) bookingPaymentRefNos.add(p.transactionId);
-            const rawPayDate = (p.date || fallbackDate).slice(0, 10);
             const effectivePayDate =
-              rawPayDate === '2026-10-31' && fallbackDate > '2026-10-31'
-                ? fallbackDate
-                : rawPayDate;
+              normalizePaymentDateYmd(p.date || (p as any).dateTime || fallbackDate) || fallbackDate;
             list.push({
               id: p.id || `PAY-${b.id}-${p.transactionId || Math.random().toString(36).slice(2, 6)}`,
               date: effectivePayDate,
@@ -519,7 +517,9 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
       ) {
         list.push({
           id: po.id,
-          date: (po.dateTime || todayStr).slice(0, 10),
+          date:
+            normalizePaymentDateYmd(po.dateTime || (po as any).date || (po as any).createdAt || todayStr) ||
+            todayStr,
           sourceModule: 'POS Restaurant',
           refNo: po.orderNumber,
           partyName: po.customerName || (po.roomNumber ? `Room ${po.roomNumber}` : 'Walk-In Diner'),

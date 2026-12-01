@@ -83,7 +83,7 @@
     "name": "06 Different F&B slab 18% + ancillary not taxed + fine never taxed",
     "subtotal": 4700,
     "discount": 0,
-    "taxableAmount": 4700,
+    "taxableAmount": 4000,
     "totalTax": 540,
     "cgst": 270,
     "sgst": 270,

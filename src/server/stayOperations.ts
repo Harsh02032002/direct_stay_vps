@@ -1534,7 +1534,12 @@ export async function executeAuthoritativeCheckoutFinalize(
               isSeparateInvoice: invOpts.isSeparateInvoice,
               parentInvoiceId: invOpts.parentInvoiceId,
               invoiceScope: invOpts.invoiceScope,
-              dateCreated: existing?.dateCreated || todayIst,
+              dateCreated:
+                String(payload.invoiceDate || '').slice(0, 10) ||
+                (existingIsFinalized ? existing?.dateCreated : '') ||
+                (dbCheckin?.isBackDated === true && checkOutDate && checkOutDate < todayIst
+                  ? checkOutDate
+                  : existing?.dateCreated || todayIst),
               invoiceStatus: 'Finalized',
               extra: {
                 isFinalInvoice: true,

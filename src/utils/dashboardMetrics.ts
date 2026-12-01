@@ -535,9 +535,10 @@ export function computeDashboardMetrics(input: DashboardMetricsInput): Dashboard
   const todayRev = computeDayRevenueBreakdown(effectiveDate, bookings, appPosOrders);
   const yesterdayRev = computeDayRevenueBreakdown(yesterdayDate, bookings, appPosOrders);
 
-  const effectiveOccupiedToday = Math.max(todayRev.occupiedRoomsForAdr, occupiedCount);
   const adrToday =
-    effectiveOccupiedToday > 0 ? Math.round(todayRev.roomRevenue / effectiveOccupiedToday) : 0;
+    todayRev.occupiedRoomsForAdr > 0
+      ? Math.round(todayRev.roomRevenue / todayRev.occupiedRoomsForAdr)
+      : 0;
   const adrYesterday =
     yesterdayRev.occupiedRoomsForAdr > 0
       ? Math.round(yesterdayRev.roomRevenue / yesterdayRev.occupiedRoomsForAdr)

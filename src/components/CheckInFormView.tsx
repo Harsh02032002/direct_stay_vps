@@ -1593,8 +1593,24 @@ export default function CheckInFormView({
   const [advanceAmount, setAdvanceAmount] = useState(0);
   const [paidAmount, setPaidAmount] = useState(0);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('Cash');
-  const [paymentDate, setPaymentDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [paymentDate, setPaymentDate] = useState(() => getTodayDateStr());
+  const paymentDateManualRef = React.useRef(false);
+  const walkInBookingDateManualRef = React.useRef(false);
   const [paymentNotes, setPaymentNotes] = useState('');
+
+  // Keep paymentDate & walkInBookingDate aligned with checkInDate for back-dated entries unless manually overridden
+  useEffect(() => {
+    if (editingCheckIn) return;
+    const todayIst = getTodayDateStr();
+    const isBack = Boolean(checkInDate && checkInDate < todayIst);
+    if (isBack) {
+      if (!paymentDateManualRef.current) setPaymentDate(checkInDate);
+      if (!walkInBookingDateManualRef.current) setWalkInBookingDate(checkInDate);
+    } else if (checkInDate) {
+      if (!paymentDateManualRef.current) setPaymentDate(todayIst);
+      if (!walkInBookingDateManualRef.current) setWalkInBookingDate(todayIst);
+    }
+  }, [checkInDate, editingCheckIn]);
 
   // Hotel's own Configuration → Payment Mode (enabled + custom tenders, live UPI QR / Bank card)
   const hotelPayModes = useHotelPaymentModes(
@@ -2706,6 +2722,8 @@ export default function CheckInFormView({
         setSelectedBooking(null);
       }
       setEditingCheckIn(null);
+      paymentDateManualRef.current = false;
+      walkInBookingDateManualRef.current = false;
       setWalkInBookingDate(getTodayDateStr());
       setWalkInBookingSource('Walk-in');
       setWalkInBookingStatus('Confirmed');
@@ -5163,6 +5181,9 @@ export default function CheckInFormView({
     setGuestSignatureData('');
     setReceptionistSignatureData('');
     setWalkInReservationLookup('');
+    paymentDateManualRef.current = false;
+    walkInBookingDateManualRef.current = false;
+    setPaymentDate(getTodayDateStr());
     setWalkInBookingDate(getTodayDateStr());
     setWizardStep(1);
     setPrimaryGender('');
@@ -6409,7 +6430,10 @@ export default function CheckInFormView({
                           <input
                             type="date"
                             value={walkInBookingDate}
-                            onChange={(e) => setWalkInBookingDate(e.target.value)}
+                            onChange={(e) => {
+                              walkInBookingDateManualRef.current = true;
+                              setWalkInBookingDate(e.target.value);
+                            }}
                             className="w-full px-3 py-1.5 border border-luxury-brown-200 rounded-lg text-xs font-mono bg-white text-luxury-brown-950 font-semibold"
                           />
                         </div>
@@ -8023,7 +8047,10 @@ export default function CheckInFormView({
                     <input
                       type="date"
                       value={paymentDate}
-                      onChange={(e) => setPaymentDate(e.target.value)}
+                      onChange={(e) => {
+                        paymentDateManualRef.current = true;
+                        setPaymentDate(e.target.value);
+                      }}
                       className="w-full px-2 py-2 border border-luxury-brown-200 rounded-lg text-xs bg-white text-luxury-brown-950 font-mono font-bold"
                     />
                     <select

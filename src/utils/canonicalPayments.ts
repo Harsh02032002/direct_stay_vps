@@ -17,6 +17,16 @@ export function normalizePaymentDateYmd(raw?: unknown): string {
   const s = String(raw || '').trim();
   if (!s) return '';
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  // Recover common 3-digit day/month typos such as '2026-11-017' -> '2026-11-17'
+  const typoYmd = s.match(/^(\d{4})-(\d{1,3})-(\d{1,3})(?:$|[T ])/);
+  if (typoYmd) {
+    const y = Number(typoYmd[1]);
+    const m = Number(typoYmd[2]);
+    const d = Number(typoYmd[3]);
+    if (y >= 2000 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
   // Convert explicit UTC ISO timestamps (ending in Z or offset) to IST YYYY-MM-DD
   if (/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
     const dt = new Date(s);
@@ -86,7 +96,7 @@ export function isActiveFinancialInvoice(inv: Record<string, any> | null | undef
  * (e.g. legacy `pay-room-adv-...`, `pay-room-...-1`, `pay-food-...-1`, `PAY-CO-...`).
  * Genuine post-checkout invoice receipts (e.g. `PAY-INV-*`, `PAY-MAN-*`) return false.
  */
-function isMirroredCheckoutOrAdvanceProjection(idStr: string, notesStr: string): boolean {
+export function isMirroredCheckoutOrAdvanceProjection(idStr: string, notesStr: string): boolean {
   const idLower = idStr.toLowerCase();
   const notesLower = notesStr.toLowerCase();
   if (/^pay-(?:room|food)(?:-adv)?-/i.test(idStr)) return true;
