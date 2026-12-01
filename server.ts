@@ -2398,7 +2398,14 @@ async function startServer() {
     const webhookUrl = String(process.env.EMAIL_WEBHOOK_URL || "").trim();
     const smtpHost = String(process.env.SMTP_HOST || "smtp.hostinger.com").trim();
     const smtpPort = Number(process.env.SMTP_PORT || 465);
-    const smtpSecure = process.env.SMTP_SECURE !== "false";
+    const rawSecure = String(process.env.SMTP_SECURE ?? "").trim().toLowerCase();
+    // Auto-derive TLS mode from port when SMTP_SECURE isn't explicitly set (465 = SSL, 587 = STARTTLS)
+    const smtpSecure =
+      rawSecure === "true" || rawSecure === "1"
+        ? true
+        : rawSecure === "false" || rawSecure === "0"
+        ? false
+        : smtpPort === 465;
     const smtpUser = String(process.env.SMTP_USER || "mail@directstay.online").trim();
     const smtpPass = String(process.env.SMTP_PASS || "").trim();
     const smtpFrom = String(
@@ -2542,30 +2549,48 @@ async function startServer() {
       }
 
       if (cfg.smtpHost && cfg.smtpUser && cfg.smtpPass) {
-        try {
+        const sendViaSmtp = async (port: number, secure: boolean) => {
           const transporter = nodemailer.createTransport({
             host: cfg.smtpHost,
-            port: cfg.smtpPort || 465,
-            secure: cfg.smtpSecure,
+            port,
+            secure,
+            ...(secure ? {} : { requireTLS: true }),
             auth: {
               user: cfg.smtpUser,
               pass: cfg.smtpPass,
             },
             tls: {
+              servername: cfg.smtpHost,
               rejectUnauthorized: false,
             },
-            connectionTimeout: 8000,
-            greetingTimeout: 8000,
-            socketTimeout: 12000,
+            connectionTimeout: 10000,
+            greetingTimeout: 10000,
+            socketTimeout: 15000,
           });
-
-          const info = await transporter.sendMail({
+          return transporter.sendMail({
             from: cfg.smtpFrom,
             to: email,
             subject: params.subject,
             text: params.textBody,
             html: params.htmlBody || undefined,
           });
+        };
+
+        try {
+          const primaryPort = cfg.smtpPort || 465;
+          let info: any;
+          try {
+            info = await sendViaSmtp(primaryPort, cfg.smtpSecure);
+          } catch (firstErr: any) {
+            const msg = String(firstErr?.message || "");
+            const canRetryAltPort =
+              (primaryPort === 465 || primaryPort === 587) &&
+              /connection closed|econnreset|wrong version|greeting never received|etimedout|socket/i.test(msg);
+            if (!canRetryAltPort) throw firstErr;
+            const altPort = primaryPort === 465 ? 587 : 465;
+            const altSecure = altPort === 465;
+            info = await sendViaSmtp(altPort, altSecure);
+          }
 
           sentEmailDedupeKeys.add(key);
           const entry = {
@@ -14989,19 +15014,41 @@ An error occurred while connecting to the Gemini engines: *"${err.message}"*.
         },
       })
     );
+    let cachedDistIndexHtml = "";
+    const readSpaIndexHtml = (): string => {
+      const candidates = [
+        path.join(distPath, "index.html"),
+        path.join(process.cwd(), "index.html"),
+      ];
+      for (const candidate of candidates) {
+        try {
+          if (fs.existsSync(candidate)) {
+            const content = fs.readFileSync(candidate, "utf8");
+            if (content && content.includes("id=\"root\"")) {
+              if (candidate.startsWith(distPath)) cachedDistIndexHtml = content;
+              return content;
+            }
+          }
+        } catch {}
+      }
+      return cachedDistIndexHtml;
+    };
+    // Warm cached SPA HTML at boot so live `npm run build` wipes of dist/ never cause ENOENT
+    readSpaIndexHtml();
+
     app.get("*", (req, res) => {
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
       res.setHeader("Pragma", "no-cache");
       res.setHeader("Expires", "0");
-      try {
-        const htmlPath = path.join(distPath, "index.html");
-        if (fs.existsSync(htmlPath)) {
-          const html = fs.readFileSync(htmlPath, "utf8");
-          res.setHeader("Content-Type", "text/html; charset=utf-8");
-          return res.send(html);
-        }
-      } catch {}
-      res.sendFile(path.join(distPath, "index.html"));
+      const html = readSpaIndexHtml();
+      if (html) {
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        return res.send(html);
+      }
+      res.status(503).setHeader("Content-Type", "text/html; charset=utf-8");
+      return res.send(
+        '<!doctype html><html><head><meta http-equiv="refresh" content="3"><title>Updating DirectStay…</title></head><body style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F7F1E6;color:#6E5011;font-family:sans-serif;">Updating DirectStay… Refreshing shortly.</body></html>'
+      );
     });
   }
 
