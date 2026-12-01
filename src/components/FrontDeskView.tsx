@@ -922,7 +922,9 @@ export default function FrontDeskView({
       isWithoutGst: !gstEnabled,
       gstRate: resolvedGstRate,
       roomRate:
-        guest.isGroupCheckIn && Array.isArray(guest.bookedRooms) && guest.bookedRooms.length > 0
+        (guest as any).isNc === true
+          ? 0
+          : guest.isGroupCheckIn && Array.isArray(guest.bookedRooms) && guest.bookedRooms.length > 0
           ? guest.roomRate
           : Number(guest.roomRate) > 0
           ? Number(guest.roomRate)
@@ -1114,6 +1116,7 @@ export default function FrontDeskView({
     const discountVal = finalBill.discount;
     const subtotal = finalBill.netSubtotal ?? r2(finalBill.subtotal - finalBill.discount);
     const gstRate = finalBill.isGstInvoice ? finalBill.headlineGstRate || resolvedGstRate : 0;
+    const roomGstRate = resolvedGstRate;
     const gstAmount = finalBill.totalTax;
     const cgst = finalBill.cgst;
     const sgst = finalBill.sgst;
@@ -1136,6 +1139,7 @@ export default function FrontDeskView({
       discountVal,
       subtotal,
       gstRate,
+      roomGstRate,
       gstAmount,
       cgst,
       sgst,
@@ -1472,7 +1476,7 @@ export default function FrontDeskView({
       payments: nextPayments,
       paymentMethod: primaryCheckoutMethod as any,
       totalAmount: calc.grandTotal,
-      gstRate: calc.gstRate,
+      gstRate: calc.roomGstRate,
       gstAmount: calc.gstAmount,
       discount: calc.discountVal,
       cashAmountPaid: finalCashPaid,
@@ -1558,8 +1562,8 @@ export default function FrontDeskView({
     // Create or update Official Tax Invoice / Room Bill via centralized 8-condition engine
     const activeConditions = normalizeInvoiceConditions(hotelSettings?.invoiceConditions, {
       ...hotelSettings,
-      isGstEnabled: calc.gstRate > 0,
-      defaultGstRate: calc.gstRate
+      isGstEnabled: calc.roomGstRate > 0,
+      defaultGstRate: calc.roomGstRate
     });
     const matchedBooking = bookings.find(matchesFinalizedBooking) || null;
     const isActiveStayInvoice = (inv: Invoice): boolean =>
@@ -1596,7 +1600,7 @@ export default function FrontDeskView({
       isCheckoutTrigger: true,
       allowUpdateExistingFinalOnCheckout: true,
       overrideDiscount: calc.discountVal,
-      overrideGstRate: calc.gstRate,
+      overrideGstRate: calc.roomGstRate,
       ...(hasManualPaidOverride ? { overrideAdvancePaid: totalPaidFinal } : {}),
       ...(coOvNum(coOv, 'room') !== undefined ? { overrideRoomCharges: calc.roomCharges } : {}),
       ...(coOvNum(coOv, 'extraBed') !== undefined ? { overrideExtraBedCharges: calc.extraBedTotal } : {}),
@@ -1805,7 +1809,11 @@ export default function FrontDeskView({
             quantity: it.qty,
             rate: it.rate,
             orderNo: it.orderNo,
+            ...(it.isWithoutGst !== undefined ? { gstExempt: it.isWithoutGst } : {}),
+            ...(it.gstRate !== undefined ? { explicitGstRate: it.gstRate } : {}),
           }))
+        : calc.charges.filter((c) => c.kind === 'food').length > 0
+        ? calc.charges.filter((c) => c.kind === 'food')
         : [
             {
               id: `food-split-${finalizedGuest.id}-0`,
@@ -1879,12 +1887,22 @@ export default function FrontDeskView({
         settings: calc.settings,
       });
 
+      const foodGstEnabled =
+        foodOnlyCharges.some((c) => !c.gstExempt && Number(c.explicitGstRate ?? 0) > 0) ||
+        (calc.gstEnabled && foodOnlyCharges.some((c) => !c.gstExempt));
+      const foodBillSettings: BillSettings = {
+        ...calc.settings,
+        foodGstRate:
+          calc.settings.foodGstRate > 0
+            ? calc.settings.foodGstRate
+            : calc.baseSettings.foodGstRate || calc.baseSettings.roomGstRate || 5,
+      };
       const foodPaidBill = calculateBill({
         charges: foodOnlyCharges,
         payments: foodBillPayments,
         discount: 0,
-        gstEnabled: calc.gstEnabled,
-        settings: calc.settings,
+        gstEnabled: foodGstEnabled,
+        settings: foodBillSettings,
       });
 
       const roomSplitInv: Invoice = {
@@ -7971,7 +7989,7 @@ export default function FrontDeskView({
         const activeConditions = normalizeInvoiceConditions(hotelSettings?.invoiceConditions, {
           ...hotelSettings,
           isGstEnabled: hotelSettings?.isGstEnabled ?? true,
-          defaultGstRate: calc.gstRate
+          defaultGstRate: calc.roomGstRate
         });
         const matchedBookingForEval =
           bookings.find(
@@ -7998,7 +8016,7 @@ export default function FrontDeskView({
           isCheckoutTrigger: true,
           allowUpdateExistingFinalOnCheckout: true,
           overrideDiscount: calc.discountVal,
-          overrideGstRate: calc.gstRate,
+          overrideGstRate: calc.roomGstRate,
           ...('paid' in coOv || (coHybridPay && coSplitTarget === 'advance' && coSplitTotal > 0)
             ? { overrideAdvancePaid: effectiveAlreadyPaidPreview + (Number(activeCollectAmount) || 0) }
             : { additionalSettlementNow: Number(activeCollectAmount) || 0 }),
@@ -8053,7 +8071,11 @@ export default function FrontDeskView({
                       </span>
                     </div>
                     <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 border border-emerald-300 rounded font-mono text-[10px] font-bold">
-                      CGST {halfGstRate}% + SGST {halfGstRate}% = {calc.gstRate}% ({coOv.gst !== undefined ? 'Custom' : 'Auto from Settings'})
+                      {calc.gstAmount <= 0
+                        ? 'No GST (0%)'
+                        : calc.roomGstRate <= 0
+                        ? `Services/Food GST (${calc.gstRate}% • Room 0%)`
+                        : `CGST ${halfGstRate}% + SGST ${halfGstRate}% = ${calc.roomGstRate}% (${coOv.gst !== undefined ? 'Custom' : 'Auto from Settings'})`}
                     </span>
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-1">
@@ -8367,12 +8389,12 @@ export default function FrontDeskView({
                             </span>
                             <span
                               className={`px-2.5 py-0.5 rounded text-[11px] font-mono font-bold border ${
-                                calc.gstRate > 0
+                                calc.roomGstRate > 0
                                   ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
                                   : 'bg-amber-100 text-amber-900 border-amber-300'
                               }`}
                             >
-                              {calc.gstRate > 0 ? `With GST (${calc.gstRate}%)` : 'No GST (0% Bill)'}
+                              {calc.roomGstRate > 0 ? `With GST (${calc.roomGstRate}%)` : 'No GST (0% Bill)'}
                             </span>
                           </div>
                           <p className="text-[11px] text-amber-900">
@@ -8382,7 +8404,7 @@ export default function FrontDeskView({
                       );
                     }
                     const defaultRoomGst = Number(hotelSettings?.defaultGstRate ?? 5) || 5;
-                    const curGstMode = coOv.gstMode || (calc.gstRate <= 0 ? 'non_gst' : checkoutConfirmGuest.roomRateIncludesGst ? 'including_gst' : 'gst_extra');
+                    const curGstMode = coOv.gstMode || (calc.roomGstRate <= 0 ? 'non_gst' : checkoutConfirmGuest.roomRateIncludesGst ? 'including_gst' : 'gst_extra');
                     return (
                       <div className="p-3 bg-white border border-[#C49A3A]/40 rounded-xl space-y-2">
                         <div className="flex items-center justify-between">
@@ -8396,7 +8418,7 @@ export default function FrontDeskView({
                               ? 'bg-blue-100 text-blue-900 border-blue-300'
                               : 'bg-emerald-100 text-emerald-900 border-emerald-300'
                           }`}>
-                            {curGstMode === 'non_gst' ? 'Non-GST (0% Bill of Supply)' : curGstMode === 'including_gst' ? `Including GST (${calc.gstRate}%)` : `GST Extra (+${calc.gstRate}%)`}
+                            {curGstMode === 'non_gst' ? 'Non-GST (0% Bill of Supply)' : curGstMode === 'including_gst' ? `Including GST (${calc.roomGstRate}%)` : `GST Extra (+${calc.roomGstRate}%)`}
                           </span>
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
@@ -8872,7 +8894,7 @@ export default function FrontDeskView({
                       <span>Taxable Subtotal:</span>
                       <span>₹{calc.subtotal.toLocaleString('en-IN')}</span>
                     </div>
-                    {calc.gstRate > 0 ? (
+                    {calc.gstAmount > 0 ? (
                       <>
                         <div className="flex justify-between text-[#3E5068] font-semibold">
                           <span>Add: CGST ({halfGstRate}%):</span>
@@ -8883,7 +8905,11 @@ export default function FrontDeskView({
                           <span className="text-[#17120F] font-bold">₹{halfGstAmt.toLocaleString('en-IN')}</span>
                         </div>
                         <div className="flex justify-between text-[#8B691E] font-bold">
-                          <span>Total GST ({calc.gstRate}% = CGST + SGST):</span>
+                          <span>
+                            {calc.roomGstRate <= 0
+                              ? `Food/Service GST (${calc.gstRate}% — Room 0% Non-GST):`
+                              : `Total GST (${calc.gstRate}% = CGST + SGST):`}
+                          </span>
                           <span>₹{calc.gstAmount.toLocaleString('en-IN')}</span>
                         </div>
                       </>

@@ -595,7 +595,9 @@ export function evaluateAndBuildInvoice(rawInput: EvaluateInvoiceInput): Evaluat
         checkInDate,
         checkOutDate,
         roomRate:
-          checkin.isGroupCheckIn && Array.isArray(checkin.bookedRooms) && checkin.bookedRooms.length > 0
+          (checkin as any).isNc === true
+            ? 0
+            : checkin.isGroupCheckIn && Array.isArray(checkin.bookedRooms) && checkin.bookedRooms.length > 0
             ? checkin.roomRate
             : Number(checkin.roomRate) > 0
             ? Number(checkin.roomRate)
@@ -616,10 +618,12 @@ export function evaluateAndBuildInvoice(rawInput: EvaluateInvoiceInput): Evaluat
         checkOutDate,
         nights,
         bookingAmount:
-          Number(booking.bookingAmount) > 0 ||
-          Number((booking as any).roomSubtotal) > 0 ||
-          (Array.isArray((booking as any).requirements) && (booking as any).requirements.length > 0) ||
-          (Array.isArray(booking.bookedRooms) && booking.bookedRooms.length > 0)
+          (booking as any).isNc === true
+            ? 0
+            : Number(booking.bookingAmount) > 0 ||
+              Number((booking as any).roomSubtotal) > 0 ||
+              (Array.isArray((booking as any).requirements) && (booking as any).requirements.length > 0) ||
+              (Array.isArray(booking.bookedRooms) && booking.bookedRooms.length > 0)
             ? booking.bookingAmount
             : fallbackRoomRate * nights,
       }

@@ -153,7 +153,10 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
 
   // ---------------------------------------------------------------- 1. ROOM CHARGES & EXTRA PERSON / EXTRA BED
   const reqs: AnyRec[] = Array.isArray(b?.requirements) ? b!.requirements : [];
-  if (c && Array.isArray(c.bookedRooms) && c.bookedRooms.length > 0 && c.isGroupCheckIn) {
+  const isNcStayRec = Boolean((c as AnyRec)?.isNc === true || (b as AnyRec)?.isNc === true);
+  if (isNcStayRec) {
+    // Complimentary / No-Charge stay: room & check-in tariff stays ₹0 (never fall back to catalog rack rate)
+  } else if (c && Array.isArray(c.bookedRooms) && c.bookedRooms.length > 0 && c.isGroupCheckIn) {
     let groupRoomLevelExtraBedSum = 0;
     let groupRoomLevelExtraPaxSum = 0;
     c.bookedRooms.forEach((br: AnyRec, i: number) => {
@@ -311,7 +314,7 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
       push({ id: `xpax-${b.id}`, kind: 'extra_person', description: desc, amount: bEpAmt, quantity: resolvedCnt, rate: bEpRate || undefined, nights: bEpNights, roomNumber: primaryRoom, sourceKey: `xpax:${b.id}` });
     }
   }
-  const early = n(c?.earlyCheckInCharge ?? b?.earlyCheckInCharge);
+  const early = isNcStayRec ? 0 : n(c?.earlyCheckInCharge ?? b?.earlyCheckInCharge);
   if (early > 0) {
     push({ id: `early-${c?.id || b?.id}`, kind: 'early_checkin', description: 'Early Check-In Charges', amount: early, roomNumber: primaryRoom, sourceKey: `early:${c?.id || b?.id}` });
   }
@@ -399,7 +402,20 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
       return;
     }
     const orderNo = String(po.orderNumber || po.id || '').trim();
-    const orderPreTax = posPreTax(po, po.isWithoutGst ? 0 : s.foodGstRate);
+    const poDeclaredGstRate = Number(po.gstRate ?? po.taxRate ?? 0);
+    const poDeclaredTax = n(po.taxAmount ?? po.gstAmount);
+    const poExplicitlyWithGst =
+      po.isWithoutGst === false && (poDeclaredGstRate > 0 || poDeclaredTax > 0);
+    const poEffectiveFoodRate = po.isWithoutGst
+      ? 0
+      : poDeclaredGstRate > 0
+      ? poDeclaredGstRate
+      : s.foodGstRate > 0
+      ? s.foodGstRate
+      : poExplicitlyWithGst
+      ? 5
+      : 0;
+    const orderPreTax = posPreTax(po, poEffectiveFoodRate);
     if (orderPreTax <= 0) return;
 
     if (po.id) emittedPosKeys.add(`pos:${po.id}`);
@@ -410,54 +426,10 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
 
     const poDate = String(po.date || po.createdAt || po.dateTime || '').slice(0, 10);
     const poRoom = String(po.roomNumber || primaryRoom);
-    const rawItems = Array.isArray(po.items) ? po.items.filter((it: AnyRec) => it && (it.itemName || it.name)) : [];
 
-    if (rawItems.length > 0) {
-      const parsedItems = rawItems
-        .map((it: AnyRec) => {
-          const rawName = String(it.itemName || it.name || 'Item').trim();
-          const v = it.selectedVariant || it.variant;
-          const label = v && !rawName.endsWith(`(${v})`) ? `${rawName} (${v})` : rawName;
-          const qty = Math.max(1, n(it.quantity ?? it.qty) || 1);
-          const unitRate = n(it.price ?? it.rate ?? it.unitPrice);
-          const rawTotal = n(it.total ?? it.subtotal) || (unitRate > 0 ? r2(unitRate * qty) : 0);
-          const effRate = unitRate > 0 ? unitRate : (qty > 0 ? r2(rawTotal / qty) : rawTotal);
-          return { label, qty, unitRate: effRate, rawTotal };
-        })
-        .filter((it: { rawTotal: number }) => it.rawTotal > 0);
-
-      const rawSum = r2(parsedItems.reduce((acc: number, it: { rawTotal: number }) => acc + it.rawTotal, 0));
-      if (parsedItems.length > 0 && rawSum > 0) {
-        const needsScale = Math.abs(rawSum - orderPreTax) > 0.01;
-        let allocated = 0;
-        parsedItems.forEach((it: { label: string; qty: number; unitRate: number; rawTotal: number }, idx: number) => {
-          const isLast = idx === parsedItems.length - 1;
-          const amt = !needsScale
-            ? r2(it.rawTotal)
-            : isLast
-            ? r2(Math.max(0, orderPreTax - allocated))
-            : r2((it.rawTotal / rawSum) * orderPreTax);
-          allocated = r2(allocated + amt);
-          const displayRate = needsScale && it.qty > 0 ? r2(amt / it.qty) : r2(it.unitRate);
-          push({
-            id: `${String(po.id || po.orderNumber)}-item-${idx + 1}`,
-            kind: 'food',
-            description: `${it.label} (${it.qty} × ₹${displayRate.toFixed(2)})${orderNo ? ` [Order #${orderNo}]` : ''}${po.isWithoutGst ? ' [GST Exempt]' : ''}`,
-            itemName: it.label,
-            quantity: it.qty,
-            rate: displayRate,
-            orderNo: orderNo || undefined,
-            amount: amt,
-            date: poDate,
-            roomNumber: poRoom,
-            sourceKey: `pos:${po.id || po.orderNumber}:item:${idx + 1}`,
-            gstExempt: Boolean(po.isWithoutGst),
-          });
-        });
-        return;
-      }
-    }
-
+    // Client rule: Combined Room + Food folio carries ONLY a clean Food summary line
+    // (Food Bill / Order # + pre-tax amount), NEVER individual dishes. Full item-wise dishes
+    // are expanded exclusively on Separate Food Bills (food_only / -F).
     push({
       id: String(po.id || po.orderNumber),
       kind: 'food',
@@ -468,6 +440,11 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
       roomNumber: poRoom,
       sourceKey: `pos:${po.id || po.orderNumber}`,
       gstExempt: Boolean(po.isWithoutGst),
+      ...(po.isWithoutGst
+        ? { explicitGstRate: 0 }
+        : poExplicitlyWithGst
+        ? { explicitGstRate: poEffectiveFoodRate }
+        : {}),
     });
   });
 
@@ -522,12 +499,25 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
     if (isDeadPosCharge(key, ec.description)) return;
     if (kind === 'food' && (input.excludeAllPriorFood || isAlreadyEmittedPosCharge(key, ec.description))) return;
     const ecNoGst = Boolean(ec.isWithoutGst || ec.gstExempt || /\[GST Exempt\]/i.test(String(ec.description || '')));
+    const ecExplicitRate =
+      kind === 'food'
+        ? ecNoGst
+          ? 0
+          : n(ec.gstRate ?? ec.taxRate) > 0
+          ? n(ec.gstRate ?? ec.taxRate)
+          : n(ec.taxAmount) > 0
+          ? s.foodGstRate || 5
+          : ec.isWithoutGst === false
+          ? s.foodGstRate || 5
+          : undefined
+        : undefined;
+    const ecEffectiveRate = ecExplicitRate ?? s.foodGstRate;
     // POS folio lines carry GST-inclusive grand total unless explicitly marked GST-exempt
     const amount =
-      kind === 'food' && !ecNoGst && s.foodGstRate > 0
+      kind === 'food' && !ecNoGst && ecEffectiveRate > 0
         ? ec.taxAmount !== undefined && n(ec.taxAmount) >= 0
           ? r2(Math.max(0, n(ec.amount) - n(ec.taxAmount)))
-          : r2(n(ec.amount) / (1 + s.foodGstRate / 100))
+          : r2(n(ec.amount) / (1 + ecEffectiveRate / 100))
         : n(ec.amount);
     push({
       id: String(ec.id),
@@ -538,6 +528,7 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
       roomNumber: primaryRoom,
       sourceKey: key,
       gstExempt: ecNoGst,
+      ...(ecExplicitRate !== undefined ? { explicitGstRate: ecExplicitRate } : {}),
     });
   });
 
@@ -552,15 +543,39 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
       (kind === 'food' ? `pos:${id}` : kind === 'laundry' ? `laundry:${id}` : kind === 'water' ? `water:${id}` : `id:${id}`);
     if (isDeadPosCharge(key, sv.description || sv.itemsSummary)) return;
     if (kind === 'food' && (input.excludeAllPriorFood || isAlreadyEmittedPosCharge(key, sv.description || sv.itemsSummary))) return;
+    const svNoGst = Boolean(sv.isWithoutGst || sv.gstExempt || /\[GST Exempt\]/i.test(String(sv.description || '')));
+    const svExplicitRate =
+      kind === 'food'
+        ? svNoGst
+          ? 0
+          : n(sv.gstRate ?? sv.taxRate) > 0
+          ? n(sv.gstRate ?? sv.taxRate)
+          : n(sv.taxAmount) > 0
+          ? s.foodGstRate || 5
+          : sv.isWithoutGst === false
+          ? s.foodGstRate || 5
+          : undefined
+        : undefined;
+    const svEffectiveRate = svExplicitRate ?? s.foodGstRate;
     const amount =
       kind === 'food'
         ? n(sv.taxAmount) > 0
           ? r2(n(sv.amount) - n(sv.taxAmount))
-          : s.foodGstRate > 0 && /^POS|ORD|KOT/i.test(String(sv.orderNumber || ''))
-          ? r2(n(sv.amount) / (1 + s.foodGstRate / 100))
+          : svEffectiveRate > 0 && /^POS|ORD|KOT/i.test(String(sv.orderNumber || ''))
+          ? r2(n(sv.amount) / (1 + svEffectiveRate / 100))
           : n(sv.amount)
         : n(sv.amount);
-    push({ id, kind, description: String(sv.description || sv.itemsSummary || sv.serviceType || 'Service'), amount, date: String(sv.dateTime || '').slice(0, 10), roomNumber: String(sv.roomNumber || primaryRoom), sourceKey: key });
+    push({
+      id,
+      kind,
+      description: String(sv.description || sv.itemsSummary || sv.serviceType || 'Service'),
+      amount,
+      date: String(sv.dateTime || '').slice(0, 10),
+      roomNumber: String(sv.roomNumber || primaryRoom),
+      sourceKey: key,
+      gstExempt: svNoGst,
+      ...(svExplicitRate !== undefined ? { explicitGstRate: svExplicitRate } : {}),
+    });
   });
 
   // 2f. Brand-new checkout charges

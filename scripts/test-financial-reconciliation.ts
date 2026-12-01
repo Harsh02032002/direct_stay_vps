@@ -8,10 +8,12 @@ import {
 import { computeHotelFinancialSummary } from '../src/utils/financeEngine';
 import { collectCanonicalStayPayments } from '../src/utils/canonicalPayments';
 import {
+  buildMergedCombinedInvoice,
   buildStayBill,
   formatIstTime12h,
   isHistoricalInvoiceSnapshot,
   isSeparateFoodOnlyInvoiceRecord,
+  reconcileScopedStayInvoice,
   resolveInvoiceSnapshotSchedule,
   toInvoicePrintData,
   hotelToPrintHotel,
@@ -357,10 +359,13 @@ const combinedHtml = invoiceRecordToPrintHtml(
 );
 assert.ok(combinedHtml.includes('20,303.00'), 'Combined invoice must show ₹20,303.00');
 assert.ok(combinedHtml.includes('Room Charges @ 8,000.00'), 'Combined invoice must preserve nightly tariff ₹8,000.00');
-assert.ok(combinedHtml.includes('Panner') && combinedHtml.includes('Butter Naan'), 'Combined invoice must preserve POS dish names');
-const cmbPannerRow = combinedHtml.match(/Panner[\s\S]*?<\/tr>/);
+assert.ok(
+  combinedHtml.includes('Order #POS-63394') && !combinedHtml.includes('Panner') && !combinedHtml.includes('Butter Naan'),
+  'Combined invoice must show summary Order #POS-63394 + ₹360.00 WITHOUT item-wise dish rows'
+);
+const cmbFoodSummaryRow = combinedHtml.match(/Order #POS-63394[\s\S]*?<\/tr>/);
 const cmbFineRow = combinedHtml.match(/Damage Fine: Glass Broken[\s\S]*?<\/tr>/);
-assert.ok(cmbPannerRow && cmbPannerRow[0].includes('>1</td>'), 'Combined invoice Panner qty must be 1');
+assert.ok(cmbFoodSummaryRow && cmbFoodSummaryRow[0].includes('360.00'), 'Combined invoice Food summary must show ₹360.00');
 assert.ok(cmbFineRow && cmbFineRow[0].includes('>1</td>'), 'Combined invoice Damage Fine qty must be 1');
 
 // ===========================================================================
@@ -593,12 +598,9 @@ assert.equal(fullStay.bill.grandTotal, 20303, 'Stay bill grandTotal must be ₹2
 assert.equal(fullStay.bill.receipts, 20303, 'Stay bill total receipts must be ₹20,303');
 assert.equal(fullStay.bill.balance, 0, 'Stay bill balance must be ₹0');
 const stayFoodCharges = fullStay.folio.charges.filter((c) => c.kind === 'food');
-assert.equal(stayFoodCharges.length, 2, 'POS-63394 must produce 2 itemized dish charges');
-assert.equal(stayFoodCharges[0].itemName, 'Panner', 'First dish must be Panner');
-assert.equal(stayFoodCharges[0].quantity, 1, 'Panner qty must be 1');
-assert.equal(stayFoodCharges[0].rate, 180, 'Panner unit rate must be 180');
-assert.equal(stayFoodCharges[1].itemName, 'Butter Naan', 'Second dish must be Butter Naan');
-assert.equal(stayFoodCharges[1].quantity, 1, 'Butter Naan qty must be 1');
+assert.equal(stayFoodCharges.length, 1, 'POS-63394 combined stay folio must emit 1 summary Food Bill line');
+assert.ok(/Order #POS-63394/i.test(stayFoodCharges[0].description || ''), 'Combined folio summary must include Order #POS-63394');
+assert.equal(stayFoodCharges[0].amount, 360, 'Combined folio POS-63394 pre-tax amount must be 360');
 
 // Plural-field & flag-based Extra Person fallback (when legacy record stores extraPersonChargesApplied or hasExtraPerson + count/rate/nights)
 const pluralEpStay = buildStayBill({
@@ -647,12 +649,17 @@ const previewCombinedData = toInvoicePrintData({
     checkOutDate: '2026-11-30',
     nights: 2,
   },
-  bill: combinedBill,
+  bill: fullStay.bill,
 });
 const previewCombinedHtml = renderInvoiceHtml(previewCombinedData);
 assert.ok(previewCombinedHtml.includes('20,303.00'), 'Preview modal Combined HTML must show 20,303.00');
 assert.ok(previewCombinedHtml.includes('Room Charges @ 8,000.00'), 'Preview modal must preserve nightly tariff 8,000.00');
-assert.ok(previewCombinedHtml.includes('Panner') && previewCombinedHtml.includes('Butter Naan'), 'Preview modal must preserve POS dish names');
+assert.ok(
+  previewCombinedHtml.includes('Order #POS-63394') &&
+    !previewCombinedHtml.includes('Panner') &&
+    !previewCombinedHtml.includes('Butter Naan'),
+  'Preview modal Combined view must show Order #POS-63394 summary without dish breakdown'
+);
 assert.ok(previewCombinedHtml.includes('Same-Day Early Check-Out') && !previewCombinedHtml.includes('1 Day-Use'), 'Preview modal must distinguish Early Check-Out from Day-Use');
 
 const foodOnlyBill = calculateBill({
@@ -1310,4 +1317,248 @@ const finWithRefund = computeHotelFinancialSummary({
 assert.equal(r2(finWithRefund.cashAndBank.byMethod.Cash.outflow), 500, 'Explicit ₹500 Cash refund MUST appear as Cash Outflow ₹500 in financeEngine');
 assert.equal(r2(finWithRefund.cashAndBank.byMethod.Cash.net), 8651.5, 'Explicit ₹500 Cash refund MUST bring net Cash to ₹8,651.50 in financeEngine');
 
-console.log('✅ ALL REGRESSION TESTS PASSED (FIX #1–#7): Baseline ₹20,303, Reissued Sync ₹21,443.53, Historical Snapshot Immutability (10:36 PM, zero 11:00 AM leak), Undo Checkout P0 Payment Retention (all 5 txs ₹20,303 across DCS/Finance Hub/financeEngine/Opening Cash), Re-Checkout Food Isolation (₹19,925 retained, zero double-billing), & Explicit Refund Accounting!');
+// ===========================================================================
+// TEST 8: NON-GST ROOM (0%) + GST-INCLUDED POS FOOD (5%) + COMBINED BILL SUMMARY
+// (Reproduces GP-BKG-12685 / BOS-0001 ₹9,000 0% Room + POS-26472 ₹360 + ₹18 GST)
+// ===========================================================================
+const noGstRoomBooking: any = {
+  id: 'GP-BKG-12685',
+  bookingNo: '#GP-BKG-12685',
+  hotelId: 'hotel-test-1',
+  guestName: 'Rahul Sharma',
+  mobile: '9876543210',
+  roomNumber: '101',
+  roomNumbers: ['101'],
+  checkInDate: '2026-12-01',
+  checkOutDate: '2026-12-02',
+  nights: 1,
+  bookingAmount: 9000,
+  isWithoutGst: true,
+  gstRate: 0,
+  gstInvoice: false,
+  status: 'Confirmed',
+  isCheckedIn: true,
+  payments: [],
+};
+const noGstRoomCheckin: any = {
+  id: 'CK-12685',
+  bookingId: 'GP-BKG-12685',
+  bookingNo: '#GP-BKG-12685',
+  hotelId: 'hotel-test-1',
+  guestName: 'Rahul Sharma',
+  mobile: '9876543210',
+  roomNumber: '101',
+  checkInDate: '2026-12-01',
+  checkOutDate: '2026-12-02',
+  roomRate: 9000,
+  totalAmount: 9000,
+  isWithoutGst: true,
+  gstRate: 0,
+  gstInvoice: false,
+  status: 'Active',
+  payments: [],
+};
+const bosRoomAdvanceInv: any = {
+  id: 'INV-BOS-0001',
+  invoiceNumber: 'BOS-0001',
+  hotelId: 'hotel-test-1',
+  bookingId: 'GP-BKG-12685',
+  checkInId: 'CK-12685',
+  guestName: 'Rahul Sharma',
+  roomNumber: '101',
+  roomNumbers: ['101'],
+  checkInDate: '2026-12-01',
+  checkOutDate: '2026-12-02',
+  nights: 1,
+  roomCharges: 9000,
+  subtotal: 9000,
+  taxableAmount: 9000,
+  gstRate: 0,
+  gst: 0,
+  taxAmount: 0,
+  isWithoutGst: true,
+  totalAmount: 9000,
+  finalAmount: 9000,
+  paidAmount: 0,
+  invoiceScope: 'Booking + Other Services',
+};
+const taxedPosOrder: any = {
+  id: 'pos-26472',
+  hotelId: 'hotel-test-1',
+  orderNumber: 'POS-26472',
+  orderType: 'Room Service',
+  roomNumber: '101',
+  bookingId: 'GP-BKG-12685',
+  checkInId: 'CK-12685',
+  customerName: 'Rahul Sharma',
+  items: [
+    { name: 'Paneer Tikka', quantity: 1, price: 220, total: 220 },
+    { name: 'Butter Roti', quantity: 2, price: 70, total: 140 },
+  ],
+  subtotal: 360,
+  taxAmount: 18,
+  gstRate: 5,
+  isWithoutGst: false,
+  grandTotal: 378,
+  paymentMethod: 'Room Charge',
+  paymentStatus: 'Posted to Room',
+  postToRoomBill: true,
+  dateTime: '2026-12-01T12:00:00Z',
+};
+
+// 8A. Live Folio (0% Room + 5% POS Food) MUST charge ₹0 GST on Room and ₹18 (5%) GST ONLY on Food!
+const mixedStayBill = buildStayBill({
+  booking: noGstRoomBooking,
+  checkin: noGstRoomCheckin,
+  posOrders: [taxedPosOrder],
+  rooms: [{ number: '101', category: 'Deluxe', rate: 9000, baseOccupancy: 2, extraPersonCharge: 500 }],
+  settings: { ...DEFAULT_BILL_SETTINGS, roomGstRate: 5, foodGstRate: 5 },
+  gstEnabledOverride: false,
+});
+assert.equal(mixedStayBill.bill.subtotal, 9360, '8A: Combined subtotal must be ₹9,000 + ₹360 = ₹9,360');
+assert.equal(mixedStayBill.bill.taxableAmount, 360, '8A: Taxable base must be ONLY Food ₹360 (Room ₹9,000 is 0% Exempt)');
+assert.equal(mixedStayBill.bill.totalTax, 18, '8A: Food GST must remain ₹18 (NOT wiped to ₹0)');
+assert.equal(mixedStayBill.bill.grandTotal, 9378, '8A: Grand total must be ₹9,378');
+assert.equal(mixedStayBill.bill.isGstInvoice, true, '8A: Taxed food gives isGstInvoice=true');
+assert.ok(
+  mixedStayBill.bill.chargeLines.some((l) => /Order #POS-26472/i.test(l.description || '') && l.charges === 360) &&
+    !mixedStayBill.bill.chargeLines.some((l) => /Paneer Tikka|Butter Roti/i.test(l.description || '')),
+  '8A: Stay Combined Folio MUST summarize POS-26472 cleanly without item-wise dishes'
+);
+
+// 8B. Preview Modal switching to Only Other Services (forceNoGstOverride=false) vs explicit No GST creation (forceNoGstOverride=true)
+const servicesPreviewRec = reconcileScopedStayInvoice({
+  folio: mixedStayBill.folio,
+  scope: 'Only Other Services',
+  withGst: false,
+  settings: { ...DEFAULT_BILL_SETTINGS, roomGstRate: 5, foodGstRate: 5 },
+  existingInvoicesForStay: [bosRoomAdvanceInv],
+  forceNoGstOverride: false,
+});
+assert.equal(servicesPreviewRec.bill.totalTax, 18, '8B: Previewing Services Only on 0% Room stay must preserve POS-26472 ₹18 GST');
+assert.equal(servicesPreviewRec.bill.grandTotal, 378, '8B: Previewing Services Only grand total must be ₹378');
+
+const servicesForcedNoGstRec = reconcileScopedStayInvoice({
+  folio: mixedStayBill.folio,
+  scope: 'Only Other Services',
+  withGst: false,
+  settings: { ...DEFAULT_BILL_SETTINGS, roomGstRate: 5, foodGstRate: 5 },
+  existingInvoicesForStay: [bosRoomAdvanceInv],
+  forceNoGstOverride: true,
+});
+assert.equal(servicesForcedNoGstRec.bill.totalTax, 0, '8B: Explicitly generating Non-GST Services invoice must set tax to ₹0');
+assert.equal(servicesForcedNoGstRec.bill.grandTotal, 360, '8B: Explicitly generating Non-GST Services invoice must set total to ₹360');
+
+// 8C. Separate Food Bill HTML from BOS-0001 (0% Room) MUST show item-wise dishes AND ₹18 (5%) Food GST = ₹378!
+const separateFoodFromBosHtml = invoiceRecordToPrintHtml(
+  bosRoomAdvanceInv,
+  sampleHotel as any,
+  noGstRoomCheckin,
+  noGstRoomBooking,
+  'food_only',
+  [taxedPosOrder]
+);
+assert.ok(
+  separateFoodFromBosHtml.includes('Paneer Tikka') && separateFoodFromBosHtml.includes('Butter Roti'),
+  '8C: Separate Food Bill MUST show full item-wise dish rows'
+);
+assert.ok(
+  separateFoodFromBosHtml.includes('18.00') && separateFoodFromBosHtml.includes('378.00'),
+  '8C: Separate Food Bill MUST include ₹18 GST and ₹378 grand total even when Room is 0% Non-GST'
+);
+
+// 8D. Merged Combined Bill (BOS-0001 0% Room + GST-0001-F 5% Food, AND Live Room + -F fallback)
+const separateFoodInvF: any = {
+  id: 'INV-GST-0001-F',
+  invoiceNumber: 'GST-0001-F',
+  hotelId: 'hotel-test-1',
+  bookingId: 'GP-BKG-12685',
+  checkInId: 'CK-12685',
+  guestName: 'Rahul Sharma',
+  roomNumber: '101',
+  roomNumbers: ['101'],
+  checkInDate: '2026-12-01',
+  checkOutDate: '2026-12-02',
+  nights: 1,
+  roomCharges: 0,
+  foodCharges: 360,
+  subtotal: 360,
+  taxableAmount: 360,
+  gstRate: 5,
+  gst: 18,
+  cgst: 9,
+  sgst: 9,
+  taxAmount: 18,
+  isWithoutGst: false,
+  totalAmount: 378,
+  finalAmount: 378,
+  paidAmount: 378,
+  invoiceScope: 'food_only',
+  rawInvoiceScope: 'food_only',
+  ledgerLines: [
+    { type: 'charge', kind: 'food', description: 'Paneer Tikka (1 × ₹220.00) [Order #POS-26472]', charges: 220, receipts: 0, itemName: 'Paneer Tikka', qty: 1, unitRate: 220, orderNo: 'POS-26472' },
+    { type: 'charge', kind: 'food', description: 'Butter Roti (2 × ₹70.00) [Order #POS-26472]', charges: 140, receipts: 0, itemName: 'Butter Roti', qty: 2, unitRate: 70, orderNo: 'POS-26472' },
+  ],
+  paymentHistory: [{ id: 'p-f1', amount: 378, paymentMethod: 'UPI', date: '2026-12-01', notes: 'Food Bill Settlement' }],
+};
+const mergedSplitRes = buildMergedCombinedInvoice({
+  roomInv: bosRoomAdvanceInv,
+  foodInv: separateFoodInvF,
+  settings: { ...DEFAULT_BILL_SETTINGS, roomGstRate: 5, foodGstRate: 5, roomRateIncludesGst: false },
+  booking: noGstRoomBooking,
+  checkin: noGstRoomCheckin,
+  hotelId: 'hotel-test-1',
+});
+assert.equal(mergedSplitRes.invoice.invoiceNumber, 'BOS-0001 + GST-0001-F', '8D: Merged invoice number combines Room + Food');
+assert.equal(mergedSplitRes.bill.subtotal, 9360, '8D: Combined subtotal must be ₹9,360');
+assert.equal(mergedSplitRes.bill.totalTax, 18, '8D: Combined tax must be ₹18 (0% on Room + 5% on Food)');
+assert.equal(mergedSplitRes.bill.grandTotal, 9378, '8D: Combined grand total must be ₹9,378');
+assert.equal(mergedSplitRes.bill.receipts, 378, '8D: Combined paid must preserve ₹378 Food payment');
+assert.equal(mergedSplitRes.bill.balance, 9000, '8D: Combined due must be ₹9,000');
+const mergedCombinedHtml = invoiceRecordToPrintHtml(
+  mergedSplitRes.invoice as any,
+  sampleHotel as any,
+  noGstRoomCheckin,
+  noGstRoomBooking,
+  'all',
+  [taxedPosOrder]
+);
+assert.ok(
+  mergedCombinedHtml.includes('GST-0001-F') &&
+    mergedCombinedHtml.includes('Order #POS-26472') &&
+    mergedCombinedHtml.includes('360.00') &&
+    mergedCombinedHtml.includes('9,000.00') &&
+    mergedCombinedHtml.includes('9,378.00') &&
+    !mergedCombinedHtml.includes('Paneer Tikka') &&
+    !mergedCombinedHtml.includes('Butter Roti'),
+  '8D: Combined Bill MUST include Room ₹9,000 + Food Bill #GST-0001-F / Order #POS-26472 ₹360 WITHOUT item-wise dish rows'
+);
+
+// Live Room Folio fallback (when -F exists without a saved Room invoice yet)
+const liveRoomFallbackRes = buildMergedCombinedInvoice({
+  roomInv: null,
+  foodInv: separateFoodInvF,
+  folio: mixedStayBill.folio,
+  settings: { ...DEFAULT_BILL_SETTINGS, roomGstRate: 5, foodGstRate: 5, roomRateIncludesGst: false },
+  booking: noGstRoomBooking,
+  checkin: noGstRoomCheckin,
+  hotelId: 'hotel-test-1',
+});
+assert.equal(liveRoomFallbackRes.bill.subtotal, 9360, '8D fallback: Live Room + -F Combined subtotal must equal ₹9,360');
+assert.equal(liveRoomFallbackRes.bill.totalTax, 18, '8D fallback: Live Room + -F Combined tax must equal ₹18');
+assert.equal(liveRoomFallbackRes.bill.grandTotal, 9378, '8D fallback: Live Room + -F Combined grand total must equal ₹9,378');
+
+// 8E. NC (No Charge / Complimentary Stay): roomRate=0 & isNc=true MUST stay ₹0 without falling back to catalog room tariff!
+const ncStayRes = buildStayBill({
+  booking: { ...noGstRoomBooking, id: 'GP-BKG-NC-1', bookingAmount: 0, roomSubtotal: 0, isNc: true, isWithoutGst: true, gstRate: 0 },
+  checkin: { ...noGstRoomCheckin, id: 'CK-NC-1', bookingId: 'GP-BKG-NC-1', roomRate: 0, totalAmount: 0, isNc: true, isWithoutGst: true, gstRate: 0 },
+  posOrders: [],
+  rooms: [{ number: '101', category: 'Deluxe', rate: 9000, baseOccupancy: 2, extraPersonCharge: 500 }],
+  settings: { ...DEFAULT_BILL_SETTINGS, roomGstRate: 5, foodGstRate: 5 },
+  gstEnabledOverride: false,
+});
+assert.equal(ncStayRes.bill.subtotal, 0, '8E: NC Complimentary stay subtotal MUST stay ₹0 (no catalog fallback)');
+assert.equal(ncStayRes.bill.totalTax, 0, '8E: NC Complimentary stay GST MUST stay ₹0');
+assert.equal(ncStayRes.bill.grandTotal, 0, '8E: NC Complimentary stay grandTotal MUST stay ₹0');
+
+console.log('✅ ALL REGRESSION TESTS PASSED (FIX #1–#8): Baseline ₹20,303, Reissued Sync ₹21,443.53, Historical Snapshot Immutability (10:36 PM, zero 11:00 AM leak), Undo Checkout P0 Payment Retention (all 5 txs ₹20,303 across DCS/Finance Hub/financeEngine/Opening Cash), Re-Checkout Food Isolation (₹19,925 retained, zero double-billing), Explicit Refund Accounting, & 0% Room + 5% Food GST + Clean Summary Combined Bill + NC Stay ₹0!');

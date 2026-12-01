@@ -489,9 +489,68 @@ export const FOOD_LINE_REGEX =
 export function isGenericFoodSummaryLine(desc?: string | null): boolean {
   const d = String(desc || '').trim();
   if (!d) return true;
-  return /^(food\s*bill\s*[—–-]|food\s*&\s*(beverage|restaurant)|restaurant\s*&\s*food|pos\s*room\s*charge|restaurant\s*order\s*#|room\s*service(\s*charges?)?$|f&b(\s*charges?)?$)/i.test(
+  return /^(food\s*bill(?:\s*\([^)]+\)|\s*#[A-Za-z0-9/_-]+)?(?:\s*[—–-]|$)|food\s*&\s*(beverage|restaurant)|restaurant\s*&\s*food|pos\s*room\s*charge|restaurant\s*order\s*#|room\s*service(\s*charges?)?$|f&b(\s*charges?)?$)/i.test(
     d
   );
+}
+
+/**
+ * Collapses itemized food dish rows in Combined invoices (`all`) into one summary line per order
+ * (`Food Bill — Order #POS-...` + amount) while preserving all non-food rows and exact totals.
+ */
+export function summarizeCombinedFoodLedgerLines(
+  lines: BillLedgerLine[],
+  fallbackRoomNo = ''
+): { lines: BillLedgerLine[]; changed: boolean } {
+  const isFoodCharge = (l: BillLedgerLine) =>
+    l.type === 'charge' && (l.kind === 'food' || FOOD_LINE_REGEX.test(l.description || ''));
+  const foodChargeLines = lines.filter(isFoodCharge);
+  const hasDetailedDishes = foodChargeLines.some((l) => !isGenericFoodSummaryLine(l.description));
+  if (foodChargeLines.length === 0 || !hasDetailedDishes) {
+    return { lines, changed: false };
+  }
+  const firstFoodIdx = lines.findIndex(isFoodCharge);
+  const nonFoodLines = lines.filter((l) => !isFoodCharge(l));
+  const groupedByOrder = new Map<
+    string,
+    { orderNo: string; amount: number; dateLabel?: string; roomNumber?: string; explicitSummary?: string }
+  >();
+  foodChargeLines.forEach((l) => {
+    const descStr = String(l.description || '');
+    const mOrd = descStr.match(/(?:Order\s*#?\s*|#\s*)(POS-[\w-]+|ORD-[\w-]+|KOT-[\w-]+)/i);
+    const ordKey = String(l.orderNo || mOrd?.[1] || 'FOOD').trim() || 'FOOD';
+    const prev = groupedByOrder.get(ordKey) || {
+      orderNo: ordKey,
+      amount: 0,
+      dateLabel: l.dateLabel,
+      roomNumber: l.roomNumber || fallbackRoomNo,
+    };
+    prev.amount = r2(prev.amount + (Number(l.charges) || 0));
+    if (isGenericFoodSummaryLine(descStr) && !prev.explicitSummary) {
+      prev.explicitSummary = descStr;
+    }
+    groupedByOrder.set(ordKey, prev);
+  });
+  const summarizedFoodRows: BillLedgerLine[] = Array.from(groupedByOrder.values())
+    .filter((g) => g.amount > 0)
+    .map((g) => ({
+      type: 'charge' as const,
+      kind: 'food' as const,
+      dateLabel: g.dateLabel,
+      roomNumber: g.roomNumber || fallbackRoomNo,
+      description:
+        g.explicitSummary ||
+        (g.orderNo !== 'FOOD' ? `Food Bill — Order #${g.orderNo}` : 'Restaurant & Food Charges'),
+      sac: '996331',
+      charges: g.amount,
+      receipts: 0,
+      ...(g.orderNo !== 'FOOD' ? { orderNo: g.orderNo } : {}),
+    }));
+  const insertAt = firstFoodIdx >= 0 ? Math.min(firstFoodIdx, nonFoodLines.length) : nonFoodLines.length;
+  return {
+    lines: [...nonFoodLines.slice(0, insertAt), ...summarizedFoodRows, ...nonFoodLines.slice(insertAt)],
+    changed: true,
+  };
 }
 
 export interface DetailedFoodItemLine {
@@ -503,6 +562,8 @@ export interface DetailedFoodItemLine {
   rate: number;
   amount: number;
   description: string;
+  isWithoutGst?: boolean;
+  gstRate?: number;
 }
 
 const splitRoomList = (raw: unknown): string[] =>
@@ -651,6 +712,19 @@ export function extractDetailedFoodLinesForStay(params: {
         ? Math.max(0, r2(poGross - poTax))
         : Math.max(0, r2(rawItemsSum - orderDisc));
 
+    const poExplicitNoGst =
+      po.isWithoutGst === true ||
+      (po.gstRate !== undefined && Number(po.gstRate) <= 0 && poTax <= 0);
+    const poExplicitGstRate = poExplicitNoGst
+      ? 0
+      : Number(po.gstRate ?? po.taxRate) > 0
+      ? Number(po.gstRate ?? po.taxRate)
+      : poTax > 0 && targetOrderPreTax > 0
+      ? r2((poTax / targetOrderPreTax) * 100)
+      : po.isWithoutGst === false
+      ? 5
+      : undefined;
+
     if (items.length > 0) {
       const needsProportionalScale =
         rawItemsSum > 0 &&
@@ -692,6 +766,8 @@ export function extractDetailedFoodLinesForStay(params: {
           rate: displayRate,
           amount: netAmt,
           description: `${itemName} (${qty} × ₹${displayRate.toFixed(2)}) [Order #${orderNo}]`,
+          ...(po.isWithoutGst !== undefined || poTax > 0 ? { isWithoutGst: poExplicitNoGst } : {}),
+          ...(poExplicitGstRate !== undefined ? { gstRate: poExplicitGstRate } : {}),
         });
       });
 
@@ -829,9 +905,16 @@ export function invoiceRecordToPrintHtml(
   const rawInvScopeLower = String(
     (invoice as any).rawInvoiceScope || (invoice as any).invoiceScope || ''
   ).toLowerCase();
+  const isExplicitCombinedRec = Boolean(
+    rawInvScopeLower === 'all' ||
+      rawInvScopeLower === 'booking + other services' ||
+      String(invoice.invoiceNumber || '').includes(' + ') ||
+      Number(invoice.roomCharges || 0) > 0
+  );
   const isAlreadyStandaloneFoodInv = Boolean(
     !(invoice as any).isCreditNote &&
       !String(invoice.invoiceNumber || '').toUpperCase().startsWith('CN/') &&
+      !isExplicitCombinedRec &&
       (rawInvScopeLower === 'food_only' ||
         String(invoice.invoiceNumber || '').toUpperCase().endsWith('-F') ||
         (Number(invoice.roomCharges || 0) <= 0 &&
@@ -856,10 +939,11 @@ export function invoiceRecordToPrintHtml(
     );
     const rawScopeLower = String((invoice as any).invoiceScope || '').toLowerCase();
     const isStandaloneFoodInvoice =
-      rawScopeLower === 'food_only' ||
-      rawScopeLower === 'only other services' ||
-      String(invoice.invoiceNumber || '').toUpperCase().endsWith('-F') ||
-      (Number(invoice.roomCharges || 0) <= 0 && Number(invoice.foodCharges || 0) > 0);
+      !isExplicitCombinedRec &&
+      (rawScopeLower === 'food_only' ||
+        rawScopeLower === 'only other services' ||
+        String(invoice.invoiceNumber || '').toUpperCase().endsWith('-F') ||
+        (Number(invoice.roomCharges || 0) <= 0 && Number(invoice.foodCharges || 0) > 0));
     const hasSavedDetailedFoodLines =
       (isStandaloneFoodInvoice || Boolean((invoice as any).revisedAt)) &&
       existingFoodLines.length > 0 &&
@@ -890,18 +974,48 @@ export function invoiceRecordToPrintHtml(
       : existingFoodLines;
 
     const foodTaxable = r2(foodLines.reduce((acc, l) => acc + (Number(l.charges) || 0), 0));
-    const isFoodNoGst =
-      invoice.isWithoutGst === true ||
-      (invoice.gstRate !== undefined && Number(invoice.gstRate) <= 0);
+    const taxedDetailedItem = detailedFoodItems.find(
+      (it) => it.isWithoutGst === false && Number(it.gstRate || 0) > 0
+    );
+    const hasMixedFoodTaxRow =
+      !isStandaloneFoodInvoice &&
+      Array.isArray(bill.taxRows) &&
+      bill.taxRows.some((r) => Number(r?.rate || 0) > 0 && Number(r?.tax || 0) > 0);
+    const isFoodNoGst = isStandaloneFoodInvoice
+      ? invoice.isWithoutGst === true ||
+        (invoice.gstRate !== undefined &&
+          Number(invoice.gstRate) <= 0 &&
+          Math.abs(Number(invoice.taxAmount ?? invoice.gst ?? 0)) <= 0)
+      : (invoice.isWithoutGst === true || (invoice.gstRate !== undefined && Number(invoice.gstRate) <= 0)) &&
+        !taxedDetailedItem &&
+        !hasMixedFoodTaxRow;
     const foodGstPct = isFoodNoGst
       ? 0
       : Number(
           (isStandaloneFoodInvoice && Number(invoice.gstRate) > 0 ? invoice.gstRate : undefined) ??
+            taxedDetailedItem?.gstRate ??
             hotelSettings?.foodGstRate ??
             hotelSettings?.defaultGstRate ??
             5
         ) || 5;
-    const foodTax = foodGstPct > 0 ? r2((foodTaxable * foodGstPct) / 100) : 0;
+    const hasMixedOrderGst =
+      !isStandaloneFoodInvoice &&
+      detailedFoodItems.some((it) => it.isWithoutGst === false && Number(it.gstRate || 0) > 0) &&
+      detailedFoodItems.some((it) => it.isWithoutGst === true);
+    const foodTax =
+      foodGstPct <= 0
+        ? 0
+        : hasMixedOrderGst
+        ? r2(
+            foodLines.reduce((acc, l) => {
+              const matched =
+                detailedFoodItems.find((d) => d.orderNo === l.orderNo && d.itemName === l.itemName) ||
+                detailedFoodItems.find((d) => d.orderNo === l.orderNo);
+              const lineRate = matched?.isWithoutGst === true ? 0 : matched?.gstRate ?? foodGstPct;
+              return acc + ((Number(l.charges) || 0) * lineRate) / 100;
+            }, 0)
+          )
+        : r2((foodTaxable * foodGstPct) / 100);
     const foodCgst = r2(foodTax / 2);
     const foodSgst = r2(foodTax - foodCgst);
     const foodGrandTotal = r2(foodTaxable + foodTax);
@@ -1061,6 +1175,21 @@ export function invoiceRecordToPrintHtml(
           : [],
     };
     docTitle = roomGstPct > 0 ? 'ROOM TARIFF TAX INVOICE' : 'ROOM TARIFF BILL OF SUPPLY';
+  } else if (
+    effectiveFilterKind === 'all' &&
+    !isAlreadyStandaloneFoodInv &&
+    !(invoice as any).isCreditNote &&
+    !String(invoice.invoiceNumber || '').toUpperCase().startsWith('CN/')
+  ) {
+    // Combined Bill strictly shows Food summary (Food Bill / Order # + Amount) without individual dish itemization
+    const summarized = summarizeCombinedFoodLedgerLines(bill.lines, fallbackRoomNo);
+    if (summarized.changed) {
+      bill = {
+        ...bill,
+        lines: summarized.lines,
+        chargeLines: summarized.lines.filter((l) => l.type === 'charge'),
+      };
+    }
   }
   const nights = Number(invoice.nights) || stayNights(invoice.checkInDate, invoice.checkOutDate);
   const roomType = String(

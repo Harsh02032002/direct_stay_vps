@@ -54,6 +54,8 @@ export interface BillCharge {
   sourceKey?: string;
   /** True when a KOT / food order was explicitly marked "Exclude GST" at KOT printing time. */
   gstExempt?: boolean;
+  /** Explicit per-charge GST rate override (e.g. a POS Food Order marked "Include GST" on a Non-GST Room stay). */
+  explicitGstRate?: number;
 }
 
 export interface BillPayment {
@@ -321,7 +323,16 @@ export function calculateBill(input: BillInput): BillResult {
   // 1. Pre-tax value per charge
   type Priced = BillCharge & { preTax: number; gstRate: number };
   const priced: Priced[] = charges.map((c) => {
-    const rate = c.gstExempt ? 0 : gstRateFor(c.kind, gstEnabled, s);
+    const hasExplicitRate =
+      c.explicitGstRate !== undefined &&
+      c.explicitGstRate !== null &&
+      Number.isFinite(Number(c.explicitGstRate)) &&
+      Number(c.explicitGstRate) >= 0;
+    const rate = c.gstExempt
+      ? 0
+      : hasExplicitRate
+      ? Number(c.explicitGstRate)
+      : gstRateFor(c.kind, gstEnabled, s);
     const amt = r2(c.amount);
     const inclusive = s.roomRateIncludesGst && ROOM_KINDS.includes(c.kind) && rate > 0;
     const preTax = inclusive ? r2(amt / (1 + rate / 100)) : amt;
@@ -388,7 +399,7 @@ export function calculateBill(input: BillInput): BillResult {
 
   const netSubtotal = r2(subtotal - discount);
   const taxableAmount =
-    gstEnabled && taxRows.length > 0
+    taxRows.length > 0
       ? r2(taxRows.reduce((x, t) => x + t.taxable, 0))
       : gstEnabled
       ? 0
@@ -498,8 +509,8 @@ export function calculateBill(input: BillInput): BillResult {
     balance,
     refundDue,
     paymentStatus,
-    isGstInvoice: gstEnabled && totalTax > 0,
-    headlineGstRate: gstEnabled ? roomRate : 0,
+    isGstInvoice: totalTax > 0,
+    headlineGstRate: gstEnabled ? roomRate : (taxRows[0]?.rate || 0),
     amountInWords: amountToIndianWords(grandTotal),
     legacy: {
       roomCharges: sumKind('room'),

@@ -21,7 +21,7 @@ import {
   normalizeBillSettings,
   r2,
 } from '../utils/billCalculator';
-import { buildInvoiceRecord, buildStayBill, isActiveInvoice, isSeparateFoodOnlyInvoiceRecord, resolveConsistentInvoiceTotals, resolveInvoiceSnapshotSchedule, resolveStayDurationInfo } from '../utils/stayBilling';
+import { buildInvoiceRecord, buildMergedCombinedInvoice, buildStayBill, isActiveInvoice, isSeparateFoodOnlyInvoiceRecord, resolveConsistentInvoiceTotals, resolveInvoiceSnapshotSchedule, resolveStayDurationInfo } from '../utils/stayBilling';
 import InvoiceConditionsModal from './InvoiceConditionsModal';
 import { 
   FileText, Plus, Search, Mail, Phone, Printer, Download, Landmark, 
@@ -45,6 +45,77 @@ interface InvoiceViewProps {
   onUpdateRooms: (rooms: Room[]) => void;
   onUpdateBookings: (bookings: Booking[]) => void;
   onAddAuditLog: (action: string, details: string) => void;
+}
+
+function resolveSplitInvoicePrintTargets(params: {
+  targetInv: Invoice;
+  invoices: Invoice[];
+  matchedCheckin: GuestCheckIn | null;
+  matchedBooking: Booking | null;
+  rooms: Room[];
+  posOrders?: any[];
+  hotelSettings?: HotelSettings;
+}) {
+  const { targetInv, invoices, matchedCheckin, matchedBooking, rooms, posOrders, hotelSettings } = params;
+  const isFoodOnlyInv = (other: Invoice) =>
+    String((other as any).invoiceScope || '').toLowerCase() === 'food_only' ||
+    String(other.invoiceNumber || '').toUpperCase().endsWith('-F') ||
+    (isSeparateFoodOnlyInvoiceRecord(other as any) && Number(other.roomCharges || 0) <= 0);
+
+  const sameStayActive = invoices.filter(
+    (other) =>
+      !other.isSuperseded &&
+      !(other as any).isCreditNote &&
+      (other.bookingId === targetInv.bookingId ||
+        (targetInv.checkInId && other.checkInId === targetInv.checkInId))
+  );
+  const companionFoodInv = sameStayActive.find(isFoodOnlyInv) || targetInv;
+  const matchedRoomInv =
+    sameStayActive.find(
+      (other) =>
+        !isFoodOnlyInv(other) &&
+        (String((other as any).invoiceScope || '').toLowerCase() === 'room_only' ||
+          Number(other.roomCharges || 0) > 0 ||
+          Number(other.subtotal || 0) > 0)
+    ) || null;
+  const companionRoomInv = matchedRoomInv || targetInv;
+
+  const printCombinedHtml = () => {
+    const hasDistinctFood = sameStayActive.find(isFoodOnlyInv) || null;
+    if (hasDistinctFood && (matchedRoomInv || matchedBooking || matchedCheckin) && (!matchedRoomInv || matchedRoomInv.id !== hasDistinctFood.id)) {
+      const billSettings = normalizeBillSettings(undefined, hotelSettings);
+      const roomNoGst = Boolean(
+        (matchedCheckin as any)?.isWithoutGst === true ||
+          ((matchedCheckin as any)?.gstRate !== undefined && Number((matchedCheckin as any).gstRate) <= 0) ||
+          (matchedCheckin as any)?.gstInvoice === false ||
+          (matchedBooking as any)?.isWithoutGst === true ||
+          (matchedBooking as any)?.gstInvoice === false
+      );
+      const liveFolio = matchedRoomInv
+        ? null
+        : buildStayBill({
+            booking: matchedBooking as any,
+            checkin: matchedCheckin as any,
+            rooms,
+            posOrders,
+            settings: billSettings,
+            gstEnabledOverride: roomNoGst ? false : undefined,
+          }).folio;
+      const merged = buildMergedCombinedInvoice({
+        roomInv: matchedRoomInv,
+        foodInv: hasDistinctFood,
+        folio: liveFolio,
+        settings: { ...billSettings, roomRateIncludesGst: false },
+        booking: matchedBooking as any,
+        checkin: matchedCheckin as any,
+        hotelId: (hotelSettings as any)?.id || targetInv.hotelId,
+      });
+      return invoiceRecordToPrintHtml(merged.invoice as any, hotelSettings, matchedCheckin, matchedBooking, 'all', posOrders);
+    }
+    return invoiceRecordToPrintHtml(targetInv, hotelSettings, matchedCheckin, matchedBooking, 'all', posOrders);
+  };
+
+  return { companionRoomInv, companionFoodInv, printCombinedHtml };
 }
 
 export default function InvoiceView({
@@ -2173,26 +2244,15 @@ export default function InvoiceView({
                                 </button>
                               );
                             }
-                            const companionRoomInv =
-                              invoices.find(
-                                other =>
-                                  other.id !== inv.id &&
-                                  !other.isSuperseded &&
-                                  !(other as any).isCreditNote &&
-                                  (other.bookingId === inv.bookingId || other.checkInId === inv.checkInId) &&
-                                  (String((other as any).invoiceScope || '').toLowerCase() === 'room_only' ||
-                                    Number(other.roomCharges || 0) > 0)
-                              ) || inv;
-                            const companionFoodInv =
-                              invoices.find(
-                                other =>
-                                  other.id !== inv.id &&
-                                  !other.isSuperseded &&
-                                  !(other as any).isCreditNote &&
-                                  (other.bookingId === inv.bookingId || other.checkInId === inv.checkInId) &&
-                                  (String((other as any).invoiceScope || '').toLowerCase() === 'food_only' ||
-                                    String(other.invoiceNumber || '').toUpperCase().endsWith('-F'))
-                              ) || inv;
+                            const { companionRoomInv, companionFoodInv, printCombinedHtml } = resolveSplitInvoicePrintTargets({
+                              targetInv: inv,
+                              invoices,
+                              matchedCheckin,
+                              matchedBooking,
+                              rooms,
+                              posOrders,
+                              hotelSettings,
+                            });
                             return (
                               <>
                                 <button
@@ -2227,10 +2287,7 @@ export default function InvoiceView({
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    openPrintWindow(
-                                      invoiceRecordToPrintHtml(inv, hotelSettings, matchedCheckin, matchedBooking, 'all', posOrders),
-                                      true
-                                    );
+                                    openPrintWindow(printCombinedHtml(), true);
                                   }}
                                   className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-[#8B691E] border border-[#C49A3A]/70 rounded-lg text-[11px] font-bold whitespace-nowrap cursor-pointer inline-flex items-center gap-1"
                                   title="Print Combined Room + Food Invoice"
@@ -2627,26 +2684,16 @@ export default function InvoiceView({
                         String((selectedInvoice as any).invoiceScope || '').toLowerCase() === 'food_only')
                   );
                   if (!isCheckoutSplitSettled) return null;
-                  const selCompanionRoom =
-                    invoices.find(
-                      other =>
-                        other.id !== selectedInvoice.id &&
-                        !other.isSuperseded &&
-                        !(other as any).isCreditNote &&
-                        (other.bookingId === selectedInvoice.bookingId || other.checkInId === selectedInvoice.checkInId) &&
-                        (String((other as any).invoiceScope || '').toLowerCase() === 'room_only' ||
-                          Number(other.roomCharges || 0) > 0)
-                    ) || selectedInvoice;
-                  const selCompanionFood =
-                    invoices.find(
-                      other =>
-                        other.id !== selectedInvoice.id &&
-                        !other.isSuperseded &&
-                        !(other as any).isCreditNote &&
-                        (other.bookingId === selectedInvoice.bookingId || other.checkInId === selectedInvoice.checkInId) &&
-                        (String((other as any).invoiceScope || '').toLowerCase() === 'food_only' ||
-                          String(other.invoiceNumber || '').toUpperCase().endsWith('-F'))
-                    ) || selectedInvoice;
+                  const { companionRoomInv: selCompanionRoom, companionFoodInv: selCompanionFood, printCombinedHtml: printSelCombinedHtml } =
+                    resolveSplitInvoicePrintTargets({
+                      targetInv: selectedInvoice,
+                      invoices,
+                      matchedCheckin: selCheckin,
+                      matchedBooking: selBooking,
+                      rooms,
+                      posOrders,
+                      hotelSettings,
+                    });
                   return (
                     <div className="grid grid-cols-3 gap-2">
                       <button
@@ -2678,10 +2725,7 @@ export default function InvoiceView({
                       <button
                         type="button"
                         onClick={() => {
-                          openPrintWindow(
-                            invoiceRecordToPrintHtml(selectedInvoice, hotelSettings, selCheckin, selBooking, 'all', posOrders),
-                            true
-                          );
+                          openPrintWindow(printSelCombinedHtml(), true);
                         }}
                         className="p-2 bg-[#17120F] hover:bg-[#2A211B] text-[#E0BD6B] rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 shadow-sm transition-colors cursor-pointer"
                         title="Print Combined Room + Food Invoice"

@@ -2931,6 +2931,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       settings: billSettings,
       existingInvoicesForStay: existingForStay,
       confirmedRefundAmount,
+      forceNoGstOverride: true,
     });
 
     if (reconciled.scopedCharges.length === 0) {

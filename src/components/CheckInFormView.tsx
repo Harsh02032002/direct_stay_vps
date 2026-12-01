@@ -1627,6 +1627,7 @@ export default function CheckInFormView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [useConfiguredPay, isHybridCheckInPay, paymentMethod, hotelPayModes, editingCheckIn]);
 
+  const [isNcStay, setIsNcStay] = useState<boolean>(() => Boolean((initialEditCheckIn as any)?.isNc === true));
   const roomChargesTotal = roomRate * stayNights;
   const extraBedTotal = singleExtraCalc.extraBedTotal;
 
@@ -1655,13 +1656,22 @@ export default function CheckInFormView({
   const effectiveTotalOccupants = checkInMode === 'single' ? totalOccupants : groupTotalGuests;
   const effectiveBaseOccupancy = checkInMode === 'single' ? baseOccupancy : Math.max(2, groupBaseOccupancy);
   const effectiveExtraGuestsCount = checkInMode === 'single' ? extraGuestsCount : groupExtraGuestsCount;
-  const effectiveExtraPersonChargesTotal = applyExtraPersonCharge
-    ? checkInMode === 'single'
-      ? extraPersonChargesTotal
-      : groupExtraPersonChargesTotal
-    : 0;
-  const effectiveRoomChargesTotal = checkInMode === 'single' ? roomChargesTotal : groupRoomChargesTotal;
-  const effectiveExtraBedTotal = checkInMode === 'single' ? extraBedTotal : groupExtraBedChargesTotal;
+  const effectiveExtraPersonChargesTotal =
+    !isNcStay && applyExtraPersonCharge
+      ? checkInMode === 'single'
+        ? extraPersonChargesTotal
+        : groupExtraPersonChargesTotal
+      : 0;
+  const effectiveRoomChargesTotal = isNcStay
+    ? 0
+    : checkInMode === 'single'
+    ? roomChargesTotal
+    : groupRoomChargesTotal;
+  const effectiveExtraBedTotal = isNcStay
+    ? 0
+    : checkInMode === 'single'
+    ? extraBedTotal
+    : groupExtraBedChargesTotal;
 
   // Auto-apply Extra Person Charge when occupants exceed Room base occupancy
   useEffect(() => {
@@ -1744,18 +1754,57 @@ export default function CheckInFormView({
   const effectiveEarlyCheckInCharge = ((earlyCheckInInfo.isEarly || hasSavedEarlyCheckIn) && applyEarlyCheckInCharge)
     ? (earlyCheckInCustomRate !== '' ? Math.max(0, Number(earlyCheckInCustomRate)) : earlyCheckInInfo.chargeAmount)
     : 0;
-  const earlyCheckInCharge = effectiveEarlyCheckInCharge;
+  const earlyCheckInCharge = isNcStay ? 0 : effectiveEarlyCheckInCharge;
 
   const billSettings = normalizeBillSettings(hotelSettings);
   const configuredDefaultGst =
     hotelSettings?.isGstEnabled === false ? 0 : billSettings.roomGstRate;
-  const [gstPercent, setGstPercent] = useState<number>(configuredDefaultGst);
+
+  const resolveInitialGstState = (): { pct: number; mode: GstOptionMode } => {
+    if (initialEditCheckIn) {
+      const initInv = (invoices || []).find(
+        inv =>
+          isActiveInvoice(inv) &&
+          !inv.isSeparateInvoice &&
+          !isSeparateFoodOnlyInvoiceRecord(inv) &&
+          (inv.bookingId === initialEditCheckIn.id || inv.checkInId === initialEditCheckIn.id)
+      );
+      if (initInv) {
+        const invNoGst =
+          initInv.isWithoutGst === true ||
+          (initInv.gstRate !== undefined && Number(initInv.gstRate) <= 0) ||
+          (initInv.gstRate === undefined && Number(initInv.gst || 0) <= 0);
+        if (invNoGst) return { pct: 0, mode: 'non_gst' };
+        return {
+          pct: Number(initInv.gstRate) || configuredDefaultGst || 5,
+          mode: (initInv as any).roomRateIncludesGst ? 'including_gst' : 'gst_extra',
+        };
+      }
+      if (
+        initialEditCheckIn.isWithoutGst === true ||
+        (initialEditCheckIn.gstRate !== undefined && Number(initialEditCheckIn.gstRate) <= 0)
+      ) {
+        return { pct: 0, mode: 'non_gst' };
+      }
+      if (initialEditCheckIn.roomRateIncludesGst) {
+        return {
+          pct: configuredDefaultGst > 0 ? configuredDefaultGst : Number(initialEditCheckIn.gstRate) || 5,
+          mode: 'including_gst',
+        };
+      }
+      return {
+        pct: configuredDefaultGst > 0 ? configuredDefaultGst : Number(initialEditCheckIn.gstRate) || 5,
+        mode: 'gst_extra',
+      };
+    }
+    if (hotelSettings?.isGstEnabled === false) return { pct: 0, mode: 'non_gst' };
+    if (hotelSettings?.roomRateIncludesGst) return { pct: configuredDefaultGst, mode: 'including_gst' };
+    return { pct: configuredDefaultGst, mode: 'gst_extra' };
+  };
+
   type GstOptionMode = 'non_gst' | 'gst_extra' | 'including_gst';
-  const [checkInGstMode, setCheckInGstMode] = useState<GstOptionMode>(() => {
-    if (hotelSettings?.isGstEnabled === false) return 'non_gst';
-    if (hotelSettings?.roomRateIncludesGst) return 'including_gst';
-    return 'gst_extra';
-  });
+  const [gstPercent, setGstPercent] = useState<number>(() => resolveInitialGstState().pct);
+  const [checkInGstMode, setCheckInGstMode] = useState<GstOptionMode>(() => resolveInitialGstState().mode);
 
   // Collect existing folio charges already attached to this booking/stay (POS Room Service orders, chargeable water, laundry, booking otherServices) — strictly deduplicated by sourceKey
   const existingStayFolioCharges: BillCharge[] = React.useMemo(() => {
@@ -1807,14 +1856,16 @@ export default function CheckInFormView({
       existingStayFolioCharges.reduce((sum, ch) => sum + (Number(ch.amount) || 0), 0) * 100
     ) / 100;
 
-  const activeNetSubtotal = (checkInMode === 'single'
-    ? (roomChargesTotal + extraPersonChargesTotal + extraBedTotal + otherCharges + servicesTotal + customAddonTotal + existingStayFolioSubtotal)
-    : (groupRoomChargesTotal + groupExtraPersonChargesTotal + groupExtraBedChargesTotal + otherCharges + servicesTotal + customAddonTotal + existingStayFolioSubtotal)) + earlyCheckInCharge;
+  const activeNetSubtotal = isNcStay
+    ? 0
+    : (checkInMode === 'single'
+        ? roomChargesTotal + extraPersonChargesTotal + extraBedTotal + otherCharges + servicesTotal + customAddonTotal + existingStayFolioSubtotal
+        : groupRoomChargesTotal + groupExtraPersonChargesTotal + groupExtraBedChargesTotal + otherCharges + servicesTotal + customAddonTotal + existingStayFolioSubtotal) + earlyCheckInCharge;
 
   const netSubtotal = activeNetSubtotal;
 
   useEffect(() => {
-    if (!selectedBooking && !editingCheckIn) {
+    if (!selectedBooking && !editingCheckIn && !initialEditCheckIn) {
       if (hotelSettings?.isGstEnabled === false) {
         setGstPercent(0);
         setCheckInGstMode('non_gst');
@@ -1826,7 +1877,7 @@ export default function CheckInFormView({
         setCheckInGstMode('gst_extra');
       }
     }
-  }, [hotelSettings?.isGstEnabled, hotelSettings?.defaultGstRate, hotelSettings?.roomRateIncludesGst, selectedBooking, editingCheckIn]);
+  }, [hotelSettings?.isGstEnabled, hotelSettings?.defaultGstRate, hotelSettings?.roomRateIncludesGst, selectedBooking, editingCheckIn, initialEditCheckIn]);
 
   // Pick up quick walk-in draft from QuickAddBookingModal if navigated here
   useEffect(() => {
@@ -1886,9 +1937,45 @@ export default function CheckInFormView({
     : undefined;
   const isCheckInGstLockedByExistingInvoice = Boolean(editingCheckIn && existingStayPrimaryInvoice);
 
+  // Keep locked GST mode strictly synchronized with the stay's primary invoice or saved check-in
+  // (immune to React StrictMode double-effect mounts and background prop refreshes)
+  useEffect(() => {
+    if (!editingCheckIn) return;
+    if (existingStayPrimaryInvoice) {
+      const lockedNoGst =
+        existingStayPrimaryInvoice.isWithoutGst === true ||
+        (existingStayPrimaryInvoice.gstRate !== undefined && Number(existingStayPrimaryInvoice.gstRate) <= 0) ||
+        (existingStayPrimaryInvoice.gstRate === undefined && Number(existingStayPrimaryInvoice.gst || 0) <= 0);
+      const lockedPct = lockedNoGst
+        ? 0
+        : Number(existingStayPrimaryInvoice.gstRate) || configuredDefaultGst || 5;
+      const lockedMode: GstOptionMode = lockedNoGst
+        ? 'non_gst'
+        : (existingStayPrimaryInvoice as any).roomRateIncludesGst
+        ? 'including_gst'
+        : 'gst_extra';
+      setGstPercent(lockedPct);
+      setCheckInGstMode(lockedMode);
+    } else if (
+      (editingCheckIn as any).isWithoutGst === true ||
+      ((editingCheckIn as any).gstRate !== undefined && Number((editingCheckIn as any).gstRate) <= 0) ||
+      (editingCheckIn as any).gstInvoice === false
+    ) {
+      setGstPercent(0);
+      setCheckInGstMode('non_gst');
+    } else if ((editingCheckIn as any).roomRateIncludesGst) {
+      setGstPercent(configuredDefaultGst > 0 ? configuredDefaultGst : Number((editingCheckIn as any).gstRate) || 5);
+      setCheckInGstMode('including_gst');
+    } else {
+      setGstPercent(configuredDefaultGst > 0 ? configuredDefaultGst : Number((editingCheckIn as any).gstRate) || 5);
+      setCheckInGstMode('gst_extra');
+    }
+  }, [editingCheckIn?.id, (editingCheckIn as any)?.isWithoutGst, (editingCheckIn as any)?.gstRate, (editingCheckIn as any)?.roomRateIncludesGst, (editingCheckIn as any)?.gstInvoice, existingStayPrimaryInvoice?.id, existingStayPrimaryInvoice?.isWithoutGst, existingStayPrimaryInvoice?.gstRate, configuredDefaultGst]);
+
   // Live Billing Preview via single calculateBill() engine
-  const liveCheckInCharges: BillCharge[] =
-    checkInMode === 'single'
+  const liveCheckInCharges: BillCharge[] = isNcStay
+    ? []
+    : checkInMode === 'single'
       ? [
           ...(roomChargesTotal > 0
             ? [
@@ -2103,31 +2190,37 @@ export default function CheckInFormView({
     : [];
   const hybridCheckInReceivedSum =
     Math.round(activeCheckInSplits.reduce((s, r) => s + (Number(r.amount) || 0), 0) * 100) / 100;
-  const effectiveDeskReceivedNow = isHybridCheckInPay ? hybridCheckInReceivedSum : Math.max(0, Number(paidAmount) || 0);
+  const effectiveDeskReceivedNow = isNcStay
+    ? 0
+    : isHybridCheckInPay
+    ? hybridCheckInReceivedSum
+    : Math.max(0, Number(paidAmount) || 0);
 
   const liveCheckInBill = calculateBill({
     charges: liveCheckInCharges,
-    payments: [
-      ...(advanceAmount > 0
-        ? [{ id: 'ci-adv', amount: advanceAmount, method: selectedBooking?.paymentMethod || paymentMethod }]
-        : []),
-      ...(isHybridCheckInPay
-        ? activeCheckInSplits.map((sp, i) => ({
-            id: `ci-sp-${i}`,
-            amount: Number(sp.amount) || 0,
-            method: sp.method,
-          }))
-        : effectiveDeskReceivedNow > 0
-        ? [{ id: 'ci-paid', amount: effectiveDeskReceivedNow, method: paymentMethod }]
-        : []),
-    ],
-    discount: totalEffectiveDiscount,
-    gstEnabled: checkInGstMode !== 'non_gst' && gstPercent > 0,
+    payments: isNcStay
+      ? []
+      : [
+          ...(advanceAmount > 0
+            ? [{ id: 'ci-adv', amount: advanceAmount, method: selectedBooking?.paymentMethod || paymentMethod }]
+            : []),
+          ...(isHybridCheckInPay
+            ? activeCheckInSplits.map((sp, i) => ({
+                id: `ci-sp-${i}`,
+                amount: Number(sp.amount) || 0,
+                method: sp.method,
+              }))
+            : effectiveDeskReceivedNow > 0
+            ? [{ id: 'ci-paid', amount: effectiveDeskReceivedNow, method: paymentMethod }]
+            : []),
+        ],
+    discount: isNcStay ? 0 : totalEffectiveDiscount,
+    gstEnabled: !isNcStay && checkInGstMode !== 'non_gst' && gstPercent > 0,
     settings: {
       ...billSettings,
-      roomGstRate: checkInGstMode === 'non_gst' ? 0 : gstPercent,
-      foodGstRate: checkInGstMode === 'non_gst' ? 0 : billSettings.foodGstRate,
-      roomRateIncludesGst: checkInGstMode === 'including_gst',
+      roomGstRate: isNcStay || checkInGstMode === 'non_gst' ? 0 : gstPercent,
+      foodGstRate: isNcStay || checkInGstMode === 'non_gst' ? 0 : billSettings.foodGstRate,
+      roomRateIncludesGst: !isNcStay && checkInGstMode === 'including_gst',
     },
   });
 
@@ -2871,7 +2964,7 @@ export default function CheckInFormView({
         (existingStayInv.gstRate === undefined && Number(existingStayInv.gst || 0) <= 0);
       setGstPercent(lockedNoGst ? 0 : Number(existingStayInv.gstRate) || configuredDefaultGst || 5);
       setCheckInGstMode(lockedNoGst ? 'non_gst' : (existingStayInv as any).roomRateIncludesGst ? 'including_gst' : 'gst_extra');
-    } else if (c.isWithoutGst === true || (c.gstRate !== undefined && Number(c.gstRate) <= 0)) {
+    } else if (c.isWithoutGst === true || (c.gstRate !== undefined && Number(c.gstRate) <= 0) || (c as any).gstInvoice === false) {
       setGstPercent(0);
       setCheckInGstMode('non_gst');
     } else if (c.roomRateIncludesGst) {
@@ -2881,7 +2974,8 @@ export default function CheckInFormView({
       setGstPercent(configuredDefaultGst > 0 ? configuredDefaultGst : Number(c.gstRate) || 5);
       setCheckInGstMode('gst_extra');
     }
-    setHasExtraBed(Boolean(c.hasExtraBed));
+    setHasExtraBed(!((c as any).isNc === true) && Boolean(c.hasExtraBed));
+    setIsNcStay(Boolean((c as any).isNc === true));
     setExtraBedCount(Math.max(1, Number(c.extraBedCount) || 1));
     setExtraBedRate(c.extraBedRate !== undefined ? Number(c.extraBedRate) : 500);
     setExtraBedNightsOverride(c.extraBedNights ? Number(c.extraBedNights) : '');
@@ -2969,6 +3063,7 @@ export default function CheckInFormView({
   const handleCancelEditCheckIn = () => {
     setEditingCheckIn(null);
     setIsViewOnly(false);
+    setIsNcStay(false);
     setLoadedExtraChargeIds([]);
     setLoadedPaymentIds([]);
     setLoadedSinglePaymentMeta(null);
@@ -3273,11 +3368,11 @@ export default function CheckInFormView({
       }
     }
 
-    if (isHybridCheckInPay && effectiveDeskReceivedNow > 0 && activeCheckInSplits.length < 2) {
+    if (!isNcStay && isHybridCheckInPay && effectiveDeskReceivedNow > 0 && activeCheckInSplits.length < 2) {
       showToast('Hybrid payment requires at least two payment methods with amounts greater than ₹0.', 'error');
       return;
     }
-    if (advanceAmount + effectiveDeskReceivedNow > finalAmount + 0.5) {
+    if (!isNcStay && advanceAmount + effectiveDeskReceivedNow > finalAmount + 0.5) {
       showToast('Total received payment cannot exceed the final payable amount.', 'error');
       return;
     }
@@ -3325,9 +3420,9 @@ export default function CheckInFormView({
         .join(', ');
 
       const payDateLocal = paymentDate || getTodayDateStr();
-      const totalCollectedNow = Math.round((advanceAmount + effectiveDeskReceivedNow) * 100) / 100;
+      const totalCollectedNow = isNcStay ? 0 : Math.round((advanceAmount + effectiveDeskReceivedNow) * 100) / 100;
       const reservationPayments: any[] = [];
-      if (isHybridCheckInPay && activeCheckInSplits.length > 0) {
+      if (!isNcStay && isHybridCheckInPay && activeCheckInSplits.length > 0) {
         activeCheckInSplits.forEach((sp, idx) => {
           const amt = Number(sp.amount) || 0;
           if (amt <= 0) return;
@@ -3369,14 +3464,14 @@ export default function CheckInFormView({
             roomNumber: gr.roomNumber,
             category: gr.category as any,
             roomType: gr.category,
-            rate: gr.rate,
-            originalRate: gr.originalRate || gr.rate,
+            rate: isNcStay ? 0 : gr.rate,
+            originalRate: isNcStay ? 0 : (gr.originalRate || gr.rate),
             guestsCount: (Number(gr.adults) || 1) + (Number(gr.children) || 0),
             guestName: gr.assignedGuestName || guestName.trim(),
             guestMobile: gr.assignedGuestMobile || mobile.trim(),
-            hasExtraBed: gr.hasExtraBed,
-            extraBedCount: gr.hasExtraBed ? gr.extraBedCount : 0,
-            extraBedRate: gr.hasExtraBed ? gr.extraBedRate : 0,
+            hasExtraBed: isNcStay ? false : gr.hasExtraBed,
+            extraBedCount: isNcStay ? 0 : (gr.hasExtraBed ? gr.extraBedCount : 0),
+            extraBedRate: isNcStay ? 0 : (gr.hasExtraBed ? gr.extraBedRate : 0),
           }))
         : allocatedRoomNumbers[0]
         ? [
@@ -3384,26 +3479,29 @@ export default function CheckInFormView({
               roomNumber: allocatedRoomNumbers[0],
               category: (roomType || 'Standard') as any,
               roomType: roomType || 'Standard',
-              rate: roomRate,
-              originalRate: standardRate,
+              rate: isNcStay ? 0 : roomRate,
+              originalRate: isNcStay ? 0 : standardRate,
               guestsCount: (Number(adults) || 1) + (Number(children) || 0) + secondaryGuests.length,
               guestName: guestName.trim(),
               guestMobile: mobile.trim(),
-              hasExtraBed,
-              extraBedCount: hasExtraBed ? extraBedCount : 0,
-              extraBedRate: hasExtraBed ? extraBedRate : 0,
+              hasExtraBed: isNcStay ? false : hasExtraBed,
+              extraBedCount: isNcStay ? 0 : (hasExtraBed ? extraBedCount : 0),
+              extraBedRate: isNcStay ? 0 : (hasExtraBed ? extraBedRate : 0),
             },
           ]
         : undefined;
 
-      const bookedServicesPayload = tickedServices.map(s => ({
-        serviceId: String(s.id),
-        serviceName: String(s.serviceName || 'Hotel Service'),
-        amount: serviceLineTotalOf(s),
-        isChargeable: serviceLineTotalOf(s) > 0,
-      }));
+      const bookedServicesPayload = isNcStay
+        ? []
+        : tickedServices.map(s => ({
+            serviceId: String(s.id),
+            serviceName: String(s.serviceName || 'Hotel Service'),
+            amount: serviceLineTotalOf(s),
+            isChargeable: serviceLineTotalOf(s) > 0,
+          }));
 
       const notesPieces = [
+        isNcStay ? 'NC (No Charge / Complimentary Stay)' : '',
         bookingCategory === 'corporate' ? `Corporate Booking${companyName ? `: ${companyName}` : ''}` : '',
         bookingCategory === 'event' ? `Event / Banquet${eventVenueName ? `: ${eventVenueName}` : ''}` : '',
         specialRequestTags.length > 0 ? `Preferences: ${specialRequestTags.join(', ')}` : '',
@@ -3460,18 +3558,21 @@ export default function CheckInFormView({
         isCompleted: false,
         roomSubtotal: effectiveRoomChargesTotal,
         bookingAmount: effectiveRoomChargesTotal,
-        discount: totalEffectiveDiscount,
+        discount: isNcStay ? 0 : totalEffectiveDiscount,
         advanceAmount: totalCollectedNow,
         amountPaid: totalCollectedNow,
-        dueAmount: Math.max(0, Math.round((finalAmount - totalCollectedNow) * 100) / 100),
+        dueAmount: isNcStay ? 0 : Math.max(0, Math.round((finalAmount - totalCollectedNow) * 100) / 100),
         totalAmount: finalAmount,
-        gstRate: checkInGstMode === 'non_gst' ? 0 : gstPercent,
-        isWithoutGst: checkInGstMode === 'non_gst',
-        gstInvoice: checkInGstMode !== 'non_gst',
-        roomRateIncludesGst: checkInGstMode === 'including_gst',
-        paymentMethod: resolvedMethodLabel as any,
+        gstRate: isNcStay || checkInGstMode === 'non_gst' ? 0 : gstPercent,
+        isWithoutGst: isNcStay || checkInGstMode === 'non_gst',
+        gstInvoice: !isNcStay && checkInGstMode !== 'non_gst',
+        roomRateIncludesGst: !isNcStay && checkInGstMode === 'including_gst',
+        ...(isNcStay ? { isNc: true } : { isNc: false }),
+        paymentMethod: (isNcStay ? 'Cash' : resolvedMethodLabel) as any,
         paymentStatus:
-          totalCollectedNow >= finalAmount && finalAmount > 0
+          isNcStay
+            ? 'Paid'
+            : totalCollectedNow >= finalAmount && finalAmount > 0
             ? 'Paid'
             : totalCollectedNow > 0
             ? 'Partially Paid'
@@ -3553,6 +3654,7 @@ export default function CheckInFormView({
 
       if (targetStatus === 'Confirmed') {
         setSelectedBooking(null);
+        setIsNcStay(false);
       }
     } finally {
       setIsSubmittingAction(false);
@@ -3617,17 +3719,17 @@ export default function CheckInFormView({
     }
 
     // Validate Hybrid / Split Payment if enabled
-    if (isHybridCheckInPay && effectiveDeskReceivedNow > 0 && activeCheckInSplits.length < 2) {
+    if (!isNcStay && isHybridCheckInPay && effectiveDeskReceivedNow > 0 && activeCheckInSplits.length < 2) {
       showToast('Hybrid payment requires at least two payment methods with amounts greater than ₹0.', 'error');
       setWizardStep(4);
       return;
     }
-    if (advanceAmount + effectiveDeskReceivedNow > finalAmount + 0.5) {
+    if (!isNcStay && advanceAmount + effectiveDeskReceivedNow > finalAmount + 0.5) {
       showToast('Total received payment cannot exceed the final payable settlement amount.', 'error');
       setWizardStep(4);
       return;
     }
-    if (settlementEnabled && !settlementReason.trim()) {
+    if (!isNcStay && settlementEnabled && !settlementReason.trim()) {
       showToast('Please enter Manager Approval / Reason for the negotiated settlement adjustment.', 'warning');
       setWizardStep(4);
       return;
@@ -3916,33 +4018,33 @@ export default function CheckInFormView({
           {
             roomNumber: selectedRoomNumber,
             category: roomType as any,
-            rate: roomRate,
-            originalRate: roomRate,
-            discountAmountOfRoom: (discountEnabled || manualDiscount > 0) ? totalEffectiveDiscount : 0,
+            rate: isNcStay ? 0 : roomRate,
+            originalRate: isNcStay ? 0 : roomRate,
+            discountAmountOfRoom: isNcStay ? 0 : ((discountEnabled || manualDiscount > 0) ? totalEffectiveDiscount : 0),
             guestsCount: totalOccupants,
-            extraGuestsCount,
-            extraPersonChargeApplied: extraPersonChargesTotal,
+            extraGuestsCount: isNcStay ? 0 : extraGuestsCount,
+            extraPersonChargeApplied: effectiveExtraPersonChargesTotal,
             totalRoomAmount: finalAmount,
-            hasExtraBed,
-            extraBedCount,
-            extraBedRate,
-            extraBedTotal
+            hasExtraBed: !isNcStay && hasExtraBed,
+            extraBedCount: isNcStay ? 0 : extraBedCount,
+            extraBedRate: isNcStay ? 0 : extraBedRate,
+            extraBedTotal: effectiveExtraBedTotal
           }
         ]
       : groupRooms.map(gr => ({
           roomNumber: gr.roomNumber,
           category: gr.category as any,
-          rate: gr.rate,
-          originalRate: gr.rate,
+          rate: isNcStay ? 0 : gr.rate,
+          originalRate: isNcStay ? 0 : gr.rate,
           discountAmountOfRoom: 0,
           guestsCount: gr.adults + gr.children,
-          extraGuestsCount: Math.max(0, (gr.adults + gr.children) - 2),
+          extraGuestsCount: isNcStay ? 0 : Math.max(0, (gr.adults + gr.children) - 2),
           extraPersonChargeApplied: 0,
-          totalRoomAmount: (gr.rate + (gr.hasExtraBed ? gr.extraBedCount * gr.extraBedRate : 0)) * stayNights,
-          hasExtraBed: gr.hasExtraBed,
-          extraBedCount: gr.extraBedCount,
-          extraBedRate: gr.extraBedRate,
-          extraBedTotal: gr.hasExtraBed ? gr.extraBedCount * gr.extraBedRate * stayNights : 0,
+          totalRoomAmount: isNcStay ? 0 : ((gr.rate + (gr.hasExtraBed ? gr.extraBedCount * gr.extraBedRate : 0)) * stayNights),
+          hasExtraBed: !isNcStay && gr.hasExtraBed,
+          extraBedCount: isNcStay ? 0 : gr.extraBedCount,
+          extraBedRate: isNcStay ? 0 : gr.extraBedRate,
+          extraBedTotal: isNcStay ? 0 : (gr.hasExtraBed ? gr.extraBedCount * gr.extraBedRate * stayNights : 0),
           guestName: gr.assignedGuestName || guestName,
           guestMobile: gr.assignedGuestMobile || mobile
         }));
@@ -4151,10 +4253,12 @@ export default function CheckInFormView({
       idProofFileName: idProofFileName || undefined,
       idProofFileData: idProofFileData || undefined,
       depositBalance: editingCheckIn ? editingCheckIn.depositBalance : 0,
-      payments: initialPayments,
-      extraCharges: [...preservedExtraCharges, ...stayServiceExtraCharges],
+      payments: isNcStay ? [] : initialPayments,
+      extraCharges: isNcStay ? [] : [...preservedExtraCharges, ...stayServiceExtraCharges],
       allocatedServices:
-        preservedAllocatedServices.length + stayServiceAllocations.length > 0
+        isNcStay
+          ? undefined
+          : preservedAllocatedServices.length + stayServiceAllocations.length > 0
           ? [...preservedAllocatedServices, ...stayServiceAllocations]
           : undefined,
       checkInDate,
@@ -4165,40 +4269,45 @@ export default function CheckInFormView({
       isBackDated: checkInDate < getTodayDateStr() || (checkInDate === getTodayDateStr() && to24hTime(arrivalTime, getIstNowParts().hhmm) < getIstNowParts().hhmm),
       actualLoggedAt: new Date().toISOString(),
       stayHours: checkInDate === checkOutDate ? (Number(stayHours) || computedStayHours || 3) : undefined,
-      isEarlyCheckIn: earlyCheckInInfo.isEarly || (hasSavedEarlyCheckIn && applyEarlyCheckInCharge),
-      earlyCheckInHours: earlyCheckInInfo.earlyHours || editingCheckIn?.earlyCheckInHours || 0,
-      earlyCheckInCharge: earlyCheckInCharge,
+      isEarlyCheckIn: !isNcStay && (earlyCheckInInfo.isEarly || (hasSavedEarlyCheckIn && applyEarlyCheckInCharge)),
+      earlyCheckInHours: isNcStay ? 0 : (earlyCheckInInfo.earlyHours || editingCheckIn?.earlyCheckInHours || 0),
+      earlyCheckInCharge: isNcStay ? 0 : earlyCheckInCharge,
       numGuests: checkInMode === 'single' ? Math.max(totalOccupants, 1 + finalSecondaryGuests.length) : groupTotalGuests,
       roomNumber: checkInMode === 'group' ? groupRooms.map(gr => gr.roomNumber).join(', ') : primaryRoom,
-      roomRate: checkInMode === 'single' ? roomRate : (groupRoomChargesPerNight / (groupRooms.length || 1)),
+      roomRate: isNcStay ? 0 : (checkInMode === 'single' ? roomRate : (groupRoomChargesPerNight / (groupRooms.length || 1))),
       originalRate:
-        checkInMode === 'single'
+        isNcStay
+          ? 0
+          : checkInMode === 'single'
           ? roomRate
           : groupRooms.reduce((s, gr) => s + (Number(gr.rate) || 0), 0) /
             Math.max(1, groupRooms.length),
-      discount: (discountEnabled || manualDiscount > 0 || settlementEnabled) ? totalEffectiveDiscount : 0,
-      discountAmount: (discountEnabled || manualDiscount > 0 || settlementEnabled) ? totalEffectiveDiscount : 0,
-      overrideReason: settlementEnabled
+      discount: isNcStay ? 0 : ((discountEnabled || manualDiscount > 0 || settlementEnabled) ? totalEffectiveDiscount : 0),
+      discountAmount: isNcStay ? 0 : ((discountEnabled || manualDiscount > 0 || settlementEnabled) ? totalEffectiveDiscount : 0),
+      overrideReason: isNcStay
+        ? (editingCheckIn?.overrideReason || 'NC (No Charge / Complimentary Stay)')
+        : settlementEnabled
         ? settlementReason.trim()
         : discountEnabled && discountReason.trim()
         ? discountReason.trim()
         : editingCheckIn?.overrideReason,
       extraPersonChargeApplied: effectiveExtraPersonChargesTotal,
       extraPersonChargesApplied: effectiveExtraPersonChargesTotal,
-      hasExtraPerson: Boolean(applyExtraPersonCharge),
-      extraPersonCount: applyExtraPersonCharge ? Math.max(1, Number(extraPersonQty) || 1) : 0,
-      extraPersonRate: applyExtraPersonCharge ? effectiveExtraPaxRate : 0,
-      extraPersonNights: applyExtraPersonCharge ? effectiveExtraPaxNights : 0,
+      hasExtraPerson: !isNcStay && Boolean(applyExtraPersonCharge),
+      extraPersonCount: !isNcStay && applyExtraPersonCharge ? Math.max(1, Number(extraPersonQty) || 1) : 0,
+      extraPersonRate: !isNcStay && applyExtraPersonCharge ? effectiveExtraPaxRate : 0,
+      extraPersonNights: !isNcStay && applyExtraPersonCharge ? effectiveExtraPaxNights : 0,
       roomSubtotal: effectiveRoomChargesTotal,
       totalAmount: finalAmount,
-      gstRate: checkInGstMode === 'non_gst' ? 0 : gstPercent,
-      gstAmount: gstTax,
-      isWithoutGst: checkInGstMode === 'non_gst',
-      roomRateIncludesGst: checkInGstMode === 'including_gst',
-      advanceAmount: advanceAmount,
-      cashAmountPaid: cashDeskNow,
-      onlineAmountPaid: onlineDeskNow,
-      pendingAmount: effectivePendingBalance,
+      gstRate: isNcStay || checkInGstMode === 'non_gst' ? 0 : gstPercent,
+      gstAmount: isNcStay ? 0 : gstTax,
+      isWithoutGst: isNcStay || checkInGstMode === 'non_gst',
+      roomRateIncludesGst: !isNcStay && checkInGstMode === 'including_gst',
+      ...(isNcStay ? { isNc: true } : { isNc: false }),
+      advanceAmount: isNcStay ? 0 : advanceAmount,
+      cashAmountPaid: isNcStay ? 0 : cashDeskNow,
+      onlineAmountPaid: isNcStay ? 0 : onlineDeskNow,
+      pendingAmount: isNcStay ? 0 : effectivePendingBalance,
       dateTime: editingCheckIn?.dateTime || autoNowIso,
       secondaryGuests: finalSecondaryGuests,
       bookedRooms: finalBookedRooms,
@@ -4225,11 +4334,11 @@ export default function CheckInFormView({
         checkInMode === 'group' || bookingCategory === 'event'
           ? (groupName.trim() || (bookingCategory === 'event' ? 'Event / Banquet Block' : `${guestName} Group`))
           : undefined,
-      // Extra Bed Details (explicitly zeroed when unchecked so previous values never linger)
-      hasExtraBed: checkInMode === 'single' ? Boolean(hasExtraBed) : groupRooms.some(g => g.hasExtraBed),
-      extraBedCount: checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedQty : 0,
-      extraBedRate: checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedRate : 0,
-      extraBedNights: checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedNights : 0,
+      // Extra Bed Details (explicitly zeroed when unchecked or NC so previous values never linger)
+      hasExtraBed: !isNcStay && (checkInMode === 'single' ? Boolean(hasExtraBed) : groupRooms.some(g => g.hasExtraBed)),
+      extraBedCount: !isNcStay && checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedQty : 0,
+      extraBedRate: !isNcStay && checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedRate : 0,
+      extraBedNights: !isNcStay && checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedNights : 0,
       extraBedTotal: effectiveExtraBedTotal,
       // C-Form Details
       cFormData: cFormDataObj,
@@ -4313,36 +4422,39 @@ export default function CheckInFormView({
               } as any),
               roomSubtotal: effectiveRoomChargesTotal,
               bookingAmount: effectiveRoomChargesTotal,
-              hasExtraBed: checkInMode === 'single' ? Boolean(hasExtraBed) : groupRooms.some(g => g.hasExtraBed),
-              extraBedCount: checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedQty : 0,
-              extraBedRate: checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedRate : 0,
-              extraBedNights: checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedNights : 0,
+              hasExtraBed: !isNcStay && (checkInMode === 'single' ? Boolean(hasExtraBed) : groupRooms.some(g => g.hasExtraBed)),
+              extraBedCount: !isNcStay && checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedQty : 0,
+              extraBedRate: !isNcStay && checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedRate : 0,
+              extraBedNights: !isNcStay && checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedNights : 0,
               extraBedTotal: effectiveExtraBedTotal,
-              hasExtraPerson: Boolean(applyExtraPersonCharge),
-              extraPersonCount: applyExtraPersonCharge ? Math.max(1, Number(extraPersonQty) || 1) : 0,
-              extraPersonRate: applyExtraPersonCharge ? effectiveExtraPaxRate : 0,
-              extraPersonNights: applyExtraPersonCharge ? effectiveExtraPaxNights : 0,
+              hasExtraPerson: !isNcStay && Boolean(applyExtraPersonCharge),
+              extraPersonCount: !isNcStay && applyExtraPersonCharge ? Math.max(1, Number(extraPersonQty) || 1) : 0,
+              extraPersonRate: !isNcStay && applyExtraPersonCharge ? effectiveExtraPaxRate : 0,
+              extraPersonNights: !isNcStay && applyExtraPersonCharge ? effectiveExtraPaxNights : 0,
               extraPersonChargeApplied: effectiveExtraPersonChargesTotal,
               earlyCheckInCharge: earlyCheckInCharge,
-              gstRate: checkInGstMode === 'non_gst' ? 0 : gstPercent,
-              gstAmount: gstTax,
-              isWithoutGst: checkInGstMode === 'non_gst',
-              gstInvoice: checkInGstMode !== 'non_gst',
-              roomRateIncludesGst: checkInGstMode === 'including_gst',
+              gstRate: isNcStay || checkInGstMode === 'non_gst' ? 0 : gstPercent,
+              gstAmount: isNcStay ? 0 : gstTax,
+              isWithoutGst: isNcStay || checkInGstMode === 'non_gst',
+              gstInvoice: !isNcStay && checkInGstMode !== 'non_gst',
+              roomRateIncludesGst: !isNcStay && checkInGstMode === 'including_gst',
+              ...(isNcStay ? { isNc: true } : { isNc: false }),
               // Preserve existing reservation advance payment record without overwriting or double-charging
-              advanceAmount: Number(b.advanceAmount) > 0 ? Number(b.advanceAmount) : advanceAmount,
+              advanceAmount: isNcStay ? 0 : (Number(b.advanceAmount) > 0 ? Number(b.advanceAmount) : advanceAmount),
               paymentMethod: b.paymentMethod || paymentMethod,
-              payments: initialPayments.map((p, idx) => ({
-                id: p.id || `pay-ci-${b.id}-${idx + 1}`,
-                bookingId: b.id,
-                amount: Number(p.amount) || 0,
-                paymentMethod: p.paymentMethod,
-                paymentType: p.paymentType,
-                date: (p as any).date || getTodayDateStr(),
-                notes: p.notes,
-              })),
+              payments: isNcStay
+                ? []
+                : initialPayments.map((p, idx) => ({
+                    id: p.id || `pay-ci-${b.id}-${idx + 1}`,
+                    bookingId: b.id,
+                    amount: Number(p.amount) || 0,
+                    paymentMethod: p.paymentMethod,
+                    paymentType: p.paymentType,
+                    date: (p as any).date || getTodayDateStr(),
+                    notes: p.notes,
+                  })),
               paymentStatus: (
-                effectivePendingBalance <= 0
+                isNcStay || effectivePendingBalance <= 0
                   ? 'Fully Paid'
                   : advanceAmount + effectiveDeskReceivedNow > 0
                   ? 'Partially Paid'
@@ -4403,37 +4515,40 @@ export default function CheckInFormView({
         bookingDate: walkInBookingDate || getTodayDateStr(),
         roomSubtotal: effectiveRoomChargesTotal,
         bookingAmount: effectiveRoomChargesTotal,
-        hasExtraBed: checkInMode === 'single' ? Boolean(hasExtraBed) : groupRooms.some(g => g.hasExtraBed),
-        extraBedCount: checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedQty : 0,
-        extraBedRate: checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedRate : 0,
-        extraBedNights: checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedNights : 0,
+        hasExtraBed: !isNcStay && (checkInMode === 'single' ? Boolean(hasExtraBed) : groupRooms.some(g => g.hasExtraBed)),
+        extraBedCount: !isNcStay && checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedQty : 0,
+        extraBedRate: !isNcStay && checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedRate : 0,
+        extraBedNights: !isNcStay && checkInMode === 'single' && hasExtraBed ? singleExtraCalc.extraBedNights : 0,
         extraBedTotal: effectiveExtraBedTotal,
-        hasExtraPerson: Boolean(applyExtraPersonCharge),
-        extraPersonCount: applyExtraPersonCharge ? Math.max(1, Number(extraPersonQty) || 1) : 0,
-        extraPersonRate: applyExtraPersonCharge ? effectiveExtraPaxRate : 0,
-        extraPersonNights: applyExtraPersonCharge ? effectiveExtraPaxNights : 0,
+        hasExtraPerson: !isNcStay && Boolean(applyExtraPersonCharge),
+        extraPersonCount: !isNcStay && applyExtraPersonCharge ? Math.max(1, Number(extraPersonQty) || 1) : 0,
+        extraPersonRate: !isNcStay && applyExtraPersonCharge ? effectiveExtraPaxRate : 0,
+        extraPersonNights: !isNcStay && applyExtraPersonCharge ? effectiveExtraPaxNights : 0,
         extraPersonChargeApplied: effectiveExtraPersonChargesTotal,
         earlyCheckInCharge: earlyCheckInCharge,
-        gstRate: checkInGstMode === 'non_gst' ? 0 : gstPercent,
-        gstAmount: gstTax,
-        isWithoutGst: checkInGstMode === 'non_gst',
-        gstInvoice: checkInGstMode !== 'non_gst',
-        roomRateIncludesGst: checkInGstMode === 'including_gst',
-        advanceAmount: advanceAmount + effectiveDeskReceivedNow,
-        paymentMethod: (isHybridCheckInPay && activeCheckInSplits.length > 0 ? activeCheckInSplits[0].method : paymentMethod) as PaymentMethod,
-        payments: initialPayments.map((p, idx) => ({
-          id: p.id || `pay-wi-${newCheckIn.id}-${idx + 1}`,
-          bookingId: newCheckIn.id,
-          amount: Number(p.amount) || 0,
-          paymentMethod: p.paymentMethod,
-          paymentType: p.paymentType,
-          date: (p as any).date || getTodayDateStr(),
-          notes: p.notes,
-        })),
+        gstRate: isNcStay || checkInGstMode === 'non_gst' ? 0 : gstPercent,
+        gstAmount: isNcStay ? 0 : gstTax,
+        isWithoutGst: isNcStay || checkInGstMode === 'non_gst',
+        gstInvoice: !isNcStay && checkInGstMode !== 'non_gst',
+        roomRateIncludesGst: !isNcStay && checkInGstMode === 'including_gst',
+        ...(isNcStay ? { isNc: true } : { isNc: false }),
+        advanceAmount: isNcStay ? 0 : (advanceAmount + effectiveDeskReceivedNow),
+        paymentMethod: (isNcStay ? 'Cash' : (isHybridCheckInPay && activeCheckInSplits.length > 0 ? activeCheckInSplits[0].method : paymentMethod)) as PaymentMethod,
+        payments: isNcStay
+          ? []
+          : initialPayments.map((p, idx) => ({
+              id: p.id || `pay-wi-${newCheckIn.id}-${idx + 1}`,
+              bookingId: newCheckIn.id,
+              amount: Number(p.amount) || 0,
+              paymentMethod: p.paymentMethod,
+              paymentType: p.paymentType,
+              date: (p as any).date || getTodayDateStr(),
+              notes: p.notes,
+            })),
         bookingSource: resolvedWalkInSource,
         status: 'Confirmed',
         paymentStatus:
-          effectivePendingBalance <= 0
+          isNcStay || effectivePendingBalance <= 0
             ? 'Fully Paid'
             : advanceAmount + effectiveDeskReceivedNow > 0
             ? 'Partially Paid'
@@ -4523,7 +4638,7 @@ export default function CheckInFormView({
           existingPrimaryInvForStay.invoiceStatus === 'Finalized')
     );
 
-    if (evalResult.invoice && onUpdateInvoices && (!existingPrimaryIsFinalized || mustCreateSeparateInvAtCheckIn)) {
+    if (!isNcStay && evalResult.invoice && onUpdateInvoices && (!existingPrimaryIsFinalized || mustCreateSeparateInvAtCheckIn)) {
       const invToSave: Invoice = {
         ...evalResult.invoice,
         hotelId: activeHotelId,
@@ -4703,6 +4818,7 @@ export default function CheckInFormView({
     activeSessionCategoryRef.current = '';
     setEditingCheckIn(null);
     setIsViewOnly(false);
+    setIsNcStay(false);
     setLoadedExtraChargeIds([]);
     setLoadedPaymentIds([]);
     setLoadedSinglePaymentMeta(null);
@@ -10988,23 +11104,87 @@ export default function CheckInFormView({
                     <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
                       {/* LEFT HALF: PRICE BREAKDOWN + DISCOUNT + SETTLEMENT + COMMUNICATION */}
                       <div className="space-y-3.5">
+                        {/* NC (No Charge / Complimentary Stay — ₹0) */}
+                        <div className={`p-3 rounded-xl border transition-all flex items-center justify-between gap-3 ${
+                          isNcStay
+                            ? 'bg-emerald-50 border-emerald-400 shadow-xs'
+                            : 'bg-white border-[#DCE3EC] hover:border-[#C49A3A]/60'
+                        }`}>
+                          <div>
+                            <div className="text-xs font-bold text-[#263449] flex items-center gap-2">
+                              <span>NC (No Charge / Complimentary Stay)</span>
+                              {isNcStay && (
+                                <span className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-mono font-bold uppercase">
+                                  NC ACTIVE • ₹0
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-slate-500">
+                              {isNcStay
+                                ? 'All tariff, extra charges & GST set to ₹0 — check-in completes without any payment.'
+                                : 'Press for complimentary / house-use stay to make total amount ₹0 and check in directly.'}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={isViewOnly || isCheckInGstLockedByExistingInvoice}
+                            onClick={() => {
+                              const next = !isNcStay;
+                              setIsNcStay(next);
+                              if (next) {
+                                setDiscountEnabled(false);
+                                setSettlementEnabled(false);
+                                setIsHybridCheckInPay(false);
+                                setPaidAmount(0);
+                                setCheckInGstMode('non_gst');
+                                setGstPercent(0);
+                              } else {
+                                if (hotelSettings?.isGstEnabled === false) {
+                                  setGstPercent(0);
+                                  setCheckInGstMode('non_gst');
+                                } else if (hotelSettings?.roomRateIncludesGst) {
+                                  setGstPercent(configuredDefaultGst || 5);
+                                  setCheckInGstMode('including_gst');
+                                } else {
+                                  setGstPercent(configuredDefaultGst || 5);
+                                  setCheckInGstMode('gst_extra');
+                                }
+                              }
+                            }}
+                            className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition-all shrink-0 cursor-pointer disabled:opacity-50 ${
+                              isNcStay
+                                ? 'bg-emerald-700 hover:bg-emerald-800 text-white shadow-xs'
+                                : 'bg-[#F4F6F9] hover:bg-[#FDF8ED] text-[#263449] border border-[#C49A3A]/70'
+                            }`}
+                          >
+                            {isNcStay ? '✓ NC Active (₹0)' : 'NC (₹0)'}
+                          </button>
+                        </div>
+
                         <div className="p-4 rounded-xl bg-[#F4F6F9] border border-[#DCE3EC] space-y-3">
                           <span className="text-[11px] font-mono font-extrabold uppercase tracking-wider text-[#263449] flex items-center gap-1.5">
                             <Receipt className="w-3.5 h-3.5 text-[#C49A3A]" /> PRICE BREAKDOWN
                           </span>
 
                           <div className="space-y-1.5 text-xs font-mono">
-                            {liveCheckInCharges.map((ch, idx) => (
-                              <div key={`${ch.id}-${idx}`} className="flex justify-between gap-2 text-slate-700">
-                                <span className="truncate">
-                                  {ch.description}
-                                  {ch.roomNumber ? ` (${ch.roomNumber})` : ''}
-                                </span>
-                                <strong className="text-[#263449] shrink-0">
-                                  ₹{Number(ch.amount || 0).toLocaleString('en-IN')}
-                                </strong>
+                            {isNcStay ? (
+                              <div className="flex justify-between gap-2 text-emerald-800 font-bold">
+                                <span>NC — Complimentary / No Charge Stay ({stayNights} Night{stayNights > 1 ? 's' : ''})</span>
+                                <strong className="shrink-0">₹0</strong>
                               </div>
-                            ))}
+                            ) : (
+                              liveCheckInCharges.map((ch, idx) => (
+                                <div key={`${ch.id}-${idx}`} className="flex justify-between gap-2 text-slate-700">
+                                  <span className="truncate">
+                                    {ch.description}
+                                    {ch.roomNumber ? ` (${ch.roomNumber})` : ''}
+                                  </span>
+                                  <strong className="text-[#263449] shrink-0">
+                                    ₹{Number(ch.amount || 0).toLocaleString('en-IN')}
+                                  </strong>
+                                </div>
+                              ))
+                            )}
 
                             {totalEffectiveDiscount > 0 && (
                               <div className="flex justify-between gap-2 text-amber-700">
@@ -11206,7 +11386,11 @@ export default function CheckInFormView({
                             <label className="text-[11px] font-mono uppercase font-bold text-[#263449] block">
                               GST Billing Mode *
                             </label>
-                            {isCheckInGstLockedByExistingInvoice && existingStayPrimaryInvoice ? (
+                            {isNcStay ? (
+                            <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 font-semibold">
+                              NC (No Charge) is active — all billing, GST &amp; payment fields are ₹0 for complimentary check-in.
+                            </div>
+                          ) : isCheckInGstLockedByExistingInvoice && existingStayPrimaryInvoice ? (
                               <span className="text-[10px] font-mono font-bold text-amber-800 bg-amber-100 border border-amber-300 px-2 py-0.5 rounded">
                                 🔒 Locked #{existingStayPrimaryInvoice.invoiceNumber}
                               </span>
@@ -11226,7 +11410,11 @@ export default function CheckInFormView({
                               </span>
                             )}
                           </div>
-                          {isCheckInGstLockedByExistingInvoice && existingStayPrimaryInvoice ? (
+                          {isNcStay ? (
+                            <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 font-semibold">
+                              NC (No Charge) is active — all billing, GST &amp; payment fields are ₹0 for complimentary check-in.
+                            </div>
+                          ) : isCheckInGstLockedByExistingInvoice && existingStayPrimaryInvoice ? (
                             <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 font-medium">
                               Advance invoice <strong>#{existingStayPrimaryInvoice.invoiceNumber}</strong> is already generated ({gstPercent > 0 ? `With GST ${gstPercent}%` : 'No GST 0%'}). GST cannot be edited on a generated invoice.
                             </div>
@@ -12104,7 +12292,19 @@ export default function CheckInFormView({
                           {/* Financial Summary */}
                           <div className="p-3.5 bg-luxury-brown-950 text-white rounded-xl space-y-2 font-mono">
                             <div className="flex justify-between items-center border-b border-white/20 pb-1.5">
-                              <span className="text-luxury-gold-200 font-bold uppercase text-[10px]">Payment & Ledger Overview</span>
+                              <div className="flex items-center gap-2">
+                                <span className="text-luxury-gold-200 font-bold uppercase text-[10px]">Payment & Ledger Overview</span>
+                                {(() => {
+                                  const sc = selectedCheckInForView as any;
+                                  const isNoGst = sc.isWithoutGst === true || (sc.gstRate !== undefined && Number(sc.gstRate) <= 0) || sc.gstInvoice === false;
+                                  const pct = isNoGst ? 0 : Number(sc.gstRate) || configuredDefaultGst || 5;
+                                  return (
+                                    <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold uppercase ${isNoGst ? 'bg-slate-600 text-white' : 'bg-emerald-700 text-emerald-100'}`}>
+                                      {isNoGst ? 'Non-GST (0%)' : `With GST (${pct}%)`}
+                                    </span>
+                                  );
+                                })()}
+                              </div>
                               <span className="text-[10px] text-white/70">ID: {selectedCheckInForView.id}</span>
                             </div>
                             <div className="grid grid-cols-3 gap-2 text-center pt-1">

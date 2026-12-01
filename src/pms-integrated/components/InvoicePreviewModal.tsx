@@ -33,6 +33,7 @@ import {
   extractDetailedFoodLinesForStay,
   FOOD_LINE_REGEX,
   isGenericFoodSummaryLine,
+  summarizeCombinedFoodLedgerLines,
 } from '../../utils/pdfDownload';
 
 interface InvoicePreviewModalProps {
@@ -446,6 +447,7 @@ export default function InvoicePreviewModal({
         settings,
         existingInvoicesForStay: existingForStay,
         confirmedRefundAmount: 0,
+        forceNoGstOverride: false,
       }).bill;
     } else {
       effectiveBill = liveStay.bill;
@@ -531,6 +533,23 @@ export default function InvoicePreviewModal({
             chargeLines: nextLines.filter((l) => l.type === 'charge'),
           };
         }
+      }
+    } else if (
+      !isRoomBillView &&
+      !(rawInvoice as any)?.isCreditNote &&
+      !(invoiceRecord as any)?.isCreditNote &&
+      !String(displayInvoiceNumber || '').toUpperCase().startsWith('CN/')
+    ) {
+      const summarized = summarizeCombinedFoodLedgerLines(
+        effectiveBill.lines,
+        effectiveFolio.roomNumbers[0] || (Array.isArray(booking.roomNumbers) ? booking.roomNumbers[0] : '') || ''
+      );
+      if (summarized.changed) {
+        effectiveBill = {
+          ...effectiveBill,
+          lines: summarized.lines,
+          chargeLines: summarized.lines.filter((l) => l.type === 'charge'),
+        };
       }
     }
 
@@ -645,7 +664,9 @@ export default function InvoicePreviewModal({
             >
               <Lock className="w-3.5 h-3.5" />
               {bill.isGstInvoice
-                ? `Tax Invoice (${bill.headlineGstRate}% GST)`
+                ? bill.taxRows.length > 0 && bill.taxableAmount < bill.netSubtotal - 0.01
+                  ? `Mixed GST (Services ${bill.headlineGstRate}%)`
+                  : `Tax Invoice (${bill.headlineGstRate}% GST)`
                 : 'Bill of Supply (0% No GST)'}
             </span>
 
@@ -685,6 +706,7 @@ export default function InvoicePreviewModal({
                     settings,
                     existingInvoicesForStay: existingForStay,
                     confirmedRefundAmount: 0,
+                    forceNoGstOverride: true,
                   });
                   let confirmedRefund = 0;
                   if (checkRec.potentialExcessOverTarget > 0) {

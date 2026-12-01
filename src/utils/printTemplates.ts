@@ -214,11 +214,19 @@ export function renderInvoiceHtml(d: InvoicePrintData): string {
         l.kind === 'food' ||
         /Food & Beverage|Food & Restaurant|POS Room Charge|Food Bill|Order #POS/i.test(String(l.description || ''))
     );
+  const scopeLower = String(d.invoiceScope || '').toLowerCase();
+  const isExplicitCombinedInv = Boolean(
+    scopeLower === 'all' ||
+      scopeLower === 'booking + other services' ||
+      String(d.invoiceNumber || '').includes(' + ') ||
+      Number(b.legacy?.roomCharges || 0) > 0
+  );
   const isSeparateFoodInvoice = Boolean(
-    /RESTAURANT\s*&\s*FOOD/i.test(String(d.documentTitle || '')) ||
-      String(d.invoiceNumber || '').toUpperCase().endsWith('-F') ||
-      String(d.invoiceScope || '').toLowerCase() === 'food_only' ||
-      (allChargeLinesAreFood && Number(b.legacy?.roomCharges || 0) <= 0 && Number(b.legacy?.foodCharges || 0) > 0)
+    !isExplicitCombinedInv &&
+      (/RESTAURANT\s*&\s*FOOD/i.test(String(d.documentTitle || '')) ||
+        String(d.invoiceNumber || '').toUpperCase().endsWith('-F') ||
+        scopeLower === 'food_only' ||
+        (allChargeLinesAreFood && Number(b.legacy?.roomCharges || 0) <= 0 && Number(b.legacy?.foodCharges || 0) > 0))
   );
 
   // Parses actual POS dish name, quantity, unit rate, and order reference from structured fields OR saved ledger descriptions

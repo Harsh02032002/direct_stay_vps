@@ -29,6 +29,7 @@ import {
 import {
   buildStayBill,
   buildInvoiceRecord,
+  buildMergedCombinedInvoice,
   isActiveInvoice,
   isSeparateFoodOnlyInvoiceRecord,
   reconcileScopedStayInvoice,
@@ -459,6 +460,7 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
       settings,
       existingInvoicesForStay: existingForStay,
       confirmedRefundAmount: 0,
+      forceNoGstOverride: true,
     });
 
     const reconciled =
@@ -662,7 +664,7 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
                           existingInvs[0].isWithoutGst === true ||
                           (existingInvs[0].gstRate !== undefined && Number(existingInvs[0].gstRate) <= 0) ||
                           (existingInvs[0].gstRate === undefined && Number(existingInvs[0].totalTax || 0) <= 0);
-                        setCreateWithGst(firstNoGst);
+                        setCreateWithGst(!firstNoGst);
                       } else {
                         setCreateWithGst(Boolean(b.gstInvoice && Number(b.taxRate ?? configuredRoomGst) > 0));
                       }
@@ -1099,21 +1101,27 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
                                   (inv.bookingNo && other.bookingNo === inv.bookingNo))
                             )
                           : [];
-                      const companionFoodInv =
+                      const isFoodOnlyCandidate = (other: any) => {
+                        const rs = String(other.rawInvoiceScope || other.invoiceScope || '').toLowerCase();
+                        const ds = resolveInvoiceScope(other);
+                        return (
+                          rs === 'food_only' ||
+                          String(other.invoiceNumber || '').toUpperCase().endsWith('-F') ||
+                          (ds === 'Only Other Services' && Number(other.foodCharges || 0) > 0 && Number(other.roomCharges || 0) <= 0)
+                        );
+                      };
+                      const companionFoodInv = sameStayActive.find(isFoodOnlyCandidate) || null;
+                      const companionRoomInv =
                         sameStayActive.find((other) => {
+                          if (isFoodOnlyCandidate(other)) return false;
                           const rs = String(other.rawInvoiceScope || (other as any).invoiceScope || '').toLowerCase();
                           const ds = resolveInvoiceScope(other);
                           return (
-                            rs === 'food_only' ||
-                            String(other.invoiceNumber || '').toUpperCase().endsWith('-F') ||
-                            (ds === 'Only Other Services' && Number(other.foodCharges || 0) > 0)
+                            rs === 'room_only' ||
+                            ds === 'Only Booking' ||
+                            ds === 'Booking + Other Services' ||
+                            Number(other.roomCharges || 0) > 0
                           );
-                        }) || null;
-                      const companionRoomInv =
-                        sameStayActive.find((other) => {
-                          const rs = String(other.rawInvoiceScope || (other as any).invoiceScope || '').toLowerCase();
-                          const ds = resolveInvoiceScope(other);
-                          return rs === 'room_only' || ds === 'Only Booking';
                         }) || null;
                       const isSplitFoodRoomActive = Boolean(
                         !isRowCreditNote &&
@@ -1458,225 +1466,47 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
 
                                   // Combined Bill for a stay split into separate Room + Food invoices:
                                   // merge both saved records so edits to either bill appear cleanly together.
+                                  // Combined Bill for a stay with a Separate Food invoice (-F):
+                                  // merge saved Room invoice (or Live Room Folio if no Room invoice exists yet)
+                                  // with the Separate Food invoice as a clean summary line (Food Bill # + Order # + Amount).
                                   if (
                                     filterKind === 'all' &&
-                                    rawRoomInv &&
                                     rawFoodInv &&
-                                    String(rawRoomInv.id) !== String(rawFoodInv.id)
+                                    (rawRoomInv || rawAppBkg || rawAppCk || bookingForModal) &&
+                                    (!rawRoomInv || String(rawRoomInv.id) !== String(rawFoodInv.id))
                                   ) {
-                                    const roomFallback =
-                                      (Array.isArray(rawRoomInv.roomNumbers) && rawRoomInv.roomNumbers[0]) ||
-                                      rawRoomInv.roomNumber ||
-                                      inv.roomNumbers?.[0] ||
-                                      '';
-                                    const extractChargesFromSaved = (
-                                      src: any,
-                                      mode: 'room' | 'food'
-                                    ): BillCharge[] => {
-                                      const lines = Array.isArray(src?.ledgerLines)
-                                        ? src.ledgerLines.filter((l: any) => l && l.type === 'charge' && Number(l.charges) > 0)
-                                        : [];
-                                      if (mode === 'food') {
-                                        const foodL = lines.filter(
-                                          (l: any) =>
-                                            l.kind === 'food' ||
-                                            /food|restaurant|room service|kot|pos/i.test(String(l.description || ''))
-                                        );
-                                        const hasDetailed =
-                                          foodL.length > 0 && foodL.some((l: any) => !isGenericFoodSummaryLine(l.description));
-                                          if (hasDetailed) {
-                                            return foodL.map((l: any, idx: number) => ({
-                                              id: `cmb-f-${idx}`,
-                                              kind: 'food' as const,
-                                              description: String(l.description || 'Food Item'),
-                                              amount: r2(Number(l.charges || 0)),
-                                              date: l.dateLabel || l.date || src.checkOutDate || src.dateCreated,
-                                              roomNumber: String(l.roomNumber || roomFallback),
-                                              ...(l.itemName ? { itemName: l.itemName } : {}),
-                                              ...(l.qty ? { quantity: Number(l.qty) } : {}),
-                                              ...(l.unitRate !== undefined ? { rate: Number(l.unitRate) } : {}),
-                                              ...(l.orderNo ? { orderNo: l.orderNo } : {}),
-                                            }));
-                                          }
-                                          const det = extractDetailedFoodLinesForStay({
-                                            invoice: src as any,
-                                            checkinRecord: rawAppCk as any,
-                                            bookingRecord: rawAppBkg as any,
-                                            posOrders,
-                                          });
-                                          if (det.length > 0) {
-                                            return det.map((it, idx) => ({
-                                              id: `cmb-fd-${idx}`,
-                                              kind: 'food' as const,
-                                              description: it.description,
-                                              amount: r2(it.amount),
-                                              date: it.dateLabel || it.dateIso || src.checkOutDate || src.dateCreated,
-                                              roomNumber: String(roomFallback),
-                                              itemName: it.itemName,
-                                              quantity: it.qty,
-                                              rate: it.rate,
-                                              orderNo: it.orderNo,
-                                            }));
-                                          }
-                                          if (foodL.length > 0) {
-                                            return foodL.map((l: any, idx: number) => ({
-                                              id: `cmb-fg-${idx}`,
-                                              kind: 'food' as const,
-                                              description: String(l.description || 'Restaurant & Food Charges'),
-                                              amount: r2(Number(l.charges || 0)),
-                                              date: l.dateLabel || l.date || src.checkOutDate || src.dateCreated,
-                                              roomNumber: String(l.roomNumber || roomFallback),
-                                            }));
-                                          }
-                                          const fa = r2(Number(src?.foodCharges || 0));
-                                          return fa > 0
-                                            ? [
-                                                {
-                                                  id: 'cmb-f-legacy',
-                                                  kind: 'food' as const,
-                                                  description: 'Restaurant & Food Charges',
-                                                  amount: fa,
-                                                  date: src.checkOutDate || src.dateCreated,
-                                                  roomNumber: String(roomFallback),
-                                                },
-                                              ]
-                                            : [];
-                                        }
-                                        if (lines.length > 0) {
-                                          const srcNights = Math.max(1, Number(src?.nights || bookingForModal.nights || 1));
-                                          return lines
-                                            .filter((l: any) => l.kind !== 'food')
-                                            .map((l: any, idx: number) => {
-                                              const k = (l.kind || 'room') as BillChargeKind;
-                                              const descStr = String(l.description || 'Room Charges');
-                                              const amtVal = r2(Number(l.charges || 0));
-                                              const roomNMatch = String(l.dateLabel || '').match(/(\d+)\s*Night/i);
-                                              const lineNights = k === 'room' ? Math.max(1, roomNMatch ? Number(roomNMatch[1]) : srcNights) : undefined;
-                                              const rateMatch = k === 'room' ? descStr.match(/@\s*(?:₹|Rs\.?\s*)?([0-9,]+(?:\.\d+)?)/i) : null;
-                                              const parsedRate = rateMatch ? Number(rateMatch[1].replace(/,/g, '')) : NaN;
-                                              const lineRate =
-                                                k === 'room'
-                                                  ? Number.isFinite(parsedRate) && parsedRate > 0
-                                                    ? parsedRate
-                                                    : r2(amtVal / (lineNights || 1))
-                                                  : l.unitRate !== undefined
-                                                  ? Number(l.unitRate)
-                                                  : undefined;
-                                              return {
-                                                id: `cmb-r-${idx}`,
-                                                kind: k,
-                                                description: descStr,
-                                                amount: amtVal,
-                                                date: l.dateLabel || l.date || src.checkInDate || src.dateCreated,
-                                                roomNumber: String(l.roomNumber || roomFallback),
-                                                ...(lineNights !== undefined ? { nights: lineNights } : {}),
-                                                ...(lineRate !== undefined ? { rate: lineRate } : {}),
-                                                ...(l.qty !== undefined ? { quantity: Number(l.qty) } : {}),
-                                              };
-                                            });
-                                        }
-                                      const out: BillCharge[] = [];
-                                      const pushIf = (kind: BillChargeKind, desc: string, amt: number) => {
-                                        if (amt > 0) {
-                                          out.push({
-                                            id: `cmb-r-${kind}`,
-                                            kind,
-                                            description: desc,
-                                            amount: r2(amt),
-                                            roomNumber: String(roomFallback),
-                                          });
-                                        }
-                                      };
-                                      pushIf('room', 'Room Charges', Number(src?.roomCharges || 0));
-                                      pushIf('extra_bed', 'Extra Bed Charges', Number(src?.extraBedCharges || 0));
-                                      pushIf('extra_person', 'Extra Person Charges', Number(src?.extraPersonCharges || 0));
-                                      pushIf('early_checkin', 'Early Check-In Charges', Number(src?.earlyCheckInCharges || 0));
-                                      pushIf('late_checkout', 'Late Check-Out Charges', Number(src?.lateCheckOutCharges || 0));
-                                      pushIf('water', 'Water Bottle Charges', Number(src?.waterCharges || 0));
-                                      pushIf('laundry', 'Laundry Charges', Number(src?.laundryCharges || 0));
-                                      pushIf('service', 'Extra Guest Services', Number(src?.serviceCharges || 0));
-                                      pushIf('fine', 'Damage / Fine', Number(src?.fineCharges || 0));
-                                      return out;
-                                    };
-                                    const extractPaysFromSaved = (src: any, tag: string): BillPayment[] => {
-                                      const hist = Array.isArray(src?.paymentHistory)
-                                        ? src.paymentHistory.filter((p: any) => p && Number(p.amount) > 0)
-                                        : [];
-                                      if (hist.length > 0) {
-                                        return hist.map((p: any, idx: number) => ({
-                                          id: String(p.id || `cmb-p-${tag}-${idx}`),
-                                          amount: r2(Number(p.amount || 0)),
-                                          method: String(p.paymentMethod || p.method || 'Cash'),
-                                          date: String(p.date || src.dateCreated || '').slice(0, 10),
-                                          reference: p.referenceNo || p.reference || undefined,
-                                          note: p.notes || p.note || `${tag} Settlement`,
-                                        }));
-                                      }
-                                      const paid = r2(Number(src?.paidAmount ?? src?.amountPaid ?? src?.advancePaid ?? 0));
-                                      return paid > 0
-                                        ? [
-                                            {
-                                              id: `cmb-p-${tag}-sum`,
-                                              amount: paid,
-                                              method: String(src?.paymentMethod || 'Cash'),
-                                              date: String(src?.dateCreated || '').slice(0, 10),
-                                              note: `${tag} Settlement`,
-                                            },
-                                          ]
-                                        : [];
-                                    };
-
-                                    const mergedCharges = [
-                                      ...extractChargesFromSaved(rawRoomInv, 'room'),
-                                      ...extractChargesFromSaved(rawFoodInv, 'food'),
-                                    ];
-                                    const mergedPays = [
-                                      ...extractPaysFromSaved(rawRoomInv, 'Room Bill'),
-                                      ...extractPaysFromSaved(rawFoodInv, 'Food Bill'),
-                                    ];
-                                    const combinedGstOn = isRecGst(rawRoomInv) || isRecGst(rawFoodInv);
-                                    const combinedBill = calculateBill({
-                                      charges: mergedCharges,
-                                      payments: mergedPays,
-                                      discount: r2(Number(rawRoomInv.discount || 0)),
-                                      gstEnabled: combinedGstOn,
+                                    const roomLiveNoGst = Boolean(
+                                      (rawAppCk as any)?.isWithoutGst === true ||
+                                        ((rawAppCk as any)?.gstRate !== undefined && Number((rawAppCk as any).gstRate) <= 0) ||
+                                        (rawAppCk as any)?.gstInvoice === false ||
+                                        (rawAppBkg as any)?.isWithoutGst === true ||
+                                        (rawAppBkg as any)?.gstInvoice === false ||
+                                        ((rawAppBkg as any)?.taxRate !== undefined && Number((rawAppBkg as any).taxRate) <= 0)
+                                    );
+                                    const liveRoomStay = rawRoomInv
+                                      ? null
+                                      : buildStayBill({
+                                          booking: (rawAppBkg || bookingForModal) as any,
+                                          checkin: rawAppCk as any,
+                                          posOrders: posOrders as any,
+                                          laundryOrders: laundryOrders as any,
+                                          waterBottles: waterBottles as any,
+                                          rooms: rooms as any,
+                                          settings,
+                                          gstEnabledOverride: roomLiveNoGst ? false : undefined,
+                                        });
+                                    const merged = buildMergedCombinedInvoice({
+                                      roomInv: rawRoomInv,
+                                      foodInv: rawFoodInv,
+                                      folio: liveRoomStay ? liveRoomStay.folio : null,
                                       settings: { ...settings, roomRateIncludesGst: false },
-                                    });
-                                    const combinedPrintable = buildInvoiceRecord({
-                                      id: String(rawRoomInv.id),
-                                      invoiceNumber: String(rawRoomInv.invoiceNumber || inv.invoiceNumber),
-                                      hotelId: (hotelSettings as any)?.id || rawRoomInv.hotelId || 'hotel-1',
-                                      bookingId: String(rawRoomInv.bookingId || inv.bookingId),
-                                      checkInId: String(rawRoomInv.checkInId || (rawAppCk as any)?.id || inv.bookingId),
-                                      guestName: String(rawRoomInv.guestName || inv.customerName),
-                                      guestMobile: String(rawRoomInv.guestMobile || rawRoomInv.mobile || inv.mobile || ''),
-                                      companyName: rawRoomInv.companyName || inv.companyName,
-                                      guestGstNumber: rawRoomInv.guestGstNumber || rawRoomInv.gstNumber || inv.gstNumber,
-                                      roomNumbers:
-                                        Array.isArray(rawRoomInv.roomNumbers) && rawRoomInv.roomNumbers.length > 0
-                                          ? rawRoomInv.roomNumbers
-                                          : inv.roomNumbers || bookingForModal.roomNumbers || [],
-                                      checkInDate: String(rawRoomInv.checkInDate || bookingForModal.checkInDate),
-                                      checkOutDate: String(rawRoomInv.checkOutDate || bookingForModal.checkOutDate),
-                                      nights: Number(rawRoomInv.nights || bookingForModal.nights || 1),
-                                      bill: combinedBill,
-                                      paymentMethod: (rawRoomInv.paymentMethod as any) || (inv.paymentMethod as any) || 'UPI',
-                                      dateCreated: String(rawRoomInv.dateCreated || inv.createdAt || new Date().toISOString().slice(0, 10)),
-                                      invoiceStatus: 'Finalized',
-                                      extra: {
-                                        paymentHistory: mergedPays.map((p) => ({
-                                          id: p.id,
-                                          amount: p.amount,
-                                          paymentMethod: p.method,
-                                          date: p.date,
-                                          referenceNo: p.reference,
-                                          notes: p.note,
-                                        })),
-                                      },
+                                      booking: (rawAppBkg || bookingForModal) as any,
+                                      checkin: rawAppCk as any,
+                                      hotelId: (hotelSettings as any)?.id || rawRoomInv?.hotelId || 'hotel-1',
                                     });
                                     openPrintWindow(
                                       invoiceRecordToPrintHtml(
-                                        { ...(combinedPrintable as any), isWithoutGst: !combinedGstOn },
+                                        merged.invoice as any,
                                         (hotelSettings || settings) as any,
                                         rawAppCk as any,
                                         rawAppBkg as any,
@@ -1705,6 +1535,14 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
                                     return;
                                   }
 
+                                  const liveRoomNoGstFlag = Boolean(
+                                    (rawAppCk as any)?.isWithoutGst === true ||
+                                      ((rawAppCk as any)?.gstRate !== undefined && Number((rawAppCk as any).gstRate) <= 0) ||
+                                      (rawAppCk as any)?.gstInvoice === false ||
+                                      (rawAppBkg as any)?.isWithoutGst === true ||
+                                      (rawAppBkg as any)?.gstInvoice === false ||
+                                      ((rawAppBkg as any)?.taxRate !== undefined && Number((rawAppBkg as any).taxRate) <= 0)
+                                  );
                                   const liveStay = buildStayBill({
                                     booking: (rawAppBkg || bookingForModal) as any,
                                     checkin: rawAppCk as any,
@@ -1713,7 +1551,7 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
                                     waterBottles: waterBottles as any,
                                     rooms: rooms as any,
                                     settings,
-                                    gstEnabledOverride: hasGst,
+                                    gstEnabledOverride: liveRoomNoGstFlag ? false : hasGst,
                                   });
                                   const realPaymentHistory = (bookingForModal.payments || [])
                                     .filter((p) => p && Number(p.amount) > 0)

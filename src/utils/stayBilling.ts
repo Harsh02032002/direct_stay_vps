@@ -605,10 +605,17 @@ export function toInvoicePrintData(params: {
     inv.tourNo || c.tourNo || b.tourNo || inv.voucherNumber || c.voucherNumber || b.voucherNumber || ''
   ).trim();
   const rawScope = String(inv.rawInvoiceScope || inv.invoiceScope || '').toLowerCase();
+  const isExplicitCombined = Boolean(
+    rawScope === 'all' ||
+      rawScope === 'booking + other services' ||
+      String(params.invoiceNumber || '').includes(' + ') ||
+      Number(inv.roomCharges || 0) > 0
+  );
   const isFoodOnly = Boolean(
     params.isFoodOnlyInvoice ||
-      rawScope === 'food_only' ||
-      String(params.invoiceNumber || '').toUpperCase().endsWith('-F')
+      (!isExplicitCombined &&
+        (rawScope === 'food_only' ||
+          String(params.invoiceNumber || '').toUpperCase().endsWith('-F')))
   );
   const schedule = resolveInvoiceSnapshotSchedule({
     invoice: inv,
@@ -1070,6 +1077,7 @@ export function reconcileScopedStayInvoice(params: {
   settings: BillSettings;
   existingInvoicesForStay?: AnyRec[];
   confirmedRefundAmount?: number;
+  forceNoGstOverride?: boolean;
 }): {
   bill: BillResult;
   scopedCharges: BillCharge[];
@@ -1095,12 +1103,25 @@ export function reconcileScopedStayInvoice(params: {
 
   const roomChargesList = folio.charges.filter((c) => ROOM_ONLY_CHARGE_KINDS.includes(c.kind));
   const otherChargesList = folio.charges.filter((c) => !ROOM_ONLY_CHARGE_KINDS.includes(c.kind));
-  const scopedCharges =
+  const scopedChargesRaw =
     scope === 'Only Booking'
       ? roomChargesList
       : scope === 'Only Other Services'
       ? otherChargesList
       : folio.charges;
+  const scopedCharges =
+    scope === 'Only Other Services' && params.forceNoGstOverride
+      ? withGst
+        ? scopedChargesRaw.map((c) => ({
+            ...c,
+            gstExempt: false,
+            explicitGstRate:
+              c.explicitGstRate !== undefined && c.explicitGstRate > 0 ? c.explicitGstRate : undefined,
+          }))
+        : scopedChargesRaw.map((c) => ({ ...c, gstExempt: true, explicitGstRate: 0 }))
+      : !withGst && scope === 'Only Other Services' && params.forceNoGstOverride === true
+      ? scopedChargesRaw.map((c) => ({ ...c, gstExempt: true, explicitGstRate: 0 }))
+      : scopedChargesRaw;
 
   const roomGross = r2(roomChargesList.reduce((s, c) => s + r2(c.amount), 0));
   const roomDiscountShare = Math.min(roomGross, r2(folio.discount));
@@ -1166,6 +1187,333 @@ export function reconcileScopedStayInvoice(params: {
     roomChargesTotal,
     otherServicesTotal,
   };
+}
+
+/**
+ * Merges a Stay's Room invoice (or Live Room Folio if no Room invoice exists yet)
+ * with its Separate Food invoice (`-F`) into a single Combined Bill record.
+ *
+ * STRICT INVARIANT (client requirement):
+ *  - Combined Bill displays ONLY a clean Food summary line (`Food Bill #...` / `Order #...` + Food amount),
+ *    NEVER individual item-wise dish rows (itemized dishes belong exclusively on Separate Food Bills).
+ *  - Preserves independent tax modes: e.g. `0% Non-GST` Room + `5% GST` Food calculates ₹0 tax on Room
+ *    and 5% tax strictly on Food without cross-contaminating tax slabs.
+ */
+export function buildMergedCombinedInvoice(params: {
+  roomInv?: AnyRec | null;
+  foodInv?: AnyRec | null;
+  folio?: CollectStayResult | null;
+  settings: BillSettings;
+  booking?: AnyRec | null;
+  checkin?: AnyRec | null;
+  hotelId?: string;
+}): { invoice: AnyRec; bill: BillResult } {
+  const { roomInv, foodInv, folio, settings, booking, checkin } = params;
+
+  const isRecNoGst = (inv: AnyRec | null | undefined): boolean => {
+    if (!inv) return false;
+    const taxRowsSum = Array.isArray(inv.taxRows)
+      ? inv.taxRows.reduce(
+          (s: number, r: AnyRec) => s + Math.abs(Number(r?.tax ?? (Number(r?.cgst || 0) + Number(r?.sgst || 0)))),
+          0
+        )
+      : 0;
+    const rawTax = Math.abs(Number(inv.taxAmount ?? inv.gst ?? 0));
+    if (inv.isWithoutGst === true && taxRowsSum <= 0 && rawTax <= 0) return true;
+    if (inv.isWithoutGst === true) return true;
+    if (inv.gstRate !== undefined && Number(inv.gstRate) <= 0 && rawTax <= 0 && taxRowsSum <= 0) return true;
+    if (inv.gstRate === undefined && rawTax <= 0 && taxRowsSum <= 0) return true;
+    return false;
+  };
+
+  const charges: BillCharge[] = [];
+  const payments: BillPayment[] = [];
+  const seenPaymentKeys = new Set<string>();
+  const pushPay = (p: BillPayment) => {
+    const amt = r2(p.amount);
+    if (amt === 0) return;
+    const k = p.id && !String(p.id).startsWith('ph-') && !String(p.id).startsWith('cp-')
+      ? `id:${p.id}`
+      : `${p.date || ''}|${p.method}|${amt}|${p.reference || ''}`;
+    if (seenPaymentKeys.has(k)) return;
+    seenPaymentKeys.add(k);
+    payments.push({ ...p, amount: amt });
+  };
+
+  // 1. Collect Room & non-food service charges
+  let roomNoGst = true;
+  let roomRate = 0;
+  let discount = 0;
+
+  if (roomInv) {
+    roomNoGst = isRecNoGst(roomInv);
+    roomRate = roomNoGst
+      ? 0
+      : Number(roomInv.gstRate) > 0
+      ? Number(roomInv.gstRate)
+      : (Array.isArray(roomInv.taxRows) && Number(roomInv.taxRows[0]?.rate) > 0
+          ? Number(roomInv.taxRows[0].rate)
+          : settings.roomGstRate || 5);
+    discount = r2(discount + Math.abs(Number(roomInv.discount || 0)));
+
+    const roomLines: AnyRec[] = Array.isArray(roomInv.ledgerLines) ? roomInv.ledgerLines : [];
+    const nonFoodLines = roomLines.filter((l) => {
+      const k = String(l?.kind || '').toLowerCase();
+      return k !== 'food';
+    });
+
+    if (nonFoodLines.length > 0) {
+      nonFoodLines.forEach((l, idx) => {
+        const amt = r2(Number(l.charges ?? l.amount ?? 0));
+        if (amt <= 0) return;
+        const kind = (l.kind || 'room') as BillChargeKind;
+        const lineExempt = l.gstExempt === true || roomNoGst;
+        const lineRate = lineExempt
+          ? 0
+          : l.explicitGstRate !== undefined
+          ? Number(l.explicitGstRate)
+          : roomRate;
+        charges.push({
+          id: String(l.id || `comb-rm-${idx}`),
+          kind,
+          description: String(l.description || 'Room Charges'),
+          amount: amt,
+          date: l.date ? String(l.date).slice(0, 10) : undefined,
+          gstExempt: lineExempt,
+          explicitGstRate: lineRate,
+        });
+      });
+    } else {
+      const fallbackBuckets: Array<{ val: number; kind: BillChargeKind; label: string }> = [
+        { val: r2(roomInv.roomCharges), kind: 'room', label: `Room Tariff (Room ${roomInv.roomNumber || checkin?.roomNumber || booking?.roomNumber || '-'})` },
+        { val: r2(roomInv.extraBedCharges), kind: 'extra_bed', label: 'Extra Bed Charges' },
+        { val: r2(roomInv.extraPersonCharges), kind: 'extra_person', label: 'Extra Guest Charges' },
+        { val: r2(roomInv.earlyCheckInCharges), kind: 'early_checkin', label: 'Early Check-In Charges' },
+        { val: r2(roomInv.lateCheckOutCharges), kind: 'late_checkout', label: 'Late Check-Out Charges' },
+        { val: r2(roomInv.waterCharges), kind: 'water', label: 'Mineral Water / Packaged Beverages' },
+        { val: r2(roomInv.laundryCharges), kind: 'laundry', label: 'Laundry Charges' },
+        { val: r2(roomInv.serviceCharges) + r2(roomInv.otherCharges), kind: 'other', label: 'Other Service Charges' },
+      ];
+      let addedBucket = false;
+      fallbackBuckets.forEach((bkt, idx) => {
+        if (bkt.val > 0) {
+          addedBucket = true;
+          charges.push({
+            id: `comb-rm-bkt-${idx}`,
+            kind: bkt.kind,
+            description: bkt.label,
+            amount: bkt.val,
+            gstExempt: roomNoGst,
+            explicitGstRate: roomRate,
+          });
+        }
+      });
+      if (!addedBucket && r2(roomInv.subtotal) > 0 && r2(roomInv.foodCharges) <= 0) {
+        charges.push({
+          id: 'comb-rm-sub',
+          kind: 'room',
+          description: `Room Stay Charges (Invoice #${roomInv.invoiceNumber || ''})`,
+          amount: r2(roomInv.subtotal),
+          gstExempt: roomNoGst,
+          explicitGstRate: roomRate,
+        });
+      }
+    }
+
+    const rHist: AnyRec[] = Array.isArray(roomInv.paymentHistory) ? roomInv.paymentHistory : [];
+    if (rHist.length > 0) {
+      rHist.forEach((ph, idx) =>
+        pushPay({
+          id: String(ph.id || `rm-ph-${idx}`),
+          amount: Number(ph.amount || 0),
+          method: String(ph.paymentMethod || 'Cash'),
+          date: String(ph.date || roomInv.dateCreated || '').slice(0, 10),
+          reference: ph.referenceNo,
+          note: ph.notes,
+        })
+      );
+    } else if (Number(roomInv.paidAmount || 0) > 0) {
+      pushPay({
+        id: `rm-paid-${roomInv.id}`,
+        amount: r2(roomInv.paidAmount),
+        method: String(roomInv.paymentMode || 'Cash'),
+        date: String(roomInv.dateCreated || '').slice(0, 10),
+        note: roomInv.invoiceNumber ? `Received on ${roomInv.invoiceNumber}` : 'Room Payment',
+      });
+    }
+  } else if (folio) {
+    roomNoGst = !folio.gstEnabled;
+    roomRate = roomNoGst ? 0 : settings.roomGstRate || 5;
+    discount = r2(discount + Math.abs(Number(folio.discount || 0)));
+    folio.charges.forEach((c) => {
+      if (c.kind === 'food' && foodInv) return;
+      const isExempt = c.gstExempt === true || (c.kind !== 'food' && roomNoGst);
+      const effRate =
+        c.explicitGstRate !== undefined
+          ? c.explicitGstRate
+          : isExempt
+          ? 0
+          : c.kind === 'food'
+          ? settings.foodGstRate || 5
+          : roomRate;
+      charges.push({
+        ...c,
+        gstExempt: isExempt,
+        explicitGstRate: effRate,
+      });
+    });
+    folio.payments.forEach((p) => pushPay(p));
+  }
+
+  // 2. Summarize Food Invoice as a SINGLE summary row (Food Bill # + Order # + Amount — NEVER dishes)
+  let foodNoGst = true;
+  let foodRate = 0;
+  if (foodInv) {
+    foodNoGst = isRecNoGst(foodInv);
+    foodRate = foodNoGst
+      ? 0
+      : Number(foodInv.gstRate) > 0
+      ? Number(foodInv.gstRate)
+      : (Array.isArray(foodInv.taxRows) && Number(foodInv.taxRows[0]?.rate) > 0
+          ? Number(foodInv.taxRows[0].rate)
+          : settings.foodGstRate || 5);
+
+    const foodLines: AnyRec[] = Array.isArray(foodInv.ledgerLines) ? foodInv.ledgerLines : [];
+    const foodDiscount = Math.abs(Number(foodInv.discount || 0));
+    const linesPreTax = foodLines.reduce((s, l) => s + r2(Number(l?.charges ?? l?.amount ?? 0)), 0);
+    let rawFoodAmt = linesPreTax > 0 ? r2(linesPreTax) : r2(Number(foodInv.foodCharges || foodInv.subtotal || foodInv.taxableAmount || 0));
+    if (foodDiscount > 0 && rawFoodAmt > 0) {
+      // Apply food-specific discount directly to food net so mixed-rate global discount does not skew Room/Food GST slabs
+      rawFoodAmt = r2(Math.max(0, rawFoodAmt - foodDiscount));
+    }
+
+    const orderNos = Array.from(
+      new Set(
+        foodLines
+          .map((l) => {
+            if ((l as AnyRec)?.orderNumber) return String((l as AnyRec).orderNumber).trim();
+            const sk = String(l?.sourceKey || '');
+            const mSk = sk.match(/^pos:([^:]+)/i);
+            if (mSk && mSk[1] && /^(POS|ORD|KOT)/i.test(mSk[1].trim())) return mSk[1].trim();
+            const desc = String(l?.description || '');
+            const mDesc = desc.match(/(?:Order\s*#?\s*|#\s*)(POS-[\w-]+|ORD-[\w-]+|KOT-[\w-]+)/i);
+            return mDesc ? mDesc[1].trim() : mSk?.[1]?.trim() || '';
+          })
+          .filter(Boolean)
+      )
+    );
+    const invNoLabel = String(foodInv.invoiceNumber || '').trim();
+    const orderPart = orderNos.length > 0 ? ` — Order #${orderNos.join(', ')}` : '';
+    const foodSummaryLabel = invNoLabel
+      ? `Food Bill (${invNoLabel})${orderPart}`
+      : `Food & Restaurant Charges${orderPart}`;
+
+    if (rawFoodAmt > 0) {
+      charges.push({
+        id: `comb-food-${foodInv.id || invNoLabel || 'summary'}`,
+        kind: 'food',
+        description: foodSummaryLabel,
+        amount: rawFoodAmt,
+        date: String(foodInv.dateCreated || foodInv.date || '').slice(0, 10) || undefined,
+        gstExempt: foodNoGst,
+        explicitGstRate: foodRate,
+      });
+    }
+
+    const fHist: AnyRec[] = Array.isArray(foodInv.paymentHistory) ? foodInv.paymentHistory : [];
+    if (fHist.length > 0) {
+      fHist.forEach((ph, idx) =>
+        pushPay({
+          id: String(ph.id || `fd-ph-${idx}`),
+          amount: Number(ph.amount || 0),
+          method: String(ph.paymentMethod || 'Cash'),
+          date: String(ph.date || foodInv.dateCreated || '').slice(0, 10),
+          reference: ph.referenceNo,
+          note: ph.notes,
+        })
+      );
+    } else if (Number(foodInv.paidAmount || 0) > 0) {
+      pushPay({
+        id: `fd-paid-${foodInv.id}`,
+        amount: r2(foodInv.paidAmount),
+        method: String(foodInv.paymentMode || 'Cash'),
+        date: String(foodInv.dateCreated || '').slice(0, 10),
+        note: invNoLabel ? `Received on ${invNoLabel}` : 'Food Payment',
+      });
+    }
+  }
+
+  const gstEnabled = charges.some((c) => !c.gstExempt && Number(c.explicitGstRate ?? 0) > 0);
+  const bill = calculateBill({
+    charges,
+    payments,
+    discount,
+    gstEnabled,
+    settings,
+  });
+
+  const baseInv = roomInv || foodInv || {};
+  const combinedNo =
+    roomInv?.invoiceNumber && foodInv?.invoiceNumber && roomInv.invoiceNumber !== foodInv.invoiceNumber
+      ? `${roomInv.invoiceNumber} + ${foodInv.invoiceNumber}`
+      : !roomInv?.invoiceNumber && foodInv?.invoiceNumber
+      ? `Room Stay + ${foodInv.invoiceNumber}`
+      : String(roomInv?.invoiceNumber || foodInv?.invoiceNumber || 'COMBINED');
+
+  const resolvedRooms: string[] =
+    Array.isArray(roomInv?.roomNumbers) && roomInv.roomNumbers.length > 0
+      ? roomInv.roomNumbers.map(String)
+      : roomInv?.roomNumber
+      ? [String(roomInv.roomNumber)]
+      : folio?.roomNumbers && folio.roomNumbers.length > 0
+      ? folio.roomNumbers.map(String)
+      : checkin?.roomNumber
+      ? [String(checkin.roomNumber)]
+      : Array.isArray(booking?.roomNumbers) && booking.roomNumbers.length > 0
+      ? booking.roomNumbers.map(String)
+      : booking?.roomNumber
+      ? [String(booking.roomNumber)]
+      : baseInv.roomNumber
+      ? [String(baseInv.roomNumber)]
+      : [];
+
+  const invoice = buildInvoiceRecord({
+    id: `COMB-${roomInv?.id || 'LIVE'}-${foodInv?.id || 'NOFOOD'}`,
+    invoiceNumber: combinedNo,
+    hotelId: params.hotelId || baseInv.hotelId || booking?.hotelId || checkin?.hotelId || 'hotel-1',
+    bookingId: String(baseInv.bookingId || booking?.id || ''),
+    checkInId: String(baseInv.checkInId || checkin?.id || booking?.id || ''),
+    guestName: String(baseInv.guestName || checkin?.guestName || booking?.customerName || 'Guest'),
+    guestMobile: String(baseInv.guestMobile || baseInv.mobile || checkin?.mobile || booking?.mobile || ''),
+    companyName: baseInv.companyName || booking?.companyName || checkin?.companyName,
+    guestGstNumber: baseInv.guestGstNumber || baseInv.gstNumber || booking?.guestGstNumber,
+    roomNumbers: resolvedRooms,
+    checkInDate: String(baseInv.checkInDate || checkin?.checkInDate || booking?.checkInDate || new Date().toISOString().slice(0, 10)),
+    checkOutDate: String(baseInv.checkOutDate || checkin?.checkOutDate || booking?.checkOutDate || new Date().toISOString().slice(0, 10)),
+    nights: Math.max(1, Number(roomInv?.nights || folio?.nights || booking?.nights || 1)),
+    bill,
+    paymentMethod: (roomInv?.paymentMethod || foodInv?.paymentMethod || 'UPI') as any,
+    dateCreated: String(roomInv?.dateCreated || foodInv?.dateCreated || new Date().toISOString().slice(0, 10)),
+    invoiceStatus: 'Finalized',
+    extra: {
+      bookingNo: baseInv.bookingNo || booking?.bookingNo,
+      grcNumber: baseInv.grcNumber || roomInv?.grcNumber || foodInv?.grcNumber,
+      invoiceScope: 'Booking + Other Services',
+      rawInvoiceScope: 'all',
+      isWithoutGst: !bill.isGstInvoice,
+      gstRate: bill.isGstInvoice ? bill.headlineGstRate : 0,
+      paymentHistory: payments.map((p) => ({
+        id: p.id,
+        amount: p.amount,
+        paymentMethod: p.method,
+        date: p.date,
+        referenceNo: p.reference,
+        notes: p.note,
+      })),
+    },
+  });
+
+  return { invoice, bill };
 }
 
 export type { BillCharge, BillPayment, BillResult, BillSettings };

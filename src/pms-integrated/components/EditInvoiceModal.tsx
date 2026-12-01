@@ -487,13 +487,31 @@ export default function EditInvoiceModal({
 
   const [foodLines, setFoodLines] = useState<FoodLine[]>(initialFoodLines);
 
-  const wasNoGst = Boolean(
+  const invHasNoGst = (rec: any): boolean =>
+    Boolean(
+      rec &&
+        (rec.isWithoutGst === true ||
+          (rec.gstRate !== undefined && num(rec.gstRate) <= 0 && num(rec.gst ?? rec.taxAmount) <= 0) ||
+          (rec.gstRate === undefined && num(rec.gst ?? rec.taxAmount) <= 0))
+    );
+  const clickedIsMixed = Boolean(
     clicked &&
-      (clicked.isWithoutGst === true ||
-        (clicked.gstRate !== undefined && num(clicked.gstRate) <= 0) ||
-        (clicked.gstRate === undefined && num(clicked.gst ?? clicked.taxAmount) <= 0))
+      Array.isArray((clicked as any).taxRows) &&
+      (clicked as any).taxRows.length > 0 &&
+      num((clicked as any).taxableAmount) > 0 &&
+      num((clicked as any).taxableAmount) < Math.max(0, num(clicked.subtotal) - num(clicked.discount)) - 0.01 &&
+      num(clicked.foodCharges) > 0
   );
-  const [gstOn, setGstOn] = useState<boolean>(!wasNoGst);
+  const roomRefForGst = group?.isSplit ? group.roomInv || clicked : clicked;
+  const foodRefForGst = group?.isSplit ? group.foodInv || (group.clickedScope === 'food_only' ? clicked : null) : clicked;
+  const initialRoomGstOn = clickedIsMixed ? false : !invHasNoGst(roomRefForGst);
+  const initialFoodGstOn = clickedIsMixed
+    ? true
+    : foodRefForGst
+    ? !invHasNoGst(foodRefForGst)
+    : initialRoomGstOn;
+  const [gstOn, setGstOn] = useState<boolean>(initialRoomGstOn);
+  const [foodGstOn, setFoodGstOn] = useState<boolean>(initialFoodGstOn);
 
   const [wantSplit, setWantSplit] = useState<boolean>(false);
   const splitActive = Boolean(group?.isSplit) || wantSplit;
@@ -546,6 +564,8 @@ export default function EditInvoiceModal({
         amount: r2(num(l.amount)),
         date: l.date || checkOutDate || today,
         roomNumber: primaryRoom,
+        gstExempt: !foodGstOn,
+        explicitGstRate: foodGstOn ? billSettings.foodGstRate || 5 : 0,
       }));
   const toPayments = (rows: PayRow[], tag: string): BillPayment[] =>
     rows
@@ -565,12 +585,17 @@ export default function EditInvoiceModal({
   const roomPays = toPayments(roomPay, splitActive ? 'room' : 'pay');
   const foodPays = toPayments(foodPay, 'food');
 
-  const calc = (charges: BillCharge[], payments: BillPayment[], discountAmt: number) =>
-    calculateBill({ charges, payments, discount: discountAmt, gstEnabled: gstOn, settings: settingsForBill });
+  const calcWith = (charges: BillCharge[], payments: BillPayment[], discountAmt: number, enabled: boolean) =>
+    calculateBill({ charges, payments, discount: discountAmt, gstEnabled: enabled, settings: settingsForBill });
 
-  const roomBill = calc(roomCh, roomPays, disc);
-  const foodBill = calc(foodCh, foodPays, 0);
-  const combinedUnsplitBill = calc([...roomCh, ...foodCh], roomPays, disc);
+  const roomBill = calcWith(roomCh, roomPays, disc, gstOn);
+  const foodBill = calcWith(foodCh, foodPays, 0, foodGstOn);
+  const taggedRoomForCombined = roomCh.map((c) => ({
+    ...c,
+    gstExempt: c.kind === 'fine' ? true : !gstOn,
+    explicitGstRate: c.kind === 'fine' ? 0 : gstOn ? billSettings.roomGstRate || 5 : 0,
+  }));
+  const combinedUnsplitBill = calcWith([...taggedRoomForCombined, ...foodCh], roomPays, disc, gstOn || foodGstOn);
 
   const grandAll = splitActive ? r2(roomBill.grandTotal + foodBill.grandTotal) : combinedUnsplitBill.grandTotal;
   const paidAll = splitActive ? r2(roomBill.receipts + foodBill.receipts) : combinedUnsplitBill.receipts;
@@ -840,13 +865,49 @@ export default function EditInvoiceModal({
               <label className={labelCls}>Check-Out</label>
               <input type="date" className={inputCls} value={checkOutDate} onChange={(e) => setCheckOutDate(e.target.value)} />
             </div>
-            <div className="col-span-2">
-              <label className={labelCls}>Tax Mode</label>
-              <select className={inputCls} value={gstOn ? 'gst' : 'nogst'} onChange={(e) => setGstOn(e.target.value === 'gst')}>
-                <option value="gst">GST Invoice (Room {billSettings.roomGstRate}% • Food {billSettings.foodGstRate}%)</option>
-                <option value="nogst">No GST — Bill of Supply (0%)</option>
-              </select>
-            </div>
+            {splitActive ? (
+              <div className="col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className={labelCls}>Room Tax Mode</label>
+                  <select className={inputCls} value={gstOn ? 'gst' : 'nogst'} onChange={(e) => setGstOn(e.target.value === 'gst')}>
+                    <option value="gst">Room GST ({billSettings.roomGstRate}%)</option>
+                    <option value="nogst">Room No GST (0%)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className={labelCls}>Food Tax Mode</label>
+                  <select className={inputCls} value={foodGstOn ? 'gst' : 'nogst'} onChange={(e) => setFoodGstOn(e.target.value === 'gst')}>
+                    <option value="gst">Food GST ({billSettings.foodGstRate}%)</option>
+                    <option value="nogst">Food No GST (0%)</option>
+                  </select>
+                </div>
+              </div>
+            ) : (
+              <div className="col-span-2">
+                <label className={labelCls}>Tax Mode</label>
+                <select
+                  className={inputCls}
+                  value={gstOn && foodGstOn ? 'gst' : !gstOn && foodGstOn ? 'food_only_gst' : !gstOn && !foodGstOn ? 'nogst' : 'gst'}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v === 'gst') {
+                      setGstOn(true);
+                      setFoodGstOn(true);
+                    } else if (v === 'food_only_gst') {
+                      setGstOn(false);
+                      setFoodGstOn(true);
+                    } else {
+                      setGstOn(false);
+                      setFoodGstOn(false);
+                    }
+                  }}
+                >
+                  <option value="gst">GST Invoice (Room {billSettings.roomGstRate}% • Food {billSettings.foodGstRate}%)</option>
+                  <option value="food_only_gst">Room Non-GST (0%) • Food GST ({billSettings.foodGstRate}%)</option>
+                  <option value="nogst">No GST — Bill of Supply (0%)</option>
+                </select>
+              </div>
+            )}
           </div>
 
           {showRoomSection && (
