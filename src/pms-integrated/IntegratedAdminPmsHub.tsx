@@ -3766,7 +3766,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       void sendGuestInvoiceEmail({
         hotelId: selectedHotelId,
         hotelName: resolvedHotelNm,
-        hotelGstin: hotelGst || hotelSettings?.gstNumber || '',
+        hotelGstin: bill.isGstInvoice ? (hotelGst || hotelSettings?.gstNumber || '') : '',
         hotelAddress: resolvedHotelAddr,
         hotelPhone: resolvedHotelPh,
         guestName: updatedBooking.customerName,

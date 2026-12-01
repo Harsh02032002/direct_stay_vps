@@ -619,8 +619,19 @@ export function toInvoicePrintData(params: {
   });
   const durationInfo = schedule.durationInfo;
 
+  const isNonGstPrint = Boolean(
+    !params.bill.isGstInvoice ||
+      inv.isWithoutGst === true ||
+      inv.invoiceSeries === 'NON_GST' ||
+      String(inv.invoiceType || '').toLowerCase().trim() === 'bill of supply'
+  );
+  const rawPrintHotel = hotelToPrintHotel(params.hotel);
+  const effectivePrintHotel = isNonGstPrint
+    ? { ...rawPrintHotel, gstNumber: undefined }
+    : rawPrintHotel;
+
   return {
-    hotel: hotelToPrintHotel(params.hotel),
+    hotel: effectivePrintHotel,
     invoiceNumber: params.invoiceNumber,
     invoiceDate: formatDateLabel(params.invoiceDate || new Date().toISOString().slice(0, 10)),
     reservationNo: String(b.bookingNo || b.id || c.bookingId || c.id || ''),
@@ -633,7 +644,9 @@ export function toInvoicePrintData(params: {
     guestNationality: String(inv.nationality || c.nationality || b.nationality || '').trim() || undefined,
     placeOfSupply: String(c.state || b.state || (params.hotel as AnyRec)?.state || ''),
     companyName: String(inv.companyName || c.companyName || b.companyName || ''),
-    companyGstin: String(inv.guestGstNumber || inv.gstNumber || c.gstNumber || b.companyGst || b.gstNumber || ''),
+    companyGstin: isNonGstPrint
+      ? ''
+      : String(inv.guestGstNumber || inv.gstNumber || c.gstNumber || b.companyGst || b.gstNumber || ''),
     comingFrom: comingFrom || undefined,
     goingTo: goingTo || undefined,
     tourNo: tourNo || undefined,

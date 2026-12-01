@@ -1587,7 +1587,7 @@ export default function InvoiceView({
                 )}
                 <p className="text-[11px] text-[#222] font-mono mt-0.5">
                   Phone: {hotelSettings?.phoneNumber || 'N/A'} {hotelSettings?.emailAddress ? `| Email: ${hotelSettings.emailAddress}` : ''}
-                  {(selectedInvoice.gst || 0) > 0 && hotelSettings?.gstNumber ? ` | GSTIN: ${hotelSettings.gstNumber}` : ''}
+                  {!selectedInvoice.isWithoutGst && (selectedInvoice.gst || 0) > 0 && hotelSettings?.gstNumber ? ` | GSTIN: ${hotelSettings.gstNumber}` : ''}
                 </p>
               </div>
             </div>
@@ -1654,7 +1654,7 @@ export default function InvoiceView({
                     <p><strong>Email:</strong> {selectedInvoice.guestEmail || checkinRecord?.emailAddress || (bookingRecord as any)?.guestEmail || '—'}</p>
                     {custAddr && <p><strong>Location:</strong> {custAddr}</p>}
                     {compName && <p className="font-semibold text-slate-700">Company Name: {compName}</p>}
-                    {(selectedInvoice.gst || 0) > 0 && custGst && (
+                    {!selectedInvoice.isWithoutGst && (selectedInvoice.gst || 0) > 0 && custGst && (
                       <p className="font-mono font-semibold text-slate-700">Customer GSTIN: {custGst}</p>
                     )}
                   </div>

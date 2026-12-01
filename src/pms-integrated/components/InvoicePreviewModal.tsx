@@ -815,7 +815,7 @@ export default function InvoicePreviewModal({
                 const res = await sendGuestInvoiceEmail({
                   hotelId: String((hotelSettings as any)?.id || (hotelProfile as any)?.id || ''),
                   hotelName: String(hotelSettings?.name || hotelProfile?.name || 'DirectStay Hotel'),
-                  hotelGstin: String(hotelSettings?.gstNumber || hotelProfile?.gstNumber || ''),
+                  hotelGstin: bill.isGstInvoice ? String(hotelSettings?.gstNumber || hotelProfile?.gstNumber || '') : '',
                   hotelAddress: String(hotelSettings?.address || hotelProfile?.address || ''),
                   hotelPhone: String(hotelSettings?.phoneNumber || hotelSettings?.phone || hotelProfile?.phone || ''),
                   guestName: booking.customerName,

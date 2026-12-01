@@ -1128,8 +1128,19 @@ export function invoiceRecordToPrintHtml(
       Number(bookingRecord?.children || 0) ||
     1;
 
+  const isNonGstPrint = Boolean(
+    !bill.isGstInvoice ||
+      invoice.isWithoutGst === true ||
+      (invoice as any).invoiceSeries === 'NON_GST' ||
+      String(invoice.invoiceType || '').toLowerCase().trim() === 'bill of supply'
+  );
+  const rawPrintHotel = hotelToPrintHotel(hotelSettings);
+  const effectivePrintHotel = isNonGstPrint
+    ? { ...rawPrintHotel, gstNumber: undefined }
+    : rawPrintHotel;
+
   const printData: InvoicePrintData = {
-    hotel: hotelToPrintHotel(hotelSettings),
+    hotel: effectivePrintHotel,
     invoiceNumber: String(invoice.invoiceNumber || invoice.id || ''),
     invoiceDate: formatDateLabel(
       invoice.dateCreated || (invoice as any).date || new Date().toISOString().slice(0, 10)
@@ -1173,13 +1184,15 @@ export function invoiceRecordToPrintHtml(
     companyName: String(
       invoice.companyName || checkinRecord?.companyName || (bookingRecord as any)?.companyName || ''
     ),
-    companyGstin: String(
-      invoice.guestGstNumber ||
-        invoice.gstNumber ||
-        checkinRecord?.gstNumber ||
-        bookingRecord?.gstNumber ||
-        ''
-    ),
+    companyGstin: isNonGstPrint
+      ? ''
+      : String(
+          invoice.guestGstNumber ||
+            invoice.gstNumber ||
+            checkinRecord?.gstNumber ||
+            bookingRecord?.gstNumber ||
+            ''
+        ),
     guestNationality: String(
       invoice.nationality || checkinRecord?.nationality || bookingRecord?.nationality || ''
     ).trim() || undefined,

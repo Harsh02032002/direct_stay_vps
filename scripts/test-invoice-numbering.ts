@@ -14,8 +14,11 @@ import {
   resolveLegalInvoiceSeries,
   validateInvoiceNumberingSettings,
 } from '../src/utils/invoiceNumbering';
-import { allocateInvoiceNumber } from '../src/utils/stayBilling';
-import { normalizeBillSettings, r2 } from '../src/utils/billCalculator';
+import { allocateInvoiceNumber, toInvoicePrintData } from '../src/utils/stayBilling';
+import { calculateBill, DEFAULT_BILL_SETTINGS, normalizeBillSettings, r2 } from '../src/utils/billCalculator';
+import { invoiceRecordToPrintHtml } from '../src/utils/pdfDownload';
+import { renderInvoiceHtml } from '../src/utils/printTemplates';
+import { buildPosA4InvoiceHtml } from '../src/utils/posA4Invoice';
 import { computeFinanceHubBillingSummary } from '../src/utils/financeHubBilling';
 import { computeHotelFinancialSummary } from '../src/utils/financeEngine';
 
@@ -388,6 +391,113 @@ async function runTests() {
   });
   assert.equal(r2(mixedFinSummary.revenue.totalRecognizedRevenue), 13000, 'financeEngine MUST include both GST and Non-GST revenue (₹13,000)');
   assert.equal(r2(mixedFinSummary.taxes.totalOutputGst), 500, 'financeEngine Output GST MUST be ₹500');
+
+  // 7C. Non-GST Invoice MUST NEVER display Hotel GSTIN (or Customer GSTIN) across Room Print/PDF, Preview & POS A4;
+  //     GST Invoice MUST continue displaying Hotel GSTIN normally.
+  const testHotelGstin = '04AABCH9999K1Z5';
+  const hotelWithGstin: any = {
+    id: 'hotel-gst-vis',
+    name: 'Grand Test Hotel',
+    address: 'Sector 37, Chandigarh',
+    phoneNumber: '+919464165010',
+    emailAddress: 'test@hotel.com',
+    gstNumber: testHotelGstin,
+    roomGstRate: 5,
+    foodGstRate: 5,
+  };
+  const nonGstRoomInv: any = {
+    id: 'INV-NONGST-VIS',
+    invoiceNumber: 'BOS-0001',
+    invoiceSeries: 'NON_GST',
+    invoiceType: 'Bill of Supply',
+    isWithoutGst: true,
+    bookingId: 'BK-NONGST-1',
+    guestName: 'Amit Kumar',
+    roomNumber: '101',
+    checkInDate: '2026-11-30',
+    checkOutDate: '2026-12-01',
+    nights: 1,
+    roomCharges: 3000,
+    subtotal: 3000,
+    discount: 0,
+    taxableAmount: 0,
+    gstRate: 0,
+    gst: 0,
+    cgst: 0,
+    sgst: 0,
+    finalAmount: 3000,
+    paidAmount: 3000,
+    isPaid: true,
+    paymentStatus: 'Paid',
+    invoiceStatus: 'Finalized',
+    guestGstNumber: '07AABCC1111F1Z1',
+    dateCreated: '2026-11-30',
+  };
+  const gstRoomInv: any = {
+    ...nonGstRoomInv,
+    id: 'INV-GST-VIS',
+    invoiceNumber: 'GST-0001',
+    invoiceSeries: 'GST',
+    invoiceType: 'Tax Invoice',
+    isWithoutGst: false,
+    taxableAmount: 3000,
+    gstRate: 5,
+    gst: 150,
+    cgst: 75,
+    sgst: 75,
+    finalAmount: 3150,
+    paidAmount: 3150,
+  };
+
+  const nonGstPrintHtml = invoiceRecordToPrintHtml(nonGstRoomInv, hotelWithGstin);
+  assert.ok(!nonGstPrintHtml.includes(testHotelGstin), 'Non-GST Room Bill Print/PDF MUST NOT show Hotel GSTIN');
+  assert.ok(!nonGstPrintHtml.includes('GSTIN:'), 'Non-GST Room Bill Print/PDF MUST NOT contain any GSTIN label');
+
+  const gstPrintHtml = invoiceRecordToPrintHtml(gstRoomInv, hotelWithGstin);
+  assert.ok(gstPrintHtml.includes(testHotelGstin), 'GST Tax Invoice Print/PDF MUST still show Hotel GSTIN');
+
+  const nonGstPreviewBill = calculateBill({
+    charges: [{ id: 'r1', kind: 'room', description: 'Room Charges', amount: 3000 }],
+    payments: [{ id: 'p1', amount: 3000, method: 'Cash' }],
+    gstEnabled: false,
+    settings: DEFAULT_BILL_SETTINGS,
+  });
+  const nonGstPreviewHtml = renderInvoiceHtml(
+    toInvoicePrintData({
+      hotel: hotelWithGstin,
+      invoiceNumber: 'BOS-0001',
+      invoiceDate: '2026-11-30',
+      invoice: nonGstRoomInv,
+      folio: { charges: [], payments: [], gstEnabled: false, discount: 0, roomNumbers: ['101'], nights: 1, checkInDate: '2026-11-30', checkOutDate: '2026-12-01', stayIds: ['BK-NONGST-1'] },
+      bill: nonGstPreviewBill,
+    })
+  );
+  assert.ok(!nonGstPreviewHtml.includes(testHotelGstin), 'Non-GST Invoice Preview MUST NOT show Hotel GSTIN');
+  assert.ok(!nonGstPreviewHtml.includes('GSTIN:'), 'Non-GST Invoice Preview MUST NOT contain any GSTIN label');
+
+  const nonGstPosA4Html = buildPosA4InvoiceHtml(
+    {
+      id: 'pos-ng-1',
+      orderNumber: 'POS-NG-001',
+      orderType: 'Takeaway',
+      customerName: 'Ananya Roy',
+      customerGstin: '07AABCC1111F1Z1',
+      items: [{ itemId: 'i1', name: 'Tea', qty: 2, price: 50, total: 100 }],
+      subtotal: 100,
+      discount: 0,
+      taxAmount: 0,
+      gstRate: 0,
+      isWithoutGst: true,
+      grandTotal: 100,
+      paymentMethod: 'Cash',
+      paymentStatus: 'Paid',
+      status: 'Served',
+      dateTime: '2026-11-30 10:00',
+    } as any,
+    { name: 'Grand Test Hotel', gstin: testHotelGstin, address: 'Sector 37, Chandigarh' }
+  );
+  assert.ok(!nonGstPosA4Html.includes(testHotelGstin), 'Non-GST POS A4 Bill of Supply MUST NOT show Hotel GSTIN');
+  assert.ok(!nonGstPosA4Html.includes('Customer GSTIN'), 'Non-GST POS A4 Bill of Supply MUST NOT show Customer GSTIN');
 
   // =========================================================================
   // SCENARIO 8: Financial Year Rollover (2026-27 -> 2027-28)

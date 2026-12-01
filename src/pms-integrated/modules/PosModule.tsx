@@ -8719,12 +8719,16 @@ export const PosModule: React.FC<PosModuleProps> = ({
                   .join('')
               : '';
 
+          const isNonGstThermal = Boolean(
+            printingFoodOrder.isWithoutGst || Number(printingFoodOrder.taxAmount || 0) <= 0
+          );
+          const hotelGstinThermal = String(hotelSettings?.gstin || (hotelSettings as any)?.gstNumber || '').trim();
           const bodyHtml = `
             <div class="center">
               <div class="xbold" style="font-size:13px;">${escapeHtml(hotelName)}</div>
-              ${hotelSettings?.gstin ? `<div class="mono" style="font-size:9.5px;">GSTIN: ${escapeHtml(hotelSettings.gstin)}</div>` : ''}
+              ${!isNonGstThermal && hotelGstinThermal ? `<div class="mono" style="font-size:9.5px;">GSTIN: ${escapeHtml(hotelGstinThermal)}</div>` : ''}
               <div class="tag">${
-                printingFoodOrder.isWithoutGst
+                isNonGstThermal
                   ? 'BILL OF SUPPLY'
                   : printingFoodOrder.customerGstin
                   ? 'B2B GST TAX INVOICE'
@@ -8749,9 +8753,9 @@ export const PosModule: React.FC<PosModuleProps> = ({
                   : ''
               }
               ${
-                printingFoodOrder.companyName || printingFoodOrder.customerGstin
-                  ? `<tr><td colspan="2"><span class="bold">Company/GSTIN:</span> ${escapeHtml(
-                      [printingFoodOrder.companyName, printingFoodOrder.customerGstin].filter(Boolean).join(' • ')
+                printingFoodOrder.companyName || (!isNonGstThermal && printingFoodOrder.customerGstin)
+                  ? `<tr><td colspan="2"><span class="bold">${!isNonGstThermal && printingFoodOrder.customerGstin ? 'Company/GSTIN:' : 'Company:'}</span> ${escapeHtml(
+                      [printingFoodOrder.companyName, !isNonGstThermal ? printingFoodOrder.customerGstin : ''].filter(Boolean).join(' • ')
                     )}</td></tr>`
                   : ''
               }
@@ -8918,7 +8922,7 @@ export const PosModule: React.FC<PosModuleProps> = ({
                       <strong>Company:</strong> {printingFoodOrder.companyName}
                     </div>
                   )}
-                  {printingFoodOrder.customerGstin && (
+                  {!printingFoodOrder.isWithoutGst && Number(printingFoodOrder.taxAmount || 0) > 0 && printingFoodOrder.customerGstin && (
                     <div>
                       <strong>Customer GSTIN:</strong> {printingFoodOrder.customerGstin}
                     </div>

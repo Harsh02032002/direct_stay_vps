@@ -127,7 +127,10 @@ export function renderInvoiceHtml(d: InvoicePrintData): string {
       String(d.invoiceNumber || '').toUpperCase().startsWith('CN/') ||
       String(d.documentTitle || '').toUpperCase().includes('CREDIT NOTE')
   );
-  const isTax = b.isGstInvoice || (isCreditNote && Math.abs(Number(b.totalTax || 0)) > 0);
+  const isTax = Boolean(
+    (b.isGstInvoice && Math.abs(Number(b.totalTax || 0)) > 0) ||
+      (isCreditNote && Math.abs(Number(b.totalTax || 0)) > 0)
+  );
   const h = d.hotel;
   const signedMoney = (v: number) => {
     const n = Number(v) || 0;
@@ -547,7 +550,7 @@ ${BASE_CSS}
               <td style="font-weight:700; color:#222; vertical-align:top;">Company:</td>
               <td style="color:#000; font-weight:600;">${esc(d.companyName)}</td>
             </tr>` : ''}
-            ${d.companyGstin ? `
+            ${d.companyGstin && isTax ? `
             <tr>
               <td style="font-weight:700; color:#222; vertical-align:top;">GSTIN:</td>
               <td style="color:#000; font-family:monospace; font-weight:700;">${esc(d.companyGstin)}</td>

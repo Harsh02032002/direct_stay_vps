@@ -4236,7 +4236,7 @@ export default function TodayBookingsView({
                       {hotelSettings?.address && String(hotelSettings.address).trim() !== '0' ? <>{hotelSettings.address}<br /></> : null}
                       Phone: {hotelSettings?.phoneNumber || 'N/A'} {hotelSettings?.emailAddress ? `| Email: ${hotelSettings.emailAddress}` : ''}<br />
                       {hotelSettings?.website && <span>Website: {hotelSettings.website} | </span>}
-                      {(previewInvoice.gst || 0) > 0 && hotelSettings?.gstNumber && (
+                      {!previewInvoice.isWithoutGst && (previewInvoice.gst || 0) > 0 && hotelSettings?.gstNumber && (
                         <span className="font-mono font-bold text-[#8B691E]">GSTIN: {hotelSettings.gstNumber}</span>
                       )}
                     </p>

@@ -216,7 +216,7 @@ export function buildPosA4InvoiceHtml(
   if (cust.name) customerDetailRows.push({ label: 'Customer Name', value: cust.name });
   if (cust.phone) customerDetailRows.push({ label: 'Contact / Mobile', value: cust.phone, mono: true });
   if (cust.companyName) customerDetailRows.push({ label: 'Company Name', value: cust.companyName });
-  if (cust.gstin) customerDetailRows.push({ label: 'Customer GSTIN', value: cust.gstin, mono: true });
+  if (cust.gstin && !totals.isNoGst) customerDetailRows.push({ label: 'Customer GSTIN', value: cust.gstin, mono: true });
   if (cust.address) customerDetailRows.push({ label: 'Address', value: cust.address });
   if (cust.tourNo) customerDetailRows.push({ label: 'Tour No.', value: cust.tourNo, mono: true });
   if (cust.nationality) customerDetailRows.push({ label: 'Nationality', value: cust.nationality });
@@ -1308,7 +1308,7 @@ export function buildPosA4InvoicePdfBytes(
   if (cust.name) customerRows.push(['Customer Name', cust.name]);
   if (cust.phone) customerRows.push(['Contact / Mobile', cust.phone]);
   if (cust.companyName) customerRows.push(['Company Name', cust.companyName]);
-  if (cust.gstin) customerRows.push(['Customer GSTIN', cust.gstin]);
+  if (cust.gstin && !totals.isNoGst) customerRows.push(['Customer GSTIN', cust.gstin]);
   if (cust.address) customerRows.push(['Address', cust.address]);
   if (cust.tourNo) customerRows.push(['Tour No.', cust.tourNo]);
   if (cust.nationality) customerRows.push(['Nationality', cust.nationality]);
