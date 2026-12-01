@@ -53,6 +53,7 @@ import {
   commitAuthoritativeStateMutation,
   claimIdempotencyKey,
   completeIdempotencyKey,
+  getStateRevision,
   releaseIdempotencyKey,
   StateConflictError,
   IdempotencyConflictError,
@@ -68,6 +69,13 @@ import {
   executeAuthoritativePublicBooking,
   StayOperationDeps,
 } from "./src/server/stayOperations";
+import {
+  buildLedgerDocsFromStayPayments,
+  executeAuthoritativePaymentRecord,
+  executeAuthoritativePaymentRefund,
+  executeAuthoritativeUndoCheckout,
+  upsertPaymentLedgerEntries,
+} from "./src/server/paymentLedger";
 
 dotenv.config();
 
@@ -3588,6 +3596,29 @@ async function startServer() {
           .collection("pms_app_state")
           .findOne({ _id: "FULL_PMS_BACKUP" as any });
         const prevData = prevDoc && prevDoc.data ? prevDoc.data : {};
+        const currentRevision = getStateRevision(prevData);
+        const requestedExpectedRev =
+          req.body?.expectedRevision !== undefined
+            ? req.body.expectedRevision
+            : (data as any)?._stateRevision;
+        if (
+          requestedExpectedRev !== undefined &&
+          requestedExpectedRev !== null &&
+          Number.isFinite(Number(requestedExpectedRev)) &&
+          Number(requestedExpectedRev) >= 0 &&
+          req.headers["x-force-overwrite"] !== "true" &&
+          currentRevision > Number(requestedExpectedRev)
+        ) {
+          return {
+            status: 409,
+            body: {
+              success: false,
+              conflict: true,
+              latestRevision: currentRevision,
+              error: `Stale state revision (${requestedExpectedRev} < ${currentRevision}). Refresh before saving.`,
+            },
+          };
+        }
 
         const changedKeys = new Set<string>(Object.keys(data));
 
@@ -4681,6 +4712,8 @@ async function startServer() {
 
         // 1. Upsert full state backup document in pms_app_state collection
         const updatedAtIso = new Date().toISOString();
+        mergedStateData._stateRevision = getStateRevision(prevData) + 1;
+        mergedStateData._stateUpdatedAt = updatedAtIso;
         await db.collection("pms_app_state").replaceOne(
           { _id: "FULL_PMS_BACKUP" as any },
           {
@@ -4690,6 +4723,11 @@ async function startServer() {
           },
           { upsert: true }
         );
+        memStateDoc = {
+          _id: "FULL_PMS_BACKUP",
+          data: { ...mergedStateData },
+          updatedAt: updatedAtIso,
+        };
 
         // 2. Coalesce & sync modified domain collections in MongoDB Atlas asynchronously (<5ms HTTP response)
         scheduleDomainCollectionSync(db, mergedStateData, changedKeys);
@@ -4711,6 +4749,7 @@ async function startServer() {
             success: true,
             dbName: db.databaseName,
             updatedAt: updatedAtIso,
+            stateRevision: mergedStateData._stateRevision,
           },
         };
       });
@@ -5527,17 +5566,29 @@ async function startServer() {
         error: "Unauthorized: Active authenticated session required.",
       });
     }
+    const requestedHotelId = String(req.query.hotelId || req.headers["x-target-hotel-id"] || "").trim();
+    if (
+      caller.role !== "SuperAdmin" &&
+      requestedHotelId &&
+      caller.hotelId &&
+      requestedHotelId !== caller.hotelId
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: "Forbidden: Cross-hotel invoice configuration read is not permitted.",
+      });
+    }
     const targetHotelId =
       caller.role === "SuperAdmin"
-        ? String(req.query.hotelId || req.headers["x-target-hotel-id"] || "hotel-1").trim()
-        : caller.hotelId || "hotel-1";
+        ? requestedHotelId || caller.hotelId || "hotel-1"
+        : caller.hotelId || requestedHotelId || "hotel-1";
 
     try {
       const db = await getMongoDatabase();
       const doc = await db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any });
       const currentState = doc && doc.data ? doc.data : {};
       const hotelsList: any[] = Array.isArray(currentState.hotels) ? currentState.hotels : [];
-      const hotel = hotelsList.find((h) => h && h.id === targetHotelId) || hotelsList[0] || null;
+      const hotel = hotelsList.find((h) => h && h.id === targetHotelId) || null;
       const conditions = normalizeInvoiceConditions(hotel?.invoiceConditions, hotel);
       return res.status(200).json({
         ok: true,
@@ -5559,6 +5610,20 @@ async function startServer() {
       return res.status(401).json({
         success: false,
         error: "Unauthorized: Active authenticated session required.",
+      });
+    }
+    const roleLower = String(caller.rawRole || caller.role || "").trim().toLowerCase();
+    const canConfigureConditions =
+      caller.role === "SuperAdmin" ||
+      roleLower === "admin" ||
+      roleLower === "owner" ||
+      roleLower === "hoteladmin" ||
+      roleLower === "hotelowner" ||
+      roleLower === "manager";
+    if (!canConfigureConditions) {
+      return res.status(403).json({
+        success: false,
+        error: `Forbidden: Role "${caller.rawRole || caller.role}" cannot modify invoice billing conditions.`,
       });
     }
     const requestedHotelId = String(
@@ -5604,12 +5669,18 @@ async function startServer() {
         });
 
         currentState.hotels = updatedHotels;
+        currentState._stateRevision = getStateRevision(currentState) + 1;
         const nowIso = new Date().toISOString();
         await db.collection("pms_app_state").replaceOne(
           { _id: "FULL_PMS_BACKUP" as any },
           { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
           { upsert: true }
         );
+        memStateDoc = {
+          _id: "FULL_PMS_BACKUP",
+          data: { ...currentState },
+          updatedAt: nowIso,
+        };
         await syncAllDomainCollections(db, currentState, new Set(["hotels"]));
 
         return {
@@ -6073,6 +6144,64 @@ async function startServer() {
   };
   app.post("/api/billing/invoices/:id/reissue", handleInvoiceReissueRoute);
   app.post("/api/billing/invoices/reissue", handleInvoiceReissueRoute);
+
+  // Phase 5: Authoritative Payment Recording, Explicit Refunds & Undo Check-Out
+  app.post("/api/payments/record", async (req, res) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const out = await executeAuthoritativePaymentRecord(buildStayOpsDeps(db), {
+        hotelId: ctx.effectiveHotelId,
+        caller: ctx.caller,
+        payload: req.body || {},
+        idempotencyKey: req.body?.idempotencyKey || (req.headers["x-idempotency-key"] as string | undefined),
+        expectedRevision: req.body?.expectedRevision,
+      });
+      return res.status(out.status).json(out.body);
+    } catch (err: any) {
+      return handleStayOpsHttpError(res, err, "Failed to record payment on server.");
+    }
+  });
+
+  app.post("/api/payments/refund", async (req, res) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const out = await executeAuthoritativePaymentRefund(buildStayOpsDeps(db), {
+        hotelId: ctx.effectiveHotelId,
+        caller: ctx.caller,
+        payload: req.body || {},
+        idempotencyKey: req.body?.idempotencyKey || (req.headers["x-idempotency-key"] as string | undefined),
+        expectedRevision: req.body?.expectedRevision,
+      });
+      return res.status(out.status).json(out.body);
+    } catch (err: any) {
+      return handleStayOpsHttpError(res, err, "Failed to record refund on server.");
+    }
+  });
+
+  const handleUndoCheckoutRoute = async (req: any, res: any) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const out = await executeAuthoritativeUndoCheckout(buildStayOpsDeps(db), {
+        hotelId: ctx.effectiveHotelId,
+        stayId: String(req.params?.stayId || req.body?.checkinId || req.body?.bookingId || ""),
+        caller: ctx.caller,
+        payload: req.body || {},
+        idempotencyKey: req.body?.idempotencyKey || (req.headers["x-idempotency-key"] as string | undefined),
+        expectedRevision: req.body?.expectedRevision,
+      });
+      return res.status(out.status).json(out.body);
+    } catch (err: any) {
+      return handleStayOpsHttpError(res, err, "Failed to undo checkout on server.");
+    }
+  };
+  app.post("/api/billing/checkout/:stayId/undo", handleUndoCheckoutRoute);
+  app.post("/api/billing/checkout/undo", handleUndoCheckoutRoute);
 
   // Phase 3: Authoritative POS Order Upsert & Room Folio Sync
   app.post("/api/pos/orders", async (req, res) => {
@@ -9851,122 +9980,158 @@ async function startServer() {
 
     try {
       const db = await getMongoDatabase();
-      const doc = await db
-        .collection("pms_app_state")
-        .findOne({ _id: "FULL_PMS_BACKUP" as any });
-      const currentState = doc && doc.data ? doc.data : {};
-      const existingExpenses: any[] = Array.isArray(currentState.expenses)
-        ? currentState.expenses
-        : [];
-
-      if (
-        dedupeToken &&
-        existingExpenses.some(
-          (e) =>
-            e &&
-            (e.hotelId || "hotel-1") === auth.effectiveHotelId &&
-            (e.id === dedupeToken || e.idempotencyKey === dedupeToken)
-        )
-      ) {
-        return res.status(409).json({
-          success: false,
-          duplicate: true,
-          error: "Duplicate expense prevented: An expense with this reference already exists.",
+      let claimRecId: string | null = null;
+      if (dedupeKey) {
+        const claim = await claimIdempotencyKey({
+          db,
+          rawDb: rawMongoDb,
+          hotelId: auth.effectiveHotelId,
+          scope: "fin_expense_create",
+          key: dedupeToken,
+          isSandbox: IS_LOCAL_READONLY_SANDBOX,
         });
+        if (claim.action === "replay" && claim.cachedResponse) {
+          return res.status(claim.cachedResponse.status || 201).json(claim.cachedResponse.body);
+        }
+        claimRecId = claim.recordId || null;
       }
 
-      if (dedupeKey) processedFinanceIdempotencyKeys.add(dedupeKey);
+      const routeOut = await withStateWriteLock(async () => {
+        const doc = await db
+          .collection("pms_app_state")
+          .findOne({ _id: "FULL_PMS_BACKUP" as any });
+        const currentState = doc && doc.data ? doc.data : {};
+        const existingExpenses: any[] = Array.isArray(currentState.expenses)
+          ? currentState.expenses
+          : [];
 
-      const nowIso = new Date().toISOString();
-      const todayStr = nowIso.slice(0, 10);
-      const canApprove = canRoleApproveExpense(auth.caller.role);
+        if (
+          dedupeToken &&
+          existingExpenses.some(
+            (e) =>
+              e &&
+              (e.hotelId || "hotel-1") === auth.effectiveHotelId &&
+              (e.id === dedupeToken || e.idempotencyKey === dedupeToken)
+          )
+        ) {
+          return {
+            status: 409,
+            body: {
+              success: false,
+              duplicate: true,
+              error: "Duplicate expense prevented: An expense with this reference already exists.",
+            },
+          };
+        }
 
-      // Phase 5 Rule: Recording an expense defaults to Pending Approval & Unpaid unless caller is an approver who explicitly approved/paid it
-      const resolvedApprovalStatus =
-        canApprove && approvalStatus === "Approved" ? "Approved" : "Pending";
-      const resolvedPaymentStatus =
-        resolvedApprovalStatus === "Approved" && paymentStatus === "Paid" ? "Paid" : "Unpaid";
+        if (dedupeKey) processedFinanceIdempotencyKeys.add(dedupeKey);
 
-      const totalAmt = Number(parsedAmount.toFixed(2));
-      const paidAmt = resolvedPaymentStatus === "Paid" ? totalAmt : 0;
-      const outstandingAmt = Number((totalAmt - paidAmt).toFixed(2));
+        const nowIso = new Date().toISOString();
+        const todayStr = nowIso.slice(0, 10);
+        const canApprove = canRoleApproveExpense(auth.caller.role);
 
-      const expenseId = id ? String(id).trim() : `EXP-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-      const newExpense = {
-        id: expenseId,
-        hotelId: auth.effectiveHotelId,
-        expenseNo: `EXP-${1000 + existingExpenses.filter((e) => (e?.hotelId || "hotel-1") === auth.effectiveHotelId).length + 1}`,
-        department: String(department || "General Operations"),
-        category: cleanCategory,
-        subcategory: subcategory ? String(subcategory) : undefined,
-        vendorId: vendorId ? String(vendorId) : undefined,
-        vendorName: vendorName ? String(vendorName).trim() : undefined,
-        vendorGstNumber: vendorGstNumber ? String(vendorGstNumber).trim() : undefined,
-        invoiceReference: invoiceReference ? String(invoiceReference).trim() : undefined,
-        date: date ? String(date).slice(0, 10) : todayStr,
-        dueDate: dueDate ? String(dueDate).slice(0, 10) : date ? String(date).slice(0, 10) : todayStr,
-        description: cleanDescription,
-        baseAmount: baseAmount !== undefined ? Number(baseAmount) : totalAmt - Number(taxAmount || 0),
-        taxRate: taxRate !== undefined ? Number(taxRate) : 0,
-        taxAmount: taxAmount !== undefined ? Number(taxAmount) : 0,
-        gstAmount: taxAmount !== undefined ? Number(taxAmount) : 0,
-        amount: totalAmt,
-        amountPaid: paidAmt,
-        outstandingAmount: outstandingAmt,
-        paymentSource: paymentSource || "Bank Account",
-        paymentMethod: paymentMethod || "Bank Transfer",
-        paymentStatus: resolvedPaymentStatus,
-        paidDate: resolvedPaymentStatus === "Paid" ? todayStr : undefined,
-        paidBy: resolvedPaymentStatus === "Paid" ? auth.caller.username : undefined,
-        approvalStatus: resolvedApprovalStatus,
-        status: resolvedApprovalStatus,
-        approvedBy: resolvedApprovalStatus === "Approved" ? auth.caller.username : undefined,
-        approvedDate: resolvedApprovalStatus === "Approved" ? todayStr : undefined,
-        billFileName: billFileName || undefined,
-        billFileData: billFileData || undefined,
-        notes: notes ? String(notes) : undefined,
-        createdBy: auth.caller.username || auth.caller.role,
-        idempotencyKey: dedupeToken || expenseId,
-        auditHistory: [
-          {
-            action: "Expense Recorded",
-            status: `${resolvedApprovalStatus} / ${resolvedPaymentStatus}`,
-            performedBy: `${auth.caller.username} (${auth.caller.role})`,
-            dateTime: nowIso.replace("T", " ").slice(0, 19),
-            notes: cleanDescription,
+        // Phase 5 Rule: Recording an expense defaults to Pending Approval & Unpaid unless caller is an approver who explicitly approved/paid it
+        const resolvedApprovalStatus =
+          canApprove && approvalStatus === "Approved" ? "Approved" : "Pending";
+        const resolvedPaymentStatus =
+          resolvedApprovalStatus === "Approved" && paymentStatus === "Paid" ? "Paid" : "Unpaid";
+
+        const totalAmt = Number(parsedAmount.toFixed(2));
+        const paidAmt = resolvedPaymentStatus === "Paid" ? totalAmt : 0;
+        const outstandingAmt = Number((totalAmt - paidAmt).toFixed(2));
+
+        const expenseId = id ? String(id).trim() : `EXP-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+        const newExpense = {
+          id: expenseId,
+          hotelId: auth.effectiveHotelId,
+          expenseNo: `EXP-${1000 + existingExpenses.filter((e) => (e?.hotelId || "hotel-1") === auth.effectiveHotelId).length + 1}`,
+          department: String(department || "General Operations"),
+          category: cleanCategory,
+          subcategory: subcategory ? String(subcategory) : undefined,
+          vendorId: vendorId ? String(vendorId) : undefined,
+          vendorName: vendorName ? String(vendorName).trim() : undefined,
+          vendorGstNumber: vendorGstNumber ? String(vendorGstNumber).trim() : undefined,
+          invoiceReference: invoiceReference ? String(invoiceReference).trim() : undefined,
+          date: date ? String(date).slice(0, 10) : todayStr,
+          dueDate: dueDate ? String(dueDate).slice(0, 10) : date ? String(date).slice(0, 10) : todayStr,
+          description: cleanDescription,
+          baseAmount: baseAmount !== undefined ? Number(baseAmount) : totalAmt - Number(taxAmount || 0),
+          taxRate: taxRate !== undefined ? Number(taxRate) : 0,
+          taxAmount: taxAmount !== undefined ? Number(taxAmount) : 0,
+          gstAmount: taxAmount !== undefined ? Number(taxAmount) : 0,
+          amount: totalAmt,
+          amountPaid: paidAmt,
+          outstandingAmount: outstandingAmt,
+          paymentSource: paymentSource || "Bank Account",
+          paymentMethod: paymentMethod || "Bank Transfer",
+          paymentStatus: resolvedPaymentStatus,
+          paidDate: resolvedPaymentStatus === "Paid" ? todayStr : undefined,
+          paidBy: resolvedPaymentStatus === "Paid" ? auth.caller.username : undefined,
+          approvalStatus: resolvedApprovalStatus,
+          status: resolvedApprovalStatus,
+          approvedBy: resolvedApprovalStatus === "Approved" ? auth.caller.username : undefined,
+          approvedDate: resolvedApprovalStatus === "Approved" ? todayStr : undefined,
+          billFileName: billFileName || undefined,
+          billFileData: billFileData || undefined,
+          notes: notes ? String(notes) : undefined,
+          createdBy: auth.caller.username || auth.caller.role,
+          idempotencyKey: dedupeToken || expenseId,
+          auditHistory: [
+            {
+              action: "Expense Recorded",
+              status: `${resolvedApprovalStatus} / ${resolvedPaymentStatus}`,
+              performedBy: `${auth.caller.username} (${auth.caller.role})`,
+              dateTime: nowIso.replace("T", " ").slice(0, 19),
+              notes: cleanDescription,
+            },
+          ],
+        };
+
+        const updatedExpenses = [newExpense, ...existingExpenses];
+        currentState.expenses = updatedExpenses;
+        currentState._stateRevision = getStateRevision(currentState) + 1;
+
+        const auditEntry = appendFinancialAuditLog(
+          currentState,
+          auth.effectiveHotelId,
+          "Expense Created",
+          `${auth.caller.username} (${auth.caller.role})`,
+          `Recorded expense ${newExpense.expenseNo} (${cleanCategory}) for ₹${totalAmt} [Approval: ${resolvedApprovalStatus}, Payment: ${resolvedPaymentStatus}].`
+        );
+
+        await db.collection("pms_app_state").replaceOne(
+          { _id: "FULL_PMS_BACKUP" as any },
+          { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
+          { upsert: true }
+        );
+        memStateDoc = { _id: "FULL_PMS_BACKUP", data: { ...currentState }, updatedAt: nowIso };
+        await Promise.all([
+          syncCollectionDocs(db, "expenses", updatedExpenses),
+          syncCollectionDocs(db, "audit_logs", currentState.auditLogs),
+        ]);
+
+        return {
+          status: 201,
+          body: {
+            success: true,
+            stateRevision: currentState._stateRevision,
+            expense: newExpense,
+            auditLog: auditEntry,
           },
-        ],
-      };
-
-      const updatedExpenses = [newExpense, ...existingExpenses];
-      currentState.expenses = updatedExpenses;
-
-      const auditEntry = appendFinancialAuditLog(
-        currentState,
-        auth.effectiveHotelId,
-        "Expense Created",
-        `${auth.caller.username} (${auth.caller.role})`,
-        `Recorded expense ${newExpense.expenseNo} (${cleanCategory}) for ₹${totalAmt} [Approval: ${resolvedApprovalStatus}, Payment: ${resolvedPaymentStatus}].`
-      );
-
-      await db.collection("pms_app_state").replaceOne(
-        { _id: "FULL_PMS_BACKUP" as any },
-        { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
-        { upsert: true }
-      );
-      await Promise.all([
-        syncCollectionDocs(db, "expenses", updatedExpenses),
-        syncCollectionDocs(db, "audit_logs", currentState.auditLogs),
-      ]);
-
-      return res.status(201).json({
-        success: true,
-        expense: newExpense,
-        auditLog: auditEntry,
+        };
       });
+
+      if (claimRecId) {
+        if (routeOut.status >= 200 && routeOut.status < 300) {
+          await completeIdempotencyKey({ db, rawDb: rawMongoDb, recordId: claimRecId, response: routeOut, isSandbox: IS_LOCAL_READONLY_SANDBOX });
+        } else {
+          await releaseIdempotencyKey({ db, rawDb: rawMongoDb, recordId: claimRecId, isSandbox: IS_LOCAL_READONLY_SANDBOX });
+        }
+      }
+      return res.status(routeOut.status).json(routeOut.body);
     } catch (err: any) {
       if (dedupeKey) processedFinanceIdempotencyKeys.delete(dedupeKey);
-      return res.status(500).json({
+      return res.status(err instanceof IdempotencyConflictError ? 409 : 500).json({
         success: false,
         error: err?.message || "Failed to record expense",
       });
@@ -9985,93 +10150,101 @@ async function startServer() {
     const resolvedDecision = decision === "Rejected" ? "Rejected" : "Approved";
 
     try {
-      const db = await getMongoDatabase();
-      const doc = await db
-        .collection("pms_app_state")
-        .findOne({ _id: "FULL_PMS_BACKUP" as any });
-      const currentState = doc && doc.data ? doc.data : {};
-      const existingExpenses: any[] = Array.isArray(currentState.expenses)
-        ? currentState.expenses
-        : [];
+      const result = await withStateWriteLock(async () => {
+        const db = await getMongoDatabase();
+        const doc = await db
+          .collection("pms_app_state")
+          .findOne({ _id: "FULL_PMS_BACKUP" as any });
+        const currentState = doc && doc.data ? doc.data : {};
+        const existingExpenses: any[] = Array.isArray(currentState.expenses)
+          ? currentState.expenses
+          : [];
 
-      const expIndex = existingExpenses.findIndex(
-        (e) => e && (e.id === targetId || e.expenseNo === targetId)
-      );
-      if (expIndex === -1) {
-        return res.status(404).json({
-          success: false,
-          error: `Expense "${targetId}" not found.`,
-        });
-      }
+        const expIndex = existingExpenses.findIndex(
+          (e) => e && (e.id === targetId || e.expenseNo === targetId)
+        );
+        if (expIndex === -1) {
+          return {
+            status: 404,
+            body: { success: false, error: `Expense "${targetId}" not found.` },
+          };
+        }
 
-      const targetExp = existingExpenses[expIndex];
-      if ((targetExp.hotelId || "hotel-1") !== auth.effectiveHotelId) {
-        return res.status(403).json({
-          success: false,
-          error: "Forbidden: Cross-hotel expense approval is blocked.",
-        });
-      }
+        const targetExp = existingExpenses[expIndex];
+        if ((targetExp.hotelId || "hotel-1") !== auth.effectiveHotelId) {
+          return {
+            status: 403,
+            body: { success: false, error: "Forbidden: Cross-hotel expense approval is blocked." },
+          };
+        }
 
-      const nowIso = new Date().toISOString();
-      const todayStr = nowIso.slice(0, 10);
+        const nowIso = new Date().toISOString();
+        const todayStr = nowIso.slice(0, 10);
 
-      // Phase 5 Rule: An approved expense is NOT automatically a paid expense!
-      const prevPayStatus = targetExp.paymentStatus || "Unpaid";
-      const totalAmt = Number(targetExp.amount || 0);
-      const paidAmt = prevPayStatus === "Paid" ? totalAmt : Number(targetExp.amountPaid || 0);
-      const outstandingAmt =
-        resolvedDecision === "Rejected" ? 0 : Math.max(0, Number((totalAmt - paidAmt).toFixed(2)));
+        const prevPayStatus = targetExp.paymentStatus || "Unpaid";
+        const totalAmt = Number(targetExp.amount || 0);
+        const paidAmt = prevPayStatus === "Paid" ? totalAmt : Number(targetExp.amountPaid || 0);
+        const outstandingAmt =
+          resolvedDecision === "Rejected" ? 0 : Math.max(0, Number((totalAmt - paidAmt).toFixed(2)));
 
-      const prevHistory = Array.isArray(targetExp.auditHistory) ? targetExp.auditHistory : [];
-      const updatedExpense = {
-        ...targetExp,
-        approvalStatus: resolvedDecision,
-        status: resolvedDecision,
-        approvedBy: `${auth.caller.username} (${auth.caller.role})`,
-        approvedDate: todayStr,
-        approvalNotes: notes ? String(notes) : targetExp.approvalNotes,
-        paymentStatus: resolvedDecision === "Rejected" ? "Unpaid" : prevPayStatus,
-        amountPaid: paidAmt,
-        outstandingAmount: outstandingAmt,
-        auditHistory: [
-          ...prevHistory,
-          {
-            action: `Expense ${resolvedDecision}`,
-            status: `${resolvedDecision} / ${prevPayStatus}`,
-            performedBy: `${auth.caller.username} (${auth.caller.role})`,
-            dateTime: nowIso.replace("T", " ").slice(0, 19),
-            notes: notes ? String(notes) : `Marked ${resolvedDecision}`,
+        const prevHistory = Array.isArray(targetExp.auditHistory) ? targetExp.auditHistory : [];
+        const updatedExpense = {
+          ...targetExp,
+          approvalStatus: resolvedDecision,
+          status: resolvedDecision,
+          approvedBy: `${auth.caller.username} (${auth.caller.role})`,
+          approvedDate: todayStr,
+          approvalNotes: notes ? String(notes) : targetExp.approvalNotes,
+          paymentStatus: resolvedDecision === "Rejected" ? "Unpaid" : prevPayStatus,
+          amountPaid: paidAmt,
+          outstandingAmount: outstandingAmt,
+          auditHistory: [
+            ...prevHistory,
+            {
+              action: `Expense ${resolvedDecision}`,
+              status: `${resolvedDecision} / ${prevPayStatus}`,
+              performedBy: `${auth.caller.username} (${auth.caller.role})`,
+              dateTime: nowIso.replace("T", " ").slice(0, 19),
+              notes: notes ? String(notes) : `Marked ${resolvedDecision}`,
+            },
+          ],
+        };
+
+        const updatedExpenses = [...existingExpenses];
+        updatedExpenses[expIndex] = updatedExpense;
+        currentState.expenses = updatedExpenses;
+        currentState._stateRevision = getStateRevision(currentState) + 1;
+
+        const auditEntry = appendFinancialAuditLog(
+          currentState,
+          auth.effectiveHotelId,
+          `Expense ${resolvedDecision}`,
+          `${auth.caller.username} (${auth.caller.role})`,
+          `Expense ${updatedExpense.expenseNo || updatedExpense.id} (₹${totalAmt}) was ${resolvedDecision}. Payment status remains "${updatedExpense.paymentStatus}".`
+        );
+
+        await db.collection("pms_app_state").replaceOne(
+          { _id: "FULL_PMS_BACKUP" as any },
+          { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
+          { upsert: true }
+        );
+        memStateDoc = { _id: "FULL_PMS_BACKUP", data: { ...currentState }, updatedAt: nowIso };
+        await Promise.all([
+          syncCollectionDocs(db, "expenses", updatedExpenses),
+          syncCollectionDocs(db, "audit_logs", currentState.auditLogs),
+        ]);
+
+        return {
+          status: 200,
+          body: {
+            success: true,
+            stateRevision: currentState._stateRevision,
+            expense: updatedExpense,
+            auditLog: auditEntry,
           },
-        ],
-      };
-
-      const updatedExpenses = [...existingExpenses];
-      updatedExpenses[expIndex] = updatedExpense;
-      currentState.expenses = updatedExpenses;
-
-      const auditEntry = appendFinancialAuditLog(
-        currentState,
-        auth.effectiveHotelId,
-        `Expense ${resolvedDecision}`,
-        `${auth.caller.username} (${auth.caller.role})`,
-        `Expense ${updatedExpense.expenseNo || updatedExpense.id} (₹${totalAmt}) was ${resolvedDecision}. Payment status remains "${updatedExpense.paymentStatus}".`
-      );
-
-      await db.collection("pms_app_state").replaceOne(
-        { _id: "FULL_PMS_BACKUP" as any },
-        { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
-        { upsert: true }
-      );
-      await Promise.all([
-        syncCollectionDocs(db, "expenses", updatedExpenses),
-        syncCollectionDocs(db, "audit_logs", currentState.auditLogs),
-      ]);
-
-      return res.status(200).json({
-        success: true,
-        expense: updatedExpense,
-        auditLog: auditEntry,
+        };
       });
+      return res.status(result.status).json(result.body);
     } catch (err: any) {
       return res.status(500).json({
         success: false,
@@ -10100,145 +10273,162 @@ async function startServer() {
     }
 
     try {
-      const db = await getMongoDatabase();
-      const doc = await db
-        .collection("pms_app_state")
-        .findOne({ _id: "FULL_PMS_BACKUP" as any });
-      const currentState = doc && doc.data ? doc.data : {};
-      const existingExpenses: any[] = Array.isArray(currentState.expenses)
-        ? currentState.expenses
-        : [];
+      const result = await withStateWriteLock(async () => {
+        const db = await getMongoDatabase();
+        const doc = await db
+          .collection("pms_app_state")
+          .findOne({ _id: "FULL_PMS_BACKUP" as any });
+        const currentState = doc && doc.data ? doc.data : {};
+        const existingExpenses: any[] = Array.isArray(currentState.expenses)
+          ? currentState.expenses
+          : [];
 
-      const expIndex = existingExpenses.findIndex(
-        (e) => e && (e.id === targetId || e.expenseNo === targetId)
-      );
-      if (expIndex === -1) {
-        return res.status(404).json({
-          success: false,
-          error: `Expense "${targetId}" not found.`,
-        });
-      }
+        const expIndex = existingExpenses.findIndex(
+          (e) => e && (e.id === targetId || e.expenseNo === targetId)
+        );
+        if (expIndex === -1) {
+          return {
+            status: 404,
+            body: { success: false, error: `Expense "${targetId}" not found.` },
+          };
+        }
 
-      const targetExp = existingExpenses[expIndex];
-      if ((targetExp.hotelId || "hotel-1") !== auth.effectiveHotelId) {
-        return res.status(403).json({
-          success: false,
-          error: "Forbidden: Cross-hotel expense payment is blocked.",
-        });
-      }
+        const targetExp = existingExpenses[expIndex];
+        if ((targetExp.hotelId || "hotel-1") !== auth.effectiveHotelId) {
+          return {
+            status: 403,
+            body: { success: false, error: "Forbidden: Cross-hotel expense payment is blocked." },
+          };
+        }
 
-      const approval = targetExp.approvalStatus || targetExp.status || "Pending";
-      if (approval !== "Approved") {
-        return res.status(400).json({
-          success: false,
-          error: `Validation Error: Cannot disburse payment for an expense with status "${approval}". Expense must be Approved first.`,
-        });
-      }
+        const approval = targetExp.approvalStatus || targetExp.status || "Pending";
+        if (approval !== "Approved") {
+          return {
+            status: 400,
+            body: {
+              success: false,
+              error: `Validation Error: Cannot disburse payment for an expense with status "${approval}". Expense must be Approved first.`,
+            },
+          };
+        }
 
-      const totalAmt = Number(targetExp.amount || 0);
-      const prevPaid =
-        targetExp.paymentStatus === "Paid" ? totalAmt : Number(targetExp.amountPaid || 0);
-      const remainingBefore = Math.max(0, Number((totalAmt - prevPaid).toFixed(2)));
+        const totalAmt = Number(targetExp.amount || 0);
+        const prevPaid =
+          targetExp.paymentStatus === "Paid" ? totalAmt : Number(targetExp.amountPaid || 0);
+        const remainingBefore = Math.max(0, Number((totalAmt - prevPaid).toFixed(2)));
 
-      if (remainingBefore <= 0.01) {
-        return res.status(409).json({
-          success: false,
-          duplicate: true,
-          error: "Duplicate payment prevented: This expense is already fully paid.",
-        });
-      }
+        if (remainingBefore <= 0.01) {
+          return {
+            status: 409,
+            body: {
+              success: false,
+              duplicate: true,
+              error: "Duplicate payment prevented: This expense is already fully paid.",
+            },
+          };
+        }
 
-      const payAmt =
-        amount !== undefined && amount !== null
-          ? Number(Number(amount).toFixed(2))
-          : remainingBefore;
+        const payAmt =
+          amount !== undefined && amount !== null
+            ? Number(Number(amount).toFixed(2))
+            : remainingBefore;
 
-      if (!Number.isFinite(payAmt) || payAmt <= 0 || payAmt > remainingBefore + 0.01) {
-        return res.status(400).json({
-          success: false,
-          error: `Validation Error: Payment amount (₹${payAmt}) must be positive and cannot exceed remaining payable (₹${remainingBefore}).`,
-        });
-      }
+        if (!Number.isFinite(payAmt) || payAmt <= 0 || payAmt > remainingBefore + 0.01) {
+          return {
+            status: 400,
+            body: {
+              success: false,
+              error: `Validation Error: Payment amount (₹${payAmt}) must be positive and cannot exceed remaining payable (₹${remainingBefore}).`,
+            },
+          };
+        }
 
-      if (dedupeKey) processedFinanceIdempotencyKeys.add(dedupeKey);
+        if (dedupeKey) processedFinanceIdempotencyKeys.add(dedupeKey);
 
-      const nowIso = new Date().toISOString();
-      const todayStr = nowIso.slice(0, 10);
-      const newPaid = Number((prevPaid + payAmt).toFixed(2));
-      const newOutstanding = Math.max(0, Number((totalAmt - newPaid).toFixed(2)));
-      const newPayStatus = newOutstanding <= 0.01 ? "Paid" : "Partially Paid";
-      const chosenMethod = String(paymentMethod || targetExp.paymentMethod || "Bank Transfer");
-      const chosenSource = String(paymentSource || targetExp.paymentSource || "Bank Account");
+        const nowIso = new Date().toISOString();
+        const todayStr = nowIso.slice(0, 10);
+        const newPaid = Number((prevPaid + payAmt).toFixed(2));
+        const newOutstanding = Math.max(0, Number((totalAmt - newPaid).toFixed(2)));
+        const newPayStatus = newOutstanding <= 0.01 ? "Paid" : "Partially Paid";
+        const chosenMethod = String(paymentMethod || targetExp.paymentMethod || "Bank Transfer");
+        const chosenSource = String(paymentSource || targetExp.paymentSource || "Bank Account");
 
-      const prevHistory = Array.isArray(targetExp.auditHistory) ? targetExp.auditHistory : [];
-      const updatedExpense = {
-        ...targetExp,
-        amountPaid: newPaid,
-        outstandingAmount: newOutstanding,
-        paymentStatus: newPayStatus,
-        paymentMethod: chosenMethod,
-        paymentSource: chosenSource,
-        paidDate: todayStr,
-        paidBy: `${auth.caller.username} (${auth.caller.role})`,
-        paymentReference: referenceNo ? String(referenceNo) : targetExp.paymentReference,
-        auditHistory: [
-          ...prevHistory,
-          {
-            action: "Expense Payment Disbursed",
-            status: `Approved / ${newPayStatus}`,
-            performedBy: `${auth.caller.username} (${auth.caller.role})`,
-            dateTime: nowIso.replace("T", " ").slice(0, 19),
-            notes: `Paid ₹${payAmt} via ${chosenMethod}. Remaining payable: ₹${newOutstanding}.`,
-          },
-        ],
-      };
-
-      const updatedExpenses = [...existingExpenses];
-      updatedExpenses[expIndex] = updatedExpense;
-      currentState.expenses = updatedExpenses;
-
-      // If paid via Petty Cash, record linked Petty Cash outflow with sourceId to prevent duplication
-      if (chosenMethod.toLowerCase().includes("petty") || chosenSource.toLowerCase().includes("petty")) {
-        const existingPetty: any[] = Array.isArray(currentState.pettyCash) ? currentState.pettyCash : [];
-        const pcEntry = {
-          id: `PC-EXP-${Date.now()}`,
-          hotelId: auth.effectiveHotelId,
-          date: todayStr,
-          type: "Outflow",
-          category: updatedExpense.category,
-          amount: payAmt,
-          handler: auth.caller.username,
-          notes: `[${updatedExpense.expenseNo || updatedExpense.id}] ${updatedExpense.description}`,
-          approvedBy: updatedExpense.approvedBy || auth.caller.username,
-          sourceType: "expense",
-          sourceId: updatedExpense.id,
+        const prevHistory = Array.isArray(targetExp.auditHistory) ? targetExp.auditHistory : [];
+        const updatedExpense = {
+          ...targetExp,
+          amountPaid: newPaid,
+          outstandingAmount: newOutstanding,
+          paymentStatus: newPayStatus,
+          paymentMethod: chosenMethod,
+          paymentSource: chosenSource,
+          paidDate: todayStr,
+          paidBy: `${auth.caller.username} (${auth.caller.role})`,
+          paymentReference: referenceNo ? String(referenceNo) : targetExp.paymentReference,
+          auditHistory: [
+            ...prevHistory,
+            {
+              action: "Expense Payment Disbursed",
+              status: `Approved / ${newPayStatus}`,
+              performedBy: `${auth.caller.username} (${auth.caller.role})`,
+              dateTime: nowIso.replace("T", " ").slice(0, 19),
+              notes: `Paid ₹${payAmt} via ${chosenMethod}. Remaining payable: ₹${newOutstanding}.`,
+            },
+          ],
         };
-        currentState.pettyCash = [pcEntry, ...existingPetty];
-      }
 
-      const auditEntry = appendFinancialAuditLog(
-        currentState,
-        auth.effectiveHotelId,
-        "Expense Payment Recorded",
-        `${auth.caller.username} (${auth.caller.role})`,
-        `Disbursed ₹${payAmt} via ${chosenMethod} for expense ${updatedExpense.expenseNo || updatedExpense.id}. Status: ${newPayStatus} (Remaining: ₹${newOutstanding}).`
-      );
+        const updatedExpenses = [...existingExpenses];
+        updatedExpenses[expIndex] = updatedExpense;
+        currentState.expenses = updatedExpenses;
+        currentState._stateRevision = getStateRevision(currentState) + 1;
 
-      await db.collection("pms_app_state").replaceOne(
-        { _id: "FULL_PMS_BACKUP" as any },
-        { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
-        { upsert: true }
-      );
-      await Promise.all([
-        syncCollectionDocs(db, "expenses", updatedExpenses),
-        syncCollectionDocs(db, "audit_logs", currentState.auditLogs),
-      ]);
+        if (chosenMethod.toLowerCase().includes("petty") || chosenSource.toLowerCase().includes("petty")) {
+          const existingPetty: any[] = Array.isArray(currentState.pettyCash) ? currentState.pettyCash : [];
+          const pcEntry = {
+            id: `PC-EXP-${Date.now()}`,
+            hotelId: auth.effectiveHotelId,
+            date: todayStr,
+            type: "Outflow",
+            category: updatedExpense.category,
+            amount: payAmt,
+            handler: auth.caller.username,
+            notes: `[${updatedExpense.expenseNo || updatedExpense.id}] ${updatedExpense.description}`,
+            approvedBy: updatedExpense.approvedBy || auth.caller.username,
+            sourceType: "expense",
+            sourceId: updatedExpense.id,
+          };
+          currentState.pettyCash = [pcEntry, ...existingPetty];
+        }
 
-      return res.status(200).json({
-        success: true,
-        expense: updatedExpense,
-        auditLog: auditEntry,
+        const auditEntry = appendFinancialAuditLog(
+          currentState,
+          auth.effectiveHotelId,
+          "Expense Payment Recorded",
+          `${auth.caller.username} (${auth.caller.role})`,
+          `Disbursed ₹${payAmt} via ${chosenMethod} for expense ${updatedExpense.expenseNo || updatedExpense.id}. Status: ${newPayStatus} (Remaining: ₹${newOutstanding}).`
+        );
+
+        await db.collection("pms_app_state").replaceOne(
+          { _id: "FULL_PMS_BACKUP" as any },
+          { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
+          { upsert: true }
+        );
+        memStateDoc = { _id: "FULL_PMS_BACKUP", data: { ...currentState }, updatedAt: nowIso };
+        await Promise.all([
+          syncCollectionDocs(db, "expenses", updatedExpenses),
+          syncCollectionDocs(db, "audit_logs", currentState.auditLogs),
+        ]);
+
+        return {
+          status: 200,
+          body: {
+            success: true,
+            stateRevision: currentState._stateRevision,
+            expense: updatedExpense,
+            auditLog: auditEntry,
+          },
+        };
       });
+      return res.status(result.status).json(result.body);
     } catch (err: any) {
       if (dedupeKey) processedFinanceIdempotencyKeys.delete(dedupeKey);
       return res.status(500).json({
@@ -10269,136 +10459,195 @@ async function startServer() {
 
     try {
       const db = await getMongoDatabase();
-      const doc = await db
-        .collection("pms_app_state")
-        .findOne({ _id: "FULL_PMS_BACKUP" as any });
-      const currentState = doc && doc.data ? doc.data : {};
-      const existingInvoices: any[] = Array.isArray(currentState.invoices)
-        ? currentState.invoices
-        : [];
-
-      const invIndex = existingInvoices.findIndex(
-        (i) => i && (i.id === targetId || i.invoiceNumber === targetId)
-      );
-      if (invIndex === -1) {
-        return res.status(404).json({
-          success: false,
-          error: `Invoice "${targetId}" not found.`,
+      let claimRecId: string | null = null;
+      if (requestId) {
+        const claim = await claimIdempotencyKey({
+          db,
+          rawDb: rawMongoDb,
+          hotelId: auth.effectiveHotelId,
+          scope: "fin_inv_pay",
+          key: String(requestId).trim(),
+          isSandbox: IS_LOCAL_READONLY_SANDBOX,
         });
+        if (claim.action === "replay" && claim.cachedResponse) {
+          return res.status(claim.cachedResponse.status || 200).json(claim.cachedResponse.body);
+        }
+        claimRecId = claim.recordId || null;
       }
 
-      const targetInv = existingInvoices[invIndex];
-      if ((targetInv.hotelId || "hotel-1") !== auth.effectiveHotelId) {
-        return res.status(403).json({
-          success: false,
-          error: "Forbidden: Cross-hotel invoice settlement is blocked.",
-        });
-      }
+      const routeOut = await withStateWriteLock(async () => {
+        const doc = await db
+          .collection("pms_app_state")
+          .findOne({ _id: "FULL_PMS_BACKUP" as any });
+        const currentState = doc && doc.data ? doc.data : {};
+        const existingInvoices: any[] = Array.isArray(currentState.invoices)
+          ? currentState.invoices
+          : [];
 
-      const finalAmt = Math.max(0, Number(targetInv.finalAmount ?? targetInv.totalAmount ?? 0));
-      let prevPaid = 0;
-      if (targetInv.amountPaid !== undefined && targetInv.amountPaid !== null) {
-        prevPaid = Number(targetInv.amountPaid);
-      } else if (targetInv.isPaid || targetInv.paymentStatus === "Paid") {
-        prevPaid = finalAmt;
-      } else if (targetInv.pendingAmount !== undefined && targetInv.pendingAmount !== null) {
-        prevPaid = Math.max(0, finalAmt - Number(targetInv.pendingAmount));
-      } else if (targetInv.advancePaid !== undefined && targetInv.advancePaid !== null) {
-        prevPaid = Number(targetInv.advancePaid);
-      }
+        const invIndex = existingInvoices.findIndex(
+          (i) => i && (i.id === targetId || i.invoiceNumber === targetId)
+        );
+        if (invIndex === -1) {
+          return {
+            status: 404,
+            body: { success: false, error: `Invoice "${targetId}" not found.` },
+          };
+        }
 
-      const remainingBefore = Math.max(0, Number((finalAmt - prevPaid).toFixed(2)));
-      if (remainingBefore <= 0.01) {
-        return res.status(409).json({
-          success: false,
-          duplicate: true,
-          error: "Duplicate payment prevented: Invoice is already settled in full.",
-        });
-      }
+        const targetInv = existingInvoices[invIndex];
+        if ((targetInv.hotelId || "hotel-1") !== auth.effectiveHotelId) {
+          return {
+            status: 403,
+            body: { success: false, error: "Forbidden: Cross-hotel invoice settlement is blocked." },
+          };
+        }
 
-      const payAmt =
-        amount !== undefined && amount !== null
-          ? Number(Number(amount).toFixed(2))
-          : remainingBefore;
+        const finalAmt = Math.max(0, Number(targetInv.finalAmount ?? targetInv.totalAmount ?? 0));
+        let prevPaid = 0;
+        if (targetInv.amountPaid !== undefined && targetInv.amountPaid !== null) {
+          prevPaid = Number(targetInv.amountPaid);
+        } else if (targetInv.isPaid || targetInv.paymentStatus === "Paid") {
+          prevPaid = finalAmt;
+        } else if (targetInv.pendingAmount !== undefined && targetInv.pendingAmount !== null) {
+          prevPaid = Math.max(0, finalAmt - Number(targetInv.pendingAmount));
+        } else if (targetInv.advancePaid !== undefined && targetInv.advancePaid !== null) {
+          prevPaid = Number(targetInv.advancePaid);
+        }
 
-      if (!Number.isFinite(payAmt) || payAmt <= 0 || payAmt > remainingBefore + 0.01) {
-        return res.status(400).json({
-          success: false,
-          error: `Validation Error: Payment amount (₹${payAmt}) must be positive and cannot exceed remaining receivable (₹${remainingBefore}).`,
-        });
-      }
+        const remainingBefore = Math.max(0, Number((finalAmt - prevPaid).toFixed(2)));
+        if (remainingBefore <= 0.01) {
+          return {
+            status: 409,
+            body: {
+              success: false,
+              duplicate: true,
+              error: "Duplicate payment prevented: Invoice is already settled in full.",
+            },
+          };
+        }
 
-      if (dedupeKey) processedFinanceIdempotencyKeys.add(dedupeKey);
+        const payAmt =
+          amount !== undefined && amount !== null
+            ? Number(Number(amount).toFixed(2))
+            : remainingBefore;
 
-      const nowIso = new Date().toISOString();
-      const todayStr = nowIso.slice(0, 10);
-      const newPaid = Number((prevPaid + payAmt).toFixed(2));
-      const newOutstanding = Math.max(0, Number((finalAmt - newPaid).toFixed(2)));
-      const isNowFullyPaid = newOutstanding <= 0.01;
-      const chosenMethod = String(paymentMethod || targetInv.paymentMethod || "Cash");
+        if (!Number.isFinite(payAmt) || payAmt <= 0 || payAmt > remainingBefore + 0.01) {
+          return {
+            status: 400,
+            body: {
+              success: false,
+              error: `Validation Error: Payment amount (₹${payAmt}) must be positive and cannot exceed remaining receivable (₹${remainingBefore}).`,
+            },
+          };
+        }
 
-      const prevHistory = Array.isArray(targetInv.paymentHistory) ? [...targetInv.paymentHistory] : [];
-      if (prevHistory.length === 0 && prevPaid > 0) {
-        prevHistory.push({
-          id: `PH-INIT-${targetInv.id}`,
-          amount: prevPaid,
-          paymentMethod: targetInv.paymentMethod || "Cash",
-          date: (targetInv.dateCreated || todayStr).slice(0, 10),
-          notes: "Initial / Advance Payment",
-        });
-      }
+        if (dedupeKey) processedFinanceIdempotencyKeys.add(dedupeKey);
 
-      prevHistory.push({
-        id: `PH-${Date.now()}`,
-        amount: payAmt,
-        paymentMethod: chosenMethod,
-        date: todayStr,
-        referenceNo: referenceNo ? String(referenceNo) : undefined,
-        recordedBy: `${auth.caller.username} (${auth.caller.role})`,
-        notes: notes ? String(notes) : isNowFullyPaid ? "Final Invoice Settlement" : "Partial Invoice Payment",
+        const nowIso = new Date().toISOString();
+        const todayStr = nowIso.slice(0, 10);
+        const newPaid = Number((prevPaid + payAmt).toFixed(2));
+        const newOutstanding = Math.max(0, Number((finalAmt - newPaid).toFixed(2)));
+        const isNowFullyPaid = newOutstanding <= 0.01;
+        const chosenMethod = String(paymentMethod || targetInv.paymentMethod || "Cash");
+        const newPayId = `PAY-INV-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+
+        const prevHistory = Array.isArray(targetInv.paymentHistory) ? [...targetInv.paymentHistory] : [];
+        if (prevHistory.length === 0 && prevPaid > 0) {
+          prevHistory.push({
+            id: `PH-INIT-${targetInv.id}`,
+            amount: prevPaid,
+            paymentMethod: targetInv.paymentMethod || "Cash",
+            date: (targetInv.dateCreated || todayStr).slice(0, 10),
+            notes: "Initial / Advance Payment",
+          });
+        }
+
+        const newPayRow = {
+          id: newPayId,
+          amount: payAmt,
+          paymentMethod: chosenMethod,
+          date: todayStr,
+          referenceNo: referenceNo ? String(referenceNo) : undefined,
+          recordedBy: `${auth.caller.username} (${auth.caller.role})`,
+          notes: notes ? String(notes) : isNowFullyPaid ? "Final Invoice Settlement" : "Partial Invoice Payment",
+        };
+        prevHistory.push(newPayRow);
+
+        const updatedInvoice = {
+          ...targetInv,
+          paidAmount: newPaid,
+          amountPaid: newPaid,
+          outstandingAmount: newOutstanding,
+          pendingAmount: newOutstanding,
+          isPaid: isNowFullyPaid,
+          paymentStatus: isNowFullyPaid ? "Paid" : "Partially Paid",
+          paymentMethod: chosenMethod,
+          paymentHistory: prevHistory,
+        };
+
+        const updatedInvoices = [...existingInvoices];
+        updatedInvoices[invIndex] = updatedInvoice;
+        currentState.invoices = updatedInvoices;
+        currentState._stateRevision = getStateRevision(currentState) + 1;
+
+        const stayKey = String(targetInv.bookingId || targetInv.checkInId || targetInv.id);
+        await upsertPaymentLedgerEntries(
+          db,
+          buildLedgerDocsFromStayPayments({
+            hotelId: auth.effectiveHotelId,
+            stayKey,
+            bookingId: targetInv.bookingId,
+            checkinId: targetInv.checkInId,
+            invoiceId: updatedInvoice.id,
+            invoiceNumber: updatedInvoice.invoiceNumber,
+            defaultEntryType: "invoice_payment",
+            recordedBy: `${auth.caller.username} (${auth.caller.role})`,
+            nowIso,
+            payments: [newPayRow],
+          })
+        );
+
+        const auditEntry = appendFinancialAuditLog(
+          currentState,
+          auth.effectiveHotelId,
+          "Invoice Payment Received",
+          `${auth.caller.username} (${auth.caller.role})`,
+          `Collected ₹${payAmt} via ${chosenMethod} against Invoice ${updatedInvoice.invoiceNumber || updatedInvoice.id} (${updatedInvoice.guestName}). Total Paid: ₹${newPaid}, Remaining Receivable: ₹${newOutstanding}.`
+        );
+
+        await db.collection("pms_app_state").replaceOne(
+          { _id: "FULL_PMS_BACKUP" as any },
+          { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
+          { upsert: true }
+        );
+        memStateDoc = { _id: "FULL_PMS_BACKUP", data: { ...currentState }, updatedAt: nowIso };
+        await Promise.all([
+          syncCollectionDocs(db, "invoices", updatedInvoices),
+          syncCollectionDocs(db, "audit_logs", currentState.auditLogs),
+        ]);
+
+        return {
+          status: 200,
+          body: {
+            success: true,
+            stateRevision: currentState._stateRevision,
+            invoice: updatedInvoice,
+            auditLog: auditEntry,
+          },
+        };
       });
 
-      const updatedInvoice = {
-        ...targetInv,
-        amountPaid: newPaid,
-        outstandingAmount: newOutstanding,
-        pendingAmount: newOutstanding,
-        isPaid: isNowFullyPaid,
-        paymentStatus: isNowFullyPaid ? "Paid" : "Partially Paid",
-        paymentMethod: chosenMethod,
-        paymentHistory: prevHistory,
-      };
-
-      const updatedInvoices = [...existingInvoices];
-      updatedInvoices[invIndex] = updatedInvoice;
-      currentState.invoices = updatedInvoices;
-
-      const auditEntry = appendFinancialAuditLog(
-        currentState,
-        auth.effectiveHotelId,
-        "Invoice Payment Received",
-        `${auth.caller.username} (${auth.caller.role})`,
-        `Collected ₹${payAmt} via ${chosenMethod} against Invoice ${updatedInvoice.invoiceNumber || updatedInvoice.id} (${updatedInvoice.guestName}). Total Paid: ₹${newPaid}, Remaining Receivable: ₹${newOutstanding}.`
-      );
-
-      await db.collection("pms_app_state").replaceOne(
-        { _id: "FULL_PMS_BACKUP" as any },
-        { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
-        { upsert: true }
-      );
-      await Promise.all([
-        syncCollectionDocs(db, "invoices", updatedInvoices),
-        syncCollectionDocs(db, "audit_logs", currentState.auditLogs),
-      ]);
-
-      return res.status(200).json({
-        success: true,
-        invoice: updatedInvoice,
-        auditLog: auditEntry,
-      });
+      if (claimRecId) {
+        if (routeOut.status >= 200 && routeOut.status < 300) {
+          await completeIdempotencyKey({ db, rawDb: rawMongoDb, recordId: claimRecId, response: routeOut, isSandbox: IS_LOCAL_READONLY_SANDBOX });
+        } else {
+          await releaseIdempotencyKey({ db, rawDb: rawMongoDb, recordId: claimRecId, isSandbox: IS_LOCAL_READONLY_SANDBOX });
+        }
+      }
+      return res.status(routeOut.status).json(routeOut.body);
     } catch (err: any) {
       if (dedupeKey) processedFinanceIdempotencyKeys.delete(dedupeKey);
-      return res.status(500).json({
+      return res.status(err instanceof IdempotencyConflictError ? 409 : 500).json({
         success: false,
         error: err?.message || "Failed to record invoice payment",
       });
@@ -10425,107 +10674,122 @@ async function startServer() {
     }
 
     try {
-      const db = await getMongoDatabase();
-      const doc = await db
-        .collection("pms_app_state")
-        .findOne({ _id: "FULL_PMS_BACKUP" as any });
-      const currentState = doc && doc.data ? doc.data : {};
-      const existingPurchases: any[] = Array.isArray(currentState.inventoryPurchases)
-        ? currentState.inventoryPurchases
-        : [];
+      const result = await withStateWriteLock(async () => {
+        const db = await getMongoDatabase();
+        const doc = await db
+          .collection("pms_app_state")
+          .findOne({ _id: "FULL_PMS_BACKUP" as any });
+        const currentState = doc && doc.data ? doc.data : {};
+        const existingPurchases: any[] = Array.isArray(currentState.inventoryPurchases)
+          ? currentState.inventoryPurchases
+          : [];
 
-      const purIndex = existingPurchases.findIndex(
-        (p) => p && (p.id === targetId || p.purchaseNumber === targetId)
-      );
-      if (purIndex === -1) {
-        return res.status(404).json({
-          success: false,
-          error: `Inventory Purchase "${targetId}" not found.`,
-        });
-      }
+        const purIndex = existingPurchases.findIndex(
+          (p) => p && (p.id === targetId || p.purchaseNumber === targetId)
+        );
+        if (purIndex === -1) {
+          return {
+            status: 404,
+            body: { success: false, error: `Inventory Purchase "${targetId}" not found.` },
+          };
+        }
 
-      const targetPur = existingPurchases[purIndex];
-      if ((targetPur.hotelId || "hotel-1") !== auth.effectiveHotelId) {
-        return res.status(403).json({
-          success: false,
-          error: "Forbidden: Cross-hotel supplier payment is blocked.",
-        });
-      }
+        const targetPur = existingPurchases[purIndex];
+        if ((targetPur.hotelId || "hotel-1") !== auth.effectiveHotelId) {
+          return {
+            status: 403,
+            body: { success: false, error: "Forbidden: Cross-hotel supplier payment is blocked." },
+          };
+        }
 
-      const grandTotal = Math.max(0, Number(targetPur.grandTotal || 0));
-      const prevPaid =
-        String(targetPur.paymentStatus || "").toLowerCase() === "paid"
-          ? grandTotal
-          : Number(targetPur.amountPaid || 0);
-      const remainingBefore = Math.max(0, Number((grandTotal - prevPaid).toFixed(2)));
+        const grandTotal = Math.max(0, Number(targetPur.grandTotal || 0));
+        const prevPaid =
+          String(targetPur.paymentStatus || "").toLowerCase() === "paid"
+            ? grandTotal
+            : Number(targetPur.amountPaid || 0);
+        const remainingBefore = Math.max(0, Number((grandTotal - prevPaid).toFixed(2)));
 
-      if (remainingBefore <= 0.01) {
-        return res.status(409).json({
-          success: false,
-          duplicate: true,
-          error: "Duplicate payment prevented: Inventory purchase bill is already fully paid.",
-        });
-      }
+        if (remainingBefore <= 0.01) {
+          return {
+            status: 409,
+            body: {
+              success: false,
+              duplicate: true,
+              error: "Duplicate payment prevented: Inventory purchase bill is already fully paid.",
+            },
+          };
+        }
 
-      const payAmt =
-        amount !== undefined && amount !== null
-          ? Number(Number(amount).toFixed(2))
-          : remainingBefore;
+        const payAmt =
+          amount !== undefined && amount !== null
+            ? Number(Number(amount).toFixed(2))
+            : remainingBefore;
 
-      if (!Number.isFinite(payAmt) || payAmt <= 0 || payAmt > remainingBefore + 0.01) {
-        return res.status(400).json({
-          success: false,
-          error: `Validation Error: Payment amount (₹${payAmt}) must be positive and cannot exceed remaining payable (₹${remainingBefore}).`,
-        });
-      }
+        if (!Number.isFinite(payAmt) || payAmt <= 0 || payAmt > remainingBefore + 0.01) {
+          return {
+            status: 400,
+            body: {
+              success: false,
+              error: `Validation Error: Payment amount (₹${payAmt}) must be positive and cannot exceed remaining payable (₹${remainingBefore}).`,
+            },
+          };
+        }
 
-      if (dedupeKey) processedFinanceIdempotencyKeys.add(dedupeKey);
+        if (dedupeKey) processedFinanceIdempotencyKeys.add(dedupeKey);
 
-      const nowIso = new Date().toISOString();
-      const todayStr = nowIso.slice(0, 10);
-      const newPaid = Number((prevPaid + payAmt).toFixed(2));
-      const newOutstanding = Math.max(0, Number((grandTotal - newPaid).toFixed(2)));
-      const newStatus = newOutstanding <= 0.01 ? "Paid" : "Partially Paid";
-      const chosenMethod = String(paymentMethod || targetPur.paymentMethod || "Bank Transfer");
+        const nowIso = new Date().toISOString();
+        const todayStr = nowIso.slice(0, 10);
+        const newPaid = Number((prevPaid + payAmt).toFixed(2));
+        const newOutstanding = Math.max(0, Number((grandTotal - newPaid).toFixed(2)));
+        const newStatus = newOutstanding <= 0.01 ? "Paid" : "Partially Paid";
+        const chosenMethod = String(paymentMethod || targetPur.paymentMethod || "Bank Transfer");
 
-      const updatedPurchase = {
-        ...targetPur,
-        amountPaid: newPaid,
-        outstandingAmount: newOutstanding,
-        paymentStatus: newStatus,
-        paymentMethod: chosenMethod,
-        paidDate: todayStr,
-        paidBy: `${auth.caller.username} (${auth.caller.role})`,
-        paymentReference: referenceNo ? String(referenceNo) : targetPur.paymentReference,
-      };
+        const updatedPurchase = {
+          ...targetPur,
+          amountPaid: newPaid,
+          outstandingAmount: newOutstanding,
+          paymentStatus: newStatus,
+          paymentMethod: chosenMethod,
+          paidDate: todayStr,
+          paidBy: `${auth.caller.username} (${auth.caller.role})`,
+          paymentReference: referenceNo ? String(referenceNo) : targetPur.paymentReference,
+        };
 
-      const updatedPurchases = [...existingPurchases];
-      updatedPurchases[purIndex] = updatedPurchase;
-      currentState.inventoryPurchases = updatedPurchases;
+        const updatedPurchases = [...existingPurchases];
+        updatedPurchases[purIndex] = updatedPurchase;
+        currentState.inventoryPurchases = updatedPurchases;
+        currentState._stateRevision = getStateRevision(currentState) + 1;
 
-      const auditEntry = appendFinancialAuditLog(
-        currentState,
-        auth.effectiveHotelId,
-        "Supplier Purchase Payment Recorded",
-        `${auth.caller.username} (${auth.caller.role})`,
-        `Paid ₹${payAmt} via ${chosenMethod} to supplier "${updatedPurchase.supplierName}" for PO ${updatedPurchase.purchaseNumber}. Remaining Payable: ₹${newOutstanding}.`
-      );
+        const auditEntry = appendFinancialAuditLog(
+          currentState,
+          auth.effectiveHotelId,
+          "Supplier Purchase Payment Recorded",
+          `${auth.caller.username} (${auth.caller.role})`,
+          `Paid ₹${payAmt} via ${chosenMethod} to supplier "${updatedPurchase.supplierName}" for PO ${updatedPurchase.purchaseNumber}. Remaining Payable: ₹${newOutstanding}.`
+        );
 
-      await db.collection("pms_app_state").replaceOne(
-        { _id: "FULL_PMS_BACKUP" as any },
-        { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
-        { upsert: true }
-      );
-      await Promise.all([
-        syncCollectionDocs(db, "inventory_purchases", updatedPurchases),
-        syncCollectionDocs(db, "audit_logs", currentState.auditLogs),
-      ]);
+        await db.collection("pms_app_state").replaceOne(
+          { _id: "FULL_PMS_BACKUP" as any },
+          { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
+          { upsert: true }
+        );
+        memStateDoc = { _id: "FULL_PMS_BACKUP", data: { ...currentState }, updatedAt: nowIso };
+        await Promise.all([
+          syncCollectionDocs(db, "inventory_purchases", updatedPurchases),
+          syncCollectionDocs(db, "audit_logs", currentState.auditLogs),
+        ]);
 
-      return res.status(200).json({
-        success: true,
-        purchase: updatedPurchase,
-        auditLog: auditEntry,
+        return {
+          status: 200,
+          body: {
+            success: true,
+            stateRevision: currentState._stateRevision,
+            purchase: updatedPurchase,
+            auditLog: auditEntry,
+          },
+        };
       });
+      return res.status(result.status).json(result.body);
     } catch (err: any) {
       if (dedupeKey) processedFinanceIdempotencyKeys.delete(dedupeKey);
       return res.status(500).json({
@@ -10584,65 +10848,74 @@ async function startServer() {
     }
 
     try {
-      const db = await getMongoDatabase();
-      const doc = await db
-        .collection("pms_app_state")
-        .findOne({ _id: "FULL_PMS_BACKUP" as any });
-      const currentState = doc && doc.data ? doc.data : {};
-      const existingOwnerPayments: any[] = Array.isArray(currentState.ownerPayments)
-        ? currentState.ownerPayments
-        : [];
+      const result = await withStateWriteLock(async () => {
+        const db = await getMongoDatabase();
+        const doc = await db
+          .collection("pms_app_state")
+          .findOne({ _id: "FULL_PMS_BACKUP" as any });
+        const currentState = doc && doc.data ? doc.data : {};
+        const existingOwnerPayments: any[] = Array.isArray(currentState.ownerPayments)
+          ? currentState.ownerPayments
+          : [];
 
-      if (dedupeKey) processedFinanceIdempotencyKeys.add(dedupeKey);
+        if (dedupeKey) processedFinanceIdempotencyKeys.add(dedupeKey);
 
-      const nowIso = new Date().toISOString();
-      const todayStr = nowIso.slice(0, 10);
-      const isCapital = isCapitalContributionType(cleanType, category);
-      const resolvedCat = isCapital ? "Capital Contribution" : "Owner Drawing";
+        const nowIso = new Date().toISOString();
+        const todayStr = nowIso.slice(0, 10);
+        const isCapital = isCapitalContributionType(cleanType, category);
+        const resolvedCat = isCapital ? "Capital Contribution" : "Owner Drawing";
 
-      const newEntry = {
-        id: id ? String(id).trim() : `OWN-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-        hotelId: auth.effectiveHotelId,
-        date: date ? String(date).slice(0, 10) : todayStr,
-        directorName: cleanDirector,
-        type: cleanType,
-        category: resolvedCat,
-        amount: Number(parsedAmount.toFixed(2)),
-        paymentMethod: String(paymentMethod || "Bank Transfer"),
-        bankAccountName: bankAccountName ? String(bankAccountName) : undefined,
-        notes: String(notes || `${resolvedCat} (${cleanType})`),
-        referenceNo: referenceNo ? String(referenceNo) : undefined,
-        recordedBy: `${auth.caller.username} (${auth.caller.role})`,
-        status: "Completed",
-        idempotencyKey: dedupeToken || undefined,
-      };
+        const newEntry = {
+          id: id ? String(id).trim() : `OWN-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          hotelId: auth.effectiveHotelId,
+          date: date ? String(date).slice(0, 10) : todayStr,
+          directorName: cleanDirector,
+          type: cleanType,
+          category: resolvedCat,
+          amount: Number(parsedAmount.toFixed(2)),
+          paymentMethod: String(paymentMethod || "Bank Transfer"),
+          bankAccountName: bankAccountName ? String(bankAccountName) : undefined,
+          notes: String(notes || `${resolvedCat} (${cleanType})`),
+          referenceNo: referenceNo ? String(referenceNo) : undefined,
+          recordedBy: `${auth.caller.username} (${auth.caller.role})`,
+          status: "Completed",
+          idempotencyKey: dedupeToken || undefined,
+        };
 
-      const updatedOwnerPayments = [newEntry, ...existingOwnerPayments];
-      currentState.ownerPayments = updatedOwnerPayments;
+        const updatedOwnerPayments = [newEntry, ...existingOwnerPayments];
+        currentState.ownerPayments = updatedOwnerPayments;
+        currentState._stateRevision = getStateRevision(currentState) + 1;
 
-      const auditEntry = appendFinancialAuditLog(
-        currentState,
-        auth.effectiveHotelId,
-        `Owner ${resolvedCat}`,
-        `${auth.caller.username} (${auth.caller.role})`,
-        `Recorded ${resolvedCat} ("${cleanType}") of ₹${newEntry.amount} for ${cleanDirector} via ${newEntry.paymentMethod}. Excluded from hotel operating revenue.`
-      );
+        const auditEntry = appendFinancialAuditLog(
+          currentState,
+          auth.effectiveHotelId,
+          `Owner ${resolvedCat}`,
+          `${auth.caller.username} (${auth.caller.role})`,
+          `Recorded ${resolvedCat} ("${cleanType}") of ₹${newEntry.amount} for ${cleanDirector} via ${newEntry.paymentMethod}. Excluded from hotel operating revenue.`
+        );
 
-      await db.collection("pms_app_state").replaceOne(
-        { _id: "FULL_PMS_BACKUP" as any },
-        { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
-        { upsert: true }
-      );
-      await Promise.all([
-        syncCollectionDocs(db, "owner_payments", updatedOwnerPayments),
-        syncCollectionDocs(db, "audit_logs", currentState.auditLogs),
-      ]);
+        await db.collection("pms_app_state").replaceOne(
+          { _id: "FULL_PMS_BACKUP" as any },
+          { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
+          { upsert: true }
+        );
+        memStateDoc = { _id: "FULL_PMS_BACKUP", data: { ...currentState }, updatedAt: nowIso };
+        await Promise.all([
+          syncCollectionDocs(db, "owner_payments", updatedOwnerPayments),
+          syncCollectionDocs(db, "audit_logs", currentState.auditLogs),
+        ]);
 
-      return res.status(201).json({
-        success: true,
-        entry: newEntry,
-        auditLog: auditEntry,
+        return {
+          status: 201,
+          body: {
+            success: true,
+            stateRevision: currentState._stateRevision,
+            entry: newEntry,
+            auditLog: auditEntry,
+          },
+        };
       });
+      return res.status(result.status).json(result.body);
     } catch (err: any) {
       if (dedupeKey) processedFinanceIdempotencyKeys.delete(dedupeKey);
       return res.status(500).json({
@@ -10944,6 +11217,27 @@ async function startServer() {
         const db = await getMongoDatabase();
         const prevDoc = await db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any });
         const prevData = prevDoc && prevDoc.data ? prevDoc.data : {};
+        const currentRev = getStateRevision(prevData);
+        const requestedExpectedRev = req.body?.expectedRevision;
+        if (
+          requestedExpectedRev !== undefined &&
+          requestedExpectedRev !== null &&
+          Number.isFinite(Number(requestedExpectedRev)) &&
+          Number(requestedExpectedRev) >= 0 &&
+          req.headers["x-force-overwrite"] !== "true" &&
+          currentRev > Number(requestedExpectedRev)
+        ) {
+          return {
+            status: 409,
+            body: {
+              success: false,
+              conflict: true,
+              latestRevision: currentRev,
+              error: `Stale state revision (${requestedExpectedRev} < ${currentRev}). Refresh before saving module "${colKey}".`,
+            },
+          };
+        }
+
         const prevArr: any[] = Array.isArray(prevData[colKey]) ? prevData[colKey] : [];
 
         if (colKey === "bookings" || colKey === "checkins") {
@@ -10956,9 +11250,7 @@ async function startServer() {
             const prevMatch = item.id ? prevById.get(String(item.id)) : null;
             const chk = validateBookingOrCheckinRecord(item, prevMatch || null);
             if (!chk.valid) {
-              const err: any = new Error(chk.error || "Invalid Guest ID proof or Corporate GSTIN.");
-              err.statusCode = 400;
-              throw err;
+              return { status: 400, body: { success: false, error: chk.error || "Invalid Guest ID proof or Corporate GSTIN." } };
             }
           }
         }
@@ -10967,14 +11259,69 @@ async function startServer() {
         if (Array.isArray(req.body?.items)) {
           // Full hotel-scoped replacement for this collection
           const otherHotelItems = prevArr.filter((i: any) => i && i.hotelId && i.hotelId !== targetHotelId);
-          const ownItems = incomingItems.map((i: any) => ({ ...i, hotelId: targetHotelId }));
+          let ownItems = incomingItems.map((i: any) => ({ ...i, hotelId: targetHotelId }));
+
+          // Enforce finalized invoice immutability on /api/pms/modules/invoices too
+          if (colKey === "invoices") {
+            const isFinalInv = (i: any) => Boolean(i && (i.isFinalInvoice === true || i.invoiceStatus === "Finalized"));
+            const prevOwnFinals = new Map<string, any>();
+            for (const pInv of prevArr) {
+              if (pInv && pInv.id && (!pInv.hotelId || pInv.hotelId === targetHotelId) && isFinalInv(pInv)) {
+                prevOwnFinals.set(String(pInv.id), pInv);
+              }
+            }
+            const explicitDelSet = new Set<string>(
+              isModPrivilegedAdmin && Array.isArray(req.body?.explicitDeletedInvoiceIds)
+                ? req.body.explicitDeletedInvoiceIds.map((x: any) => String(x || "").trim()).filter(Boolean)
+                : []
+            );
+            ownItems = ownItems.map((inv: any) => {
+              const prevInv = inv?.id ? prevOwnFinals.get(String(inv.id)) : undefined;
+              if (prevInv) {
+                if (inv.isSuperseded === true && inv.supersededByInvoiceId && inv.supersededByInvoiceNumber && !prevInv.isSuperseded) {
+                  return {
+                    ...prevInv,
+                    isSuperseded: true,
+                    invoiceStatus: "Superseded",
+                    supersededByInvoiceId: inv.supersededByInvoiceId,
+                    supersededByInvoiceNumber: inv.supersededByInvoiceNumber,
+                    supersededAt: inv.supersededAt || new Date().toISOString(),
+                  };
+                }
+                return prevInv;
+              }
+              return inv;
+            });
+            const presentIds = new Set(ownItems.map((i: any) => String(i?.id || "")).filter(Boolean));
+            for (const [prevId, prevInv] of prevOwnFinals.entries()) {
+              if (!presentIds.has(prevId) && !explicitDelSet.has(prevId)) {
+                ownItems.push(prevInv);
+              }
+            }
+          }
+
           updatedHotelItems = ownItems;
           prevData[colKey] = [...otherHotelItems, ...ownItems];
         } else {
           // Upsert single item (force targetHotelId to prevent cross-tenant spoofing)
           const existingForeign = prevArr.find((i: any) => i && i.id === req.body.item?.id && i.hotelId && i.hotelId !== targetHotelId);
           if (existingForeign) {
-            throw new Error("Forbidden: Item ID belongs to another property.");
+            return { status: 403, body: { success: false, error: "Forbidden: Item ID belongs to another property." } };
+          }
+          const prevMatch = prevArr.find((i: any) => i && i.id === req.body.item?.id);
+          if (
+            colKey === "invoices" &&
+            prevMatch &&
+            (prevMatch.isFinalInvoice === true || prevMatch.invoiceStatus === "Finalized") &&
+            !(req.body.item?.isSuperseded === true && req.body.item?.supersededByInvoiceId && !prevMatch.isSuperseded)
+          ) {
+            return {
+              status: 409,
+              body: {
+                success: false,
+                error: `Finalized invoice ${prevMatch.invoiceNumber || prevMatch.id} is immutable. Use Reissue or Post-Checkout Revision.`,
+              },
+            };
           }
           const item = { ...req.body.item, hotelId: targetHotelId };
           const exists = prevArr.some((i: any) => i && i.id === item.id);
@@ -10985,15 +11332,33 @@ async function startServer() {
         }
 
         const updatedAtIso = new Date().toISOString();
+        const nextRev = currentRev + 1;
+        prevData._stateRevision = nextRev;
+        prevData._stateUpdatedAt = updatedAtIso;
         await db.collection("pms_app_state").replaceOne(
           { _id: "FULL_PMS_BACKUP" as any },
           { _id: "FULL_PMS_BACKUP" as any, data: prevData, updatedAt: updatedAtIso },
           { upsert: true }
         );
+        memStateDoc = {
+          _id: "FULL_PMS_BACKUP",
+          data: { ...prevData },
+          updatedAt: updatedAtIso,
+        };
         await syncAllDomainCollections(db, prevData, new Set([colKey]));
-        return { items: updatedHotelItems, updatedAt: updatedAtIso };
+        return {
+          status: 200,
+          body: {
+            success: true,
+            collection: colKey,
+            hotelId: targetHotelId,
+            items: updatedHotelItems,
+            updatedAt: updatedAtIso,
+            stateRevision: nextRev,
+          },
+        };
       });
-      return res.json({ success: true, collection: colKey, hotelId: targetHotelId, ...result });
+      return res.status(result.status).json(result.body);
     } catch (err: any) {
       return res.status(err?.statusCode || 500).json({ success: false, error: err?.message || "Failed to persist module data" });
     }

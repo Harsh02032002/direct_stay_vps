@@ -43,6 +43,7 @@ interface StaffModuleProps {
     month: string;
     netAmount: number;
     paymentMethod: PaymentMethod;
+    splits?: Array<{ amount: number; paymentMethod: PaymentMethod }>;
   }) => void;
 }
 
@@ -951,15 +952,17 @@ export const StaffModule: React.FC<StaffModuleProps> = ({
                                 });
                                 if (onDisburseSalary) {
                                   if (isSalaryHybrid && hybridSplits.length > 0) {
-                                    hybridSplits.forEach((sp) => {
-                                      onDisburseSalary({
-                                        staffId: m.id,
-                                        staffName: m.name,
-                                        role: m.role,
-                                        month: payrollMonth,
-                                        netAmount: sp.amount,
+                                    onDisburseSalary({
+                                      staffId: m.id,
+                                      staffName: m.name,
+                                      role: m.role,
+                                      month: payrollMonth,
+                                      netAmount: netPay,
+                                      paymentMethod: modeLabel,
+                                      splits: hybridSplits.map((sp) => ({
+                                        amount: sp.amount,
                                         paymentMethod: sp.method as PaymentMethod,
-                                      });
+                                      })),
                                     });
                                   } else {
                                     onDisburseSalary({

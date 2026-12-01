@@ -530,8 +530,9 @@ export function computeAuthoritativeBookingPricing(params: {
     }));
 
   if (payments.length === 0 && n(p.advanceAmount) > 0) {
+    const stayAdvKey = String(p.checkinId || p.bookingId || p.id || '').trim();
     payments.push({
-      id: 'adv-preview',
+      id: stayAdvKey ? `adv-${stayAdvKey}` : `adv-preview-${Date.now()}`,
       amount: r2(p.advanceAmount),
       method: String(p.paymentMethod || 'Cash'),
       date: checkInDate,
@@ -1058,6 +1059,8 @@ export function computeAuthoritativePreview(params: {
       ),
       confirmedRefundAmount: p.confirmedRefundAmount !== undefined ? n(p.confirmedRefundAmount) : undefined,
       forceNoGstOverride: gstInfo.gstEnabled ? false : true,
+      retainedInvoicesAlreadyExcludedFromPayments:
+        p.excludeFoodSettlementPayments ?? settledFood.hasSettledFoodInvoice,
     });
     if (scoped.scopedCharges.length === 0 || (!isNc && scoped.bill.subtotal <= 0)) {
       validForIssue = false;

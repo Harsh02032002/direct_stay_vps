@@ -4524,8 +4524,8 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
     );
   };
 
-  // 7. Record Payment (with Finalized Invoice Immutability Guard — BUG-P2-07 + Hybrid Split Support)
-  const handleSavePayment = (
+  // 7. Record Payment (with Finalized Invoice Immutability Guard & Authoritative Ledger Sync)
+  const handleSavePayment = async (
     bookingId: string,
     amount: number,
     method: PaymentMethod,
@@ -4556,10 +4556,13 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       splitEntries && splitEntries.length > 0
         ? splitEntries.filter((e) => Number(e.amount) > 0)
         : [{ method, amount, reference: transactionId }];
+    if (effectiveEntries.length === 0) return;
+
     const totalCollectedNow = Math.round(effectiveEntries.reduce((s, e) => s + Number(e.amount || 0), 0) * 100) / 100;
     const baseTs = Date.now();
     const payDatePart = dateStr.split(' ')[0] || new Date().toISOString().slice(0, 10);
     const payTimePart = dateStr.split(' ').slice(1).join(' ') || new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+    const targetBkg = bookings.find((b) => b.id === bookingId);
 
     const nextBookings = bookings.map((b) => {
       if (b.id !== bookingId) return b;
@@ -4575,7 +4578,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         time: payTimePart,
         recordedBy: loggedInUser || 'Reception Desk',
       }));
-      const updated: BookingRecord = {
+      return {
         ...b,
         amountPaid: newPaid,
         dueAmount: newDue,
@@ -4583,15 +4586,116 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         payments: [...newPayments, ...b.payments],
         status: completeCheckout ? 'Checked Out' : b.status,
         isCheckedOut: completeCheckout ? true : b.isCheckedOut,
-      };
-      if (selectedBookingForDrawer?.id === b.id) {
-        setSelectedBookingForDrawer(updated);
-      }
-      return updated;
+      } as BookingRecord;
     });
-    syncBookingsToDb(nextBookings);
 
-    const targetBkg = bookings.find((b) => b.id === bookingId);
+    if (hasAuthSessionToken()) {
+      try {
+        const authRes = await callAuthoritativeBillingApi<any>(
+          '/api/payments/record',
+          {
+            hotelId: selectedHotelId,
+            bookingId,
+            completeCheckout: Boolean(completeCheckout),
+            allowFinalizedReceivableCollection: false,
+            entries: effectiveEntries.map((entry, idx) => ({
+              id: `PAY-${baseTs}-${idx}`,
+              amount: r2(Number(entry.amount || 0)),
+              method: entry.method,
+              date: payDatePart,
+              reference: entry.reference || transactionId || `TXN-${baseTs}-${idx}`,
+              notes:
+                effectiveEntries.length > 1
+                  ? `Hybrid split bill payment (${entry.method} ₹${entry.amount}) of ₹${totalCollectedNow}`
+                  : `Bill payment received via ${entry.method}`,
+            })),
+          },
+          {
+            idempotencyKey: generateIdempotencyKey(`hub-pay-${bookingId}-${baseTs}`),
+            expectedRevision: getClientKnownStateRevision(),
+          }
+        );
+
+        const srvBkg = authRes.booking;
+        const reconciledBookings = nextBookings.map((b) =>
+          b.id === bookingId && srvBkg
+            ? {
+                ...b,
+                amountPaid: Number(srvBkg.amountPaid ?? b.amountPaid),
+                dueAmount: Number(srvBkg.dueAmount ?? b.dueAmount),
+                paymentStatus: (srvBkg.paymentStatus || b.paymentStatus) as BookingRecord['paymentStatus'],
+                status: completeCheckout ? 'Checked Out' : b.status,
+                isCheckedOut: completeCheckout ? true : b.isCheckedOut,
+              }
+            : b
+        );
+        setBookings(reconciledBookings);
+        const updatedSel = reconciledBookings.find((b) => b.id === bookingId);
+        if (selectedBookingForDrawer?.id === bookingId && updatedSel) {
+          setSelectedBookingForDrawer(updatedSel);
+        }
+
+        if (targetBkg) {
+          const todayIso = new Date().toISOString().slice(0, 10);
+          const srvVchs: any[] = Array.isArray(authRes.vouchers) ? authRes.vouchers : [];
+          const newVchs: FinanceVoucherRecord[] = effectiveEntries.map((entry, idx) => {
+            const matchedSrvVch = srvVchs.find((sv) => sv && sv.id === `VCH-PAY-${baseTs}-${idx}`);
+            return {
+              id: matchedSrvVch?.id || `VCH-${baseTs}-${idx}`,
+              voucherNo: matchedSrvVch?.voucherNumber || `RV-${String(baseTs + idx).slice(-5)}`,
+              type: 'Receipt Voucher',
+              date: todayIso,
+              partyName: `${targetBkg.customerName} (Booking ${targetBkg.bookingNo})`,
+              category: 'Room & Folio Settlement',
+              amount: Number(entry.amount),
+              paymentMethod: entry.method,
+              referenceNo: entry.reference || transactionId,
+              narration:
+                effectiveEntries.length > 1
+                  ? `Hybrid split bill payment (${entry.method} ₹${entry.amount}) of ₹${totalCollectedNow}`
+                  : `Bill payment received via ${entry.method}`,
+              preparedBy: loggedInUser || 'Reception Desk',
+              sourceType: 'booking_payment',
+              sourceId: targetBkg.id,
+            };
+          });
+          setVouchers((prev) => [...newVchs, ...prev]);
+        }
+
+        publishAuthoritativeStatePatch({
+          hotelId: selectedHotelId,
+          stateRevision: authRes.stateRevision,
+          bookings: authRes.bookings,
+          checkins: authRes.checkins,
+          invoices: authRes.invoices,
+          vouchers: authRes.vouchers,
+          auditLogs: authRes.auditLogs,
+        });
+
+        setPaymentBooking(null);
+        if (completeCheckout) {
+          setSelectedBookingForDrawer(null);
+          setActiveTab('invoice');
+          setInvoiceSubTab('all');
+          if (updatedSel) {
+            setInvoiceModalState({
+              booking: updatedSel,
+              scope: 'Booking + Other Services',
+            });
+          }
+        }
+      } catch (err: any) {
+        showToast(err?.message || 'Failed to record payment on server.', 'error');
+      }
+      return;
+    }
+
+    syncBookingsToDb(nextBookings);
+    if (selectedBookingForDrawer?.id === bookingId) {
+      const updatedSel = nextBookings.find((b) => b.id === bookingId);
+      if (updatedSel) setSelectedBookingForDrawer(updatedSel);
+    }
+
     if (targetBkg) {
       const todayIso = new Date().toISOString().slice(0, 10);
       const newVchs: FinanceVoucherRecord[] = effectiveEntries.map((entry, idx) => ({
@@ -7247,81 +7351,108 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
               onUpdateStaff(appStaff.filter((s) => s.id !== id));
             }
           }}
-          onDisburseSalary={({ staffId, staffName, role, month, netAmount, paymentMethod }) => {
+          onDisburseSalary={({ staffId, staffName, role, month, netAmount, paymentMethod, splits }) => {
             const todayStr = new Date().toISOString().slice(0, 10);
-            const newExpId = `EXP-SAL-${Date.now()}`;
-            const expNo = `EXP-SAL-${Date.now().toString().slice(-4)}`;
-            const newExp: FinanceExpenseRecord = {
-              id: newExpId,
-              expenseNo: expNo,
-              date: todayStr,
-              category: 'Staff Salary & Daily Wages',
-              department: 'HR & Payroll',
-              vendorName: `${staffName} (${role})`,
-              description: `Monthly Salary Disbursement for ${month} — ${staffName}`,
-              amount: netAmount,
-              gstAmount: 0,
-              paymentMethod,
-              approvalStatus: 'Approved',
-              recordedBy: loggedInUser || 'Admin',
-            };
-            setExpenses((prev) => [newExp, ...prev]);
-            if (onUpdateExpenses) {
-              onUpdateExpenses([
-                {
-                  id: newExpId,
-                  hotelId: selectedHotelId,
-                  expenseNo: expNo,
-                  department: 'HR & Payroll',
-                  category: 'Staff Salary & Daily Wages',
-                  amount: netAmount,
-                  gstAmount: 0,
-                  date: todayStr,
-                  description: newExp.description,
-                  vendorName: newExp.vendorName,
-                  paymentMethod,
-                  approvalStatus: 'Approved',
-                  createdBy: newExp.recordedBy,
-                },
-                ...appExpenses,
-              ]);
-            }
+            const baseTs = Date.now();
+            const effectiveSplits =
+              Array.isArray(splits) && splits.length > 0
+                ? splits.filter((sp) => Number(sp.amount) > 0)
+                : [{ amount: netAmount, paymentMethod }];
 
-            const newVchId = `VCH-SAL-${Date.now()}`;
-            const vchNo = `PV-SAL-${Date.now().toString().slice(-4)}`;
-            const newVch: FinanceVoucherRecord = {
-              id: newVchId,
-              voucherNo: vchNo,
-              type: 'Payment Voucher',
-              date: todayStr,
-              partyName: `${staffName} (${role})`,
-              category: 'Staff Salary & Daily Wages',
-              referenceNo: expNo,
-              paymentMethod,
-              amount: netAmount,
-              narration: `Salary Paid for ${month}`,
-              preparedBy: loggedInUser || 'Admin',
-            };
-            setVouchers((prev) => [newVch, ...prev]);
-            if (onUpdateVouchers) {
-              onUpdateVouchers([
-                {
-                  id: newVchId,
-                  hotelId: selectedHotelId,
-                  voucherNumber: vchNo,
-                  voucherType: 'Payment Voucher',
-                  date: todayStr,
-                  partyName: newVch.partyName,
-                  category: 'Staff Salary & Daily Wages',
-                  referenceNo: expNo,
-                  paymentMethod: paymentMethod as any,
-                  amount: netAmount,
-                  narration: newVch.narration,
-                  preparedBy: newVch.preparedBy,
-                  status: 'Issued',
-                },
-                ...appVouchers,
-              ]);
+            const newExps: FinanceExpenseRecord[] = [];
+            const mappedAppExps: any[] = [];
+            const newVchs: FinanceVoucherRecord[] = [];
+            const mappedAppVchs: any[] = [];
+
+            effectiveSplits.forEach((sp, idx) => {
+              const splitAmt = Math.round(Number(sp.amount || 0) * 100) / 100;
+              if (splitAmt <= 0) return;
+              const splitMethod = sp.paymentMethod || paymentMethod;
+              const newExpId = `EXP-SAL-${baseTs}-${idx}`;
+              const expNo = `EXP-SAL-${String(baseTs + idx).slice(-4)}`;
+              const desc =
+                effectiveSplits.length > 1
+                  ? `Monthly Salary Disbursement for ${month} — ${staffName} (${splitMethod} split)`
+                  : `Monthly Salary Disbursement for ${month} — ${staffName}`;
+              const newExp: FinanceExpenseRecord = {
+                id: newExpId,
+                expenseNo: expNo,
+                date: todayStr,
+                category: 'Staff Salary & Daily Wages',
+                department: 'HR & Payroll',
+                vendorName: `${staffName} (${role})`,
+                description: desc,
+                amount: splitAmt,
+                gstAmount: 0,
+                paymentMethod: splitMethod,
+                approvalStatus: 'Approved',
+                recordedBy: loggedInUser || 'Admin',
+              };
+              newExps.push(newExp);
+              mappedAppExps.push({
+                id: newExpId,
+                hotelId: selectedHotelId,
+                expenseNo: expNo,
+                department: 'HR & Payroll',
+                category: 'Staff Salary & Daily Wages',
+                amount: splitAmt,
+                gstAmount: 0,
+                date: todayStr,
+                description: desc,
+                vendorName: newExp.vendorName,
+                paymentMethod: splitMethod,
+                approvalStatus: 'Approved',
+                createdBy: newExp.recordedBy,
+                sourceType: 'salary_disbursement',
+                sourceId: `${staffId}:${month}`,
+              });
+
+              const newVchId = `VCH-SAL-${baseTs}-${idx}`;
+              const vchNo = `PV-SAL-${String(baseTs + idx).slice(-4)}`;
+              const newVch: FinanceVoucherRecord = {
+                id: newVchId,
+                voucherNo: vchNo,
+                type: 'Payment Voucher',
+                date: todayStr,
+                partyName: `${staffName} (${role})`,
+                category: 'Staff Salary & Daily Wages',
+                referenceNo: expNo,
+                paymentMethod: splitMethod,
+                amount: splitAmt,
+                narration: `Salary Paid for ${month}${effectiveSplits.length > 1 ? ` (${splitMethod})` : ''}`,
+                preparedBy: loggedInUser || 'Admin',
+              };
+              newVchs.push(newVch);
+              mappedAppVchs.push({
+                id: newVchId,
+                hotelId: selectedHotelId,
+                voucherNumber: vchNo,
+                voucherType: 'Payment Voucher',
+                date: todayStr,
+                partyName: newVch.partyName,
+                category: 'Staff Salary & Daily Wages',
+                referenceNo: expNo,
+                paymentMethod: splitMethod as any,
+                amount: splitAmt,
+                narration: newVch.narration,
+                preparedBy: newVch.preparedBy,
+                status: 'Issued',
+                sourceType: 'salary_disbursement',
+                sourceId: `${staffId}:${month}`,
+              });
+            });
+
+            if (newExps.length > 0) {
+              setExpenses((prev) => [...newExps, ...prev]);
+              if (onUpdateExpenses) {
+                onUpdateExpenses([...mappedAppExps, ...appExpenses]);
+              }
+            }
+            if (newVchs.length > 0) {
+              setVouchers((prev) => [...newVchs, ...prev]);
+              if (onUpdateVouchers) {
+                onUpdateVouchers([...mappedAppVchs, ...appVouchers]);
+              }
             }
             // Auto-dispatch #11 Staff Monthly Salary Payslip Email
             const matchedStf =

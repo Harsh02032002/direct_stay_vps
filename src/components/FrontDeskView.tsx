@@ -23,6 +23,7 @@ import { getTodayIst } from '../utils/reportingDates';
 import {
   callAuthoritativeBillingApi,
   generateIdempotencyKey,
+  getClientKnownStateRevision,
   hasAuthSessionToken,
   publishAuthoritativeStatePatch,
 } from '../utils/billingApi';
@@ -2308,6 +2309,47 @@ export default function FrontDeskView({
       severity: 'warning',
     });
     if (!ok) return;
+
+    if (hasAuthSessionToken()) {
+      const targetHotelId = guest.hotelId || hotelSettings?.id || selectedHotelId || 'hotel-1';
+      const snapMatchedBooking =
+        bookings.find(
+          b =>
+            b.id === guest.id ||
+            ((guest as any).bookingId && b.id === (guest as any).bookingId) ||
+            (snap?.booking?.id && b.id === snap.booking.id)
+        ) || null;
+      try {
+        const authRes = await callAuthoritativeBillingApi<any>(
+          `/api/billing/checkout/${encodeURIComponent(guest.id)}/undo`,
+          {
+            hotelId: targetHotelId,
+            checkinId: guest.id,
+            bookingId: snapMatchedBooking?.id || (guest as any).bookingId || guest.id,
+          },
+          {
+            idempotencyKey: generateIdempotencyKey(`undo-${guest.id}`),
+            expectedRevision: getClientKnownStateRevision(),
+          }
+        );
+        publishAuthoritativeStatePatch({
+          hotelId: targetHotelId,
+          stateRevision: authRes.stateRevision,
+          checkins: authRes.checkins,
+          bookings: authRes.bookings,
+          rooms: authRes.rooms,
+          invoices: authRes.invoices,
+          auditLogs: authRes.auditLogs,
+        });
+        showToast(
+          `Check-Out undone: ${guest.guestName} is back In-House (Room ${guest.roomNumber}).`,
+          'success'
+        );
+      } catch (err: any) {
+        showToast(err?.message || 'Failed to undo check-out on server.', 'error');
+      }
+      return;
+    }
 
     const nowIso = new Date().toISOString();
     const undoDateStr = nowIso.slice(0, 10);

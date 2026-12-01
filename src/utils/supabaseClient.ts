@@ -1,3 +1,5 @@
+import { setClientKnownStateRevision, resetClientKnownStateRevision } from './billingApi';
+
 export const DEFAULT_MONGODB_URI =
   (import.meta as any).env?.VITE_MONGODB_URI || 'mongodb+srv://***@cluster0.hddqr9e.mongodb.net/hotel';
 
@@ -165,9 +167,9 @@ export function getCallerSessionHeaders(): Record<string, string> {
   return {};
 }
 
-let syncQueuePromise: Promise<{ success: boolean; error?: string }> = Promise.resolve({ success: true });
+let syncQueuePromise: Promise<{ success: boolean; error?: string; conflict?: boolean }> = Promise.resolve({ success: true });
 let pendingCoalescedData: Record<string, any> | null = null;
-let pendingDrainPromise: Promise<{ success: boolean; error?: string }> | null = null;
+let pendingDrainPromise: Promise<{ success: boolean; error?: string; conflict?: boolean }> | null = null;
 
 // Writes to the DB are blocked until this tab has successfully loaded the
 // authoritative state from the DB. This guarantees an empty/fresh browser can
@@ -178,6 +180,7 @@ export function markDbHydrated(value: boolean) {
   isDbHydrated = value;
   if (!value) {
     pendingCoalescedData = null;
+    resetClientKnownStateRevision();
   }
 }
 
@@ -185,7 +188,7 @@ export function isDbStateHydrated(): boolean {
   return isDbHydrated;
 }
 
-async function postSyncPayload(payload: Record<string, any>): Promise<{ success: boolean; error?: string }> {
+async function postSyncPayload(payload: Record<string, any>): Promise<{ success: boolean; error?: string; conflict?: boolean }> {
   const sessionHeaders = getCallerSessionHeaders();
   if (!sessionHeaders['x-session-token']) {
     return {
@@ -218,7 +221,7 @@ async function postSyncPayload(payload: Record<string, any>): Promise<{ success:
       }
     }
   }
-  const { ok, data: result } = await safeFetchJson('/api/db/sync', {
+  const { ok, status, data: result } = await safeFetchJson('/api/db/sync', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -229,8 +232,12 @@ async function postSyncPayload(payload: Record<string, any>): Promise<{ success:
   if (!ok || !result?.success) {
     return {
       success: false,
+      conflict: Boolean(result?.conflict || status === 409),
       error: result?.error || 'Failed to sync to MongoDB Atlas'
     };
+  }
+  if (result.stateRevision !== undefined) {
+    setClientKnownStateRevision(result.stateRevision);
   }
   return { success: true };
 }
@@ -238,7 +245,7 @@ async function postSyncPayload(payload: Record<string, any>): Promise<{ success:
 // Sync app data to MongoDB Atlas via backend API (serialized & coalesced to prevent out-of-order race conditions)
 export async function syncAllToSupabase(
   data: Record<string, any>
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; error?: string; conflict?: boolean }> {
   if (!data || Object.keys(data).length === 0) {
     return { success: true };
   }
@@ -265,7 +272,7 @@ export async function syncAllToSupabase(
   }
 
   pendingDrainPromise = (async () => {
-    let lastResult: { success: boolean; error?: string } = { success: true };
+    let lastResult: { success: boolean; error?: string; conflict?: boolean } = { success: true };
     while (pendingCoalescedData && Object.keys(pendingCoalescedData).length > 0) {
       const batch = pendingCoalescedData;
       pendingCoalescedData = null;
@@ -417,6 +424,9 @@ export async function fetchAllFromSupabase(): Promise<Record<string, any> | null
       }
       if (ok && result && result.success) {
         isDbHydrated = true;
+        if (result.data && result.data._stateRevision !== undefined) {
+          setClientKnownStateRevision(result.data._stateRevision);
+        }
         return result.data && typeof result.data === 'object' ? result.data : {};
       }
       return null;

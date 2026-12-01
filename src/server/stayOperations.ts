@@ -53,6 +53,7 @@ import {
   releaseIdempotencyKey,
   stampEntityVersion,
 } from './persistence';
+import { buildLedgerDocsFromStayPayments, upsertPaymentLedgerEntries } from './paymentLedger';
 
 type AnyRec = Record<string, any>;
 
@@ -912,6 +913,19 @@ export async function executeAuthoritativeCheckIn(
             }
           }
 
+          const stayKeyForLedger = String(updatedBooking?.id || checkinRecord.id);
+          const ledgerDocs = buildLedgerDocsFromStayPayments({
+            hotelId,
+            stayKey: stayKeyForLedger,
+            bookingId: updatedBooking?.id,
+            checkinId: checkinRecord.id,
+            defaultEntryType: 'advance',
+            recordedBy: caller.username || caller.role || 'Front Desk',
+            nowIso: ctx.nowIso,
+            payments: nextPayments,
+          });
+          await upsertPaymentLedgerEntries(deps.db, ledgerDocs);
+
           const auditEntry = {
             id: deps.generateAuditId('AUD-CI'),
             hotelId,
@@ -1248,6 +1262,23 @@ export async function executeAuthoritativePosSettle(
               caller.username || 'POS'
             );
           });
+
+          for (const ordId of updatedIds) {
+            const ord = (stateData.posOrders as AnyRec[]).find((x) => x && String(x.id) === ordId);
+            if (ord && Array.isArray(ord.payments)) {
+              const posLedger = buildLedgerDocsFromStayPayments({
+                hotelId,
+                stayKey: String(ord.bookingId || ord.id),
+                bookingId: ord.bookingId,
+                posOrderId: ord.id,
+                defaultEntryType: 'pos_settlement',
+                recordedBy: caller.username || caller.role || 'POS',
+                nowIso: ctx.nowIso,
+                payments: ord.payments,
+              });
+              await upsertPaymentLedgerEntries(deps.db, posLedger);
+            }
+          }
 
           const auditEntry = {
             id: deps.generateAuditId('AUD-POS-SET'),
@@ -1817,6 +1848,36 @@ export async function executeAuthoritativeCheckoutFinalize(
                 : r
             );
           }
+
+          const coLedger = buildLedgerDocsFromStayPayments({
+            hotelId,
+            stayKey: String(dbBooking?.id || dbCheckin?.id || checkinId),
+            bookingId: dbBooking?.id,
+            checkinId: dbCheckin?.id,
+            invoiceId: mainInvoice.id,
+            invoiceNumber: mainInvoice.invoiceNumber,
+            defaultEntryType: 'settlement',
+            recordedBy: caller.username || caller.role || 'Front Desk',
+            nowIso: ctx.nowIso,
+            payments: formattedPays,
+          });
+          if (foodInvoice && Array.isArray(foodInvoice.paymentHistory)) {
+            coLedger.push(
+              ...buildLedgerDocsFromStayPayments({
+                hotelId,
+                stayKey: String(dbBooking?.id || dbCheckin?.id || checkinId),
+                bookingId: dbBooking?.id,
+                checkinId: dbCheckin?.id,
+                invoiceId: foodInvoice.id,
+                invoiceNumber: foodInvoice.invoiceNumber,
+                defaultEntryType: 'settlement',
+                recordedBy: caller.username || caller.role || 'Front Desk',
+                nowIso: ctx.nowIso,
+                payments: foodInvoice.paymentHistory,
+              })
+            );
+          }
+          await upsertPaymentLedgerEntries(deps.db, coLedger);
 
           const auditEntry = {
             id: deps.generateAuditId('AUD-CO'),
@@ -2497,6 +2558,20 @@ export async function executeAuthoritativeCheckoutRevise(
             stateData.bookings = bookingsList.map((b) => (b && b.id === dbBooking.id ? updatedBooking! : b));
           }
 
+          const revLedger = buildLedgerDocsFromStayPayments({
+            hotelId,
+            stayKey: String(dbBooking?.id || dbCheckin?.id || stayId),
+            bookingId: dbBooking?.id,
+            checkinId: dbCheckin?.id,
+            invoiceId: revisedInvoice.id,
+            invoiceNumber: revisedInvoice.invoiceNumber,
+            defaultEntryType: 'settlement',
+            recordedBy: caller.username || caller.role || 'Front Desk',
+            nowIso: ctx.nowIso,
+            payments: normalizedPayments,
+          });
+          await upsertPaymentLedgerEntries(deps.db, revLedger);
+
           const prevNumStr = prevPrimaryInv?.invoiceNumber ? ` (Superseded ${prevPrimaryInv.invoiceNumber})` : '';
           const auditEntry = {
             id: deps.generateAuditId('AUD-REV'),
@@ -2734,6 +2809,28 @@ export async function executeAuthoritativeInvoiceReissue(
               }
             }
 
+            if (Array.isArray(payload.payments) && payload.payments.length > 0) {
+              const explicitScopedPays: BillPayment[] = payload.payments
+                .filter((p: AnyRec) => p && Number.isFinite(Number(p.amount)) && r2(p.amount) !== 0)
+                .map((p: AnyRec, idx: number) => ({
+                  id: String(p.id || `PAY-SCP-${Date.now()}-${idx}`),
+                  amount: r2(p.amount),
+                  method: String(p.method || p.paymentMethod || 'UPI'),
+                  date: String(p.date || todayIst).slice(0, 10),
+                  reference: p.reference || p.referenceNo || p.transactionId,
+                  note:
+                    p.note ||
+                    p.notes ||
+                    (scope === 'Only Other Services' ? 'Separate Food Bill Settlement' : 'Scoped Invoice Settlement'),
+                }));
+              if (explicitScopedPays.length > 0) {
+                folioForReconcile = {
+                  ...folioForReconcile,
+                  payments: explicitScopedPays,
+                };
+              }
+            }
+
             const stayKeySet = new Set(
               [dbBooking?.id, dbBooking?.bookingNo, dbCheckin?.id, dbCheckin?.bookingId, targetStayId]
                 .filter(Boolean)
@@ -2887,6 +2984,31 @@ export async function executeAuthoritativeInvoiceReissue(
               ),
             ];
             stateData.invoices = deduplicateInvoicesByBooking(updatedInvoices);
+
+            if (Array.isArray(payload.payments) && payload.payments.length > 0 && finalBill.paymentItems.length > 0) {
+              await upsertPaymentLedgerEntries(
+                deps.db,
+                buildLedgerDocsFromStayPayments({
+                  hotelId,
+                  stayKey: String(dbBooking?.id || dbCheckin?.id || targetStayId),
+                  bookingId: dbBooking?.id,
+                  checkinId: dbCheckin?.id,
+                  invoiceId: newInvoice.id,
+                  invoiceNumber: newInvoice.invoiceNumber,
+                  defaultEntryType: isPureFoodSeparate ? 'settlement' : 'invoice_payment',
+                  recordedBy: caller.username || caller.role || 'Admin',
+                  nowIso: ctx.nowIso,
+                  payments: finalBill.paymentItems.map((ap, idx) => ({
+                    id: ap.id || `PAY-SCP-${newInvoice.id}-${idx}`,
+                    amount: ap.amount,
+                    paymentMethod: ap.method,
+                    date: ap.date || todayIst,
+                    referenceId: ap.reference,
+                    notes: ap.note,
+                  })),
+                })
+              );
+            }
 
             // Synchronize Booking & Checkin when replacing full-bill invoice or updating totals
             if (dbBooking && scope === 'Booking + Other Services' && supersededSet.size > 0) {

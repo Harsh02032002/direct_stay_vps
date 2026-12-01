@@ -77,7 +77,7 @@ import {
   findMatchingSeoRedirect,
 } from './utils/seoManager';
 import { Sparkles, Calendar, Shield, RefreshCw, Cloud, Database, CheckCircle2, ChevronRight, AlertTriangle, ArrowLeft, Home, Bell, CheckCheck, Clock, ExternalLink, XCircle, Info, X } from 'lucide-react';
-import { subscribeAuthoritativeStatePatch } from './utils/billingApi';
+import { subscribeAuthoritativeStatePatch, hasAuthSessionToken } from './utils/billingApi';
 
 
 type SuperAdminSubTabType = 'dashboard' | 'hotels' | 'packages' | 'users' | 'leads' | 'website' | 'blogs' | 'pages';
@@ -827,13 +827,16 @@ export default function App() {
   };
 
 
-  const applyAllPmsData = (data: Record<string, any>, isClear = false) => {
-    if (data && (Array.isArray(data.hotels) || data.systemWebsite || Array.isArray(data.bookings) || Array.isArray(data.rooms))) {
+  const applyAllPmsData = (data: Record<string, any>, isClear = false, fromServer = false) => {
+    if (
+      data &&
+      fromServer &&
+      !isClear &&
+      (Array.isArray(data.hotels) || data.systemWebsite || Array.isArray(data.bookings) || Array.isArray(data.rooms))
+    ) {
       markDbHydrated(true);
-      if (!isClear) {
-        writeFastSessionSnapshot(data);
-        setIsInitialHydrating(false);
-      }
+      writeFastSessionSnapshot(data);
+      setIsInitialHydrating(false);
     }
     if (Array.isArray(data.hotels)) {
       setHotels(data.hotels);
@@ -914,7 +917,7 @@ export default function App() {
       const cloudData = await fetchAllFromSupabase();
       if (cloudData && Object.keys(cloudData).length > 0) {
         savePmsData(cloudData, true);
-        applyAllPmsData(cloudData);
+        applyAllPmsData(cloudData, false, true);
         setSyncToastMessage('Latest MongoDB Atlas Cloud database data synchronized.');
       } else {
         const currentState = getPmsData();
@@ -1214,7 +1217,7 @@ export default function App() {
   // Load state on mount
   useEffect(() => {
     const data = getPmsData();
-    applyAllPmsData(data);
+    applyAllPmsData(data, false, false);
 
     const validSession = hasStoredValidAuth();
     const token = getStoredAuthToken();
@@ -1262,7 +1265,7 @@ export default function App() {
           .then(cloudData => {
             if (cloudData && Object.keys(cloudData).length > 0) {
               savePmsData(cloudData, true);
-              applyAllPmsData(cloudData);
+              applyAllPmsData(cloudData, false, true);
             }
           })
           .catch(() => {})
@@ -1303,7 +1306,7 @@ export default function App() {
               return fetchAllFromSupabase().then(cloudData => {
                 if (cloudData && Object.keys(cloudData).length > 0) {
                   savePmsData(cloudData, true);
-                  applyAllPmsData(cloudData);
+                  applyAllPmsData(cloudData, false, true);
                 }
               });
             } else {
@@ -1343,22 +1346,17 @@ export default function App() {
       const now = Date.now();
       if (now - lastCrossTabSyncAt < 15000) return;
       if (hasPendingSync()) return;
-      if (isBackendServerActive()) {
-        const hasToken = Boolean(
-          sessionStorage.getItem('pms_session_token') || sessionStorage.getItem('pms_auth_token')
-        );
-        if (hasToken) {
-          lastCrossTabSyncAt = now;
-          fetchAllFromSupabase()
-            .then(cloudData => {
-              if (hasPendingSync()) return;
-              if (cloudData && Object.keys(cloudData).length > 0) {
-                savePmsData(cloudData, true);
-                applyAllPmsData(cloudData);
-              }
-            })
-            .catch(() => {});
-        }
+      if (isBackendServerActive() && hasStoredValidAuth() && hasAuthSessionToken()) {
+        lastCrossTabSyncAt = now;
+        fetchAllFromSupabase()
+          .then(cloudData => {
+            if (!hasStoredValidAuth() || hasPendingSync()) return;
+            if (cloudData && Object.keys(cloudData).length > 0) {
+              savePmsData(cloudData, true);
+              applyAllPmsData(cloudData, false, true);
+            }
+          })
+          .catch(() => {});
       }
     };
     window.addEventListener('hashchange', handleUrlChange);
@@ -1812,7 +1810,7 @@ export default function App() {
         .then(cloudData => {
           if (cloudData && Object.keys(cloudData).length > 0) {
             savePmsData(cloudData, true);
-            applyAllPmsData(cloudData);
+            applyAllPmsData(cloudData, false, true);
           }
         })
         .catch(() => {});
@@ -1914,7 +1912,7 @@ export default function App() {
         .then(cloudData => {
           if (cloudData && Object.keys(cloudData).length > 0) {
             savePmsData(cloudData, true);
-            applyAllPmsData(cloudData);
+            applyAllPmsData(cloudData, false, true);
             if (hotelId) {
               setSelectedHotelId(hotelId);
             }
@@ -2013,7 +2011,7 @@ export default function App() {
       posItems: [], posOrders: [], pettyCash: [], cashBankAccounts: [], vouchers: [], vendors: [],
       ownerPayments: [], reimbursements: [], dailyClosings: [], laundryOrders: [], lostAndFoundItems: [],
       cleaningLogs: [], notifications: [], travelAgents: [], agentCommissionPayments: [], posAdvanceBookings: []
-    }, true);
+    }, true, false);
     setSelectedHotelId('');
     if (firstSeg === 'superadmin') {
       setPortalLoginMode('superadmin');

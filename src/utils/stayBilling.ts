@@ -1078,6 +1078,7 @@ export function reconcileScopedStayInvoice(params: {
   existingInvoicesForStay?: AnyRec[];
   confirmedRefundAmount?: number;
   forceNoGstOverride?: boolean;
+  retainedInvoicesAlreadyExcludedFromPayments?: boolean;
 }): {
   bill: BillResult;
   scopedCharges: BillCharge[];
@@ -1140,11 +1141,24 @@ export function reconcileScopedStayInvoice(params: {
     settings,
   });
 
+  const folioPaymentIds = new Set(
+    folio.payments.map((p) => String(p?.id || '').trim()).filter(Boolean)
+  );
   const alreadyAllocatedReceipts = r2(
-    retainedActiveInvoices.reduce(
-      (s, inv) => s + Math.max(0, r2(inv.paidAmount ?? inv.amountPaid ?? inv.advancePaid ?? 0)),
-      0
-    )
+    retainedActiveInvoices.reduce((s, inv) => {
+      if (params.retainedInvoicesAlreadyExcludedFromPayments && isSeparateFoodOnlyInvoiceRecord(inv)) {
+        return s;
+      }
+      if (Array.isArray(inv.paymentHistory) && inv.paymentHistory.length > 0 && folioPaymentIds.size > 0) {
+        const matchedFromFolio = r2(
+          inv.paymentHistory
+            .filter((ph: AnyRec) => ph?.id && folioPaymentIds.has(String(ph.id).trim()))
+            .reduce((ps: number, ph: AnyRec) => ps + Math.max(0, r2(ph.amount)), 0)
+        );
+        return s + matchedFromFolio;
+      }
+      return s + Math.max(0, r2(inv.paidAmount ?? inv.amountPaid ?? inv.advancePaid ?? 0));
+    }, 0)
   );
 
   const unallocatedPayments = deductAllocatedFromPayments(folio.payments, alreadyAllocatedReceipts);
