@@ -10052,6 +10052,8 @@ async function startServer() {
         fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
         toDate: req.query.toDate ? String(req.query.toDate) : undefined,
         date: req.query.date ? String(req.query.date) : undefined,
+        lite: String(req.query.scope || '') === 'day',
+        includePreviousDay: String(req.query.includePreviousDay || '') === '1',
       });
       return res.status(200).json({ success: true, ...hub });
     } catch (err: any) {

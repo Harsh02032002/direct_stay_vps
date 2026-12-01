@@ -99,10 +99,17 @@ function projectHubBookings(params: {
   const { hotel, bookings, checkins, invoices, posOrders, laundryOrders, waterBottles, rooms } = params;
   const settings = normalizeBillSettings(hotel);
   const out: BookingRecord[] = [];
+  const checkinById = new Map<string, AnyRec>();
+  const checkinByBooking = new Map<string, AnyRec>();
+  for (const c of checkins) {
+    if (!c) continue;
+    if (c.id) checkinById.set(String(c.id), c);
+    if (c.bookingId) checkinByBooking.set(String(c.bookingId), c);
+  }
 
   for (const rawB of bookings) {
     if (!rawB || !rawB.id) continue;
-    const linkedCi = checkins.find((c) => c && (c.id === rawB.id || c.bookingId === rawB.id)) || null;
+    const linkedCi = checkinById.get(String(rawB.id)) || checkinByBooking.get(String(rawB.id)) || null;
     const settledFood = getSettledFoodInvoiceSummaryForStay(invoices as any, [
       rawB.id,
       rawB.bookingNo,
@@ -186,13 +193,102 @@ function loadHotelSlice(stateData: AnyRec, hotelId: string) {
   };
 }
 
+const hubSummaryCache = new Map<string, { revision: number; payload: any }>();
+
+function dayFinancialsFor(
+  slice: ReturnType<typeof loadHotelSlice>,
+  hotel: AnyRec | null,
+  dailyClosings: AnyRec[],
+  date: string
+) {
+  const dailySheet = computeDailyCollectionSheet({
+    selectedDate: date,
+    rooms: slice.rooms as any,
+    bookings: slice.bookings as any,
+    checkins: slice.checkins as any,
+    invoices: slice.invoices as any,
+    expenses: slice.expenses as any,
+    posOrders: slice.posOrders as any,
+    posAdvanceBookings: slice.posAdvanceBookings as any,
+    handovers: slice.handovers as any,
+    ownerPayments: slice.ownerPayments as any,
+    waterBottles: slice.waterBottles as any,
+    laundryOrders: slice.laundryOrders as any,
+    hotelSettings: hotel as any,
+  });
+  const opening = computeAuthoritativeOpeningCash({
+    selectedDate: date,
+    dailyClosings: dailyClosings as any,
+    bookings: slice.bookings as any,
+    checkins: slice.checkins as any,
+    invoices: slice.invoices as any,
+    posOrders: slice.posOrders as any,
+    expenses: slice.expenses as any,
+    handovers: slice.handovers as any,
+    ownerPayments: slice.ownerPayments as any,
+  });
+  const expectedClosingCash = r2(
+    opening.openingCash + dailySheet.totals.cash - dailySheet.totalExpenseAmt - dailySheet.autoOwnerHandover
+  );
+  return {
+    dayFinancials: {
+      date,
+      totalBilling: r2(dailySheet.totals.grandTotal),
+      roomRevenue: r2(dailySheet.totals.totalRoom),
+      posRevenue: r2(dailySheet.totals.totalFoodAmt || dailySheet.totals.food),
+      otherRevenue: r2(
+        (dailySheet.totals.waterBottle || 0) + (dailySheet.totals.laundry || 0) + (dailySheet.totals.anyOthers || 0)
+      ),
+      paymentReceived: r2(dailySheet.totals.totalPayment),
+      pendingDue: r2(dailySheet.totals.balanceDue),
+      cash: r2(dailySheet.totals.cash),
+      upi: r2(dailySheet.totals.upi),
+      card: r2(dailySheet.totals.icici),
+      expenses: r2(dailySheet.totalExpenseAmt),
+      openingCash: opening.openingCash,
+      expectedClosingCash,
+    },
+    cashDrawer: {
+      date,
+      openingCash: opening.openingCash,
+      anchorDate: opening.anchorDate,
+      anchorClosingCash: opening.anchorClosingCash,
+      cashInToday: dailySheet.totals.cash,
+      upiInToday: dailySheet.totals.upi,
+      iciciInToday: dailySheet.totals.icici,
+      cashExpensesOutToday: dailySheet.totalExpenseAmt,
+      cashHandoversToday: dailySheet.autoOwnerHandover,
+      expectedClosingCash,
+    },
+  };
+}
+
 export async function buildAuthoritativeHubSummary(
   db: Db,
-  params: { hotelId: string; fromDate?: string; toDate?: string; date?: string }
+  params: {
+    hotelId: string;
+    fromDate?: string;
+    toDate?: string;
+    date?: string;
+    lite?: boolean;
+    includePreviousDay?: boolean;
+  }
 ) {
   const { hotelId } = params;
   const doc: any = await db.collection('pms_app_state').findOne({ _id: 'FULL_PMS_BACKUP' as any });
   const stateData: AnyRec = doc?.data || {};
+  const stateRevision = Number(stateData._stateRevision || 0);
+  const cacheKey = [
+    hotelId,
+    params.lite ? 'day' : 'full',
+    params.date || '',
+    params.fromDate || '',
+    params.toDate || '',
+    params.includePreviousDay ? 'prev' : '',
+  ].join('|');
+  const cached = hubSummaryCache.get(cacheKey);
+  if (cached && cached.revision === stateRevision) return cached.payload;
+
   const hotel = resolveHotelRecord(stateData, hotelId);
   const [colClosings] = await Promise.all([
     db.collection('daily_closings').find({ hotelId }).toArray().catch(() => []),
@@ -214,125 +310,87 @@ export async function buildAuthoritativeHubSummary(
   const filterArrRange = (arr: AnyRec[], getDates: (x: AnyRec) => unknown[]) =>
     !fromDate && !toDate ? arr : arr.filter((x) => getDates(x).some((d) => inSelectedRange(d)));
 
-  const hubInvoices = projectHubInvoices(slice.invoices);
-  const hubBookings = projectHubBookings({
-    hotel,
-    bookings: slice.bookings,
-    checkins: slice.checkins,
-    invoices: slice.invoices,
-    posOrders: slice.posOrders,
-    laundryOrders: slice.laundryOrders,
-    waterBottles: slice.waterBottles,
-    rooms: slice.rooms,
-  });
+  const todayPack = dayFinancialsFor(slice, hotel, dailyClosings, todayIst);
+  let billingSummary: any = null;
+  let financialSummary: any = null;
+  if (!params.lite) {
+    const hubInvoices = projectHubInvoices(slice.invoices);
+    const hubBookings = projectHubBookings({
+      hotel,
+      bookings: slice.bookings,
+      checkins: slice.checkins,
+      invoices: slice.invoices,
+      posOrders: slice.posOrders,
+      laundryOrders: slice.laundryOrders,
+      waterBottles: slice.waterBottles,
+      rooms: slice.rooms,
+    });
+    billingSummary = computeFinanceHubBillingSummary({
+      bookings: hubBookings,
+      invoices: hubInvoices,
+      posOrders: slice.posOrders as any,
+      laundryOrders: slice.laundryOrders as any,
+      miscIncome: slice.miscIncome as any,
+      expenses: slice.expenses as any,
+      vendorBills: slice.vendorBills as any,
+      inSelectedRange,
+    });
+    financialSummary = computeHotelFinancialSummary({
+      hotelId,
+      invoices: filterArrRange(slice.invoices, (i) => [
+        i.checkInDate,
+        i.checkOutDate,
+        i.dateCreated,
+        i.invoiceDate,
+        i.date,
+        i.revisedAt,
+      ]) as any,
+      checkins: filterArrRange(slice.checkins, (c) => [c.checkInDate, c.checkOutDate, c.checkedOutDateTime]) as any,
+      bookings: filterArrRange(slice.bookings, (b) => [b.checkInDate, b.checkOutDate, b.bookingDate]) as any,
+      posOrders: filterArrRange(slice.posOrders, (o) => [o.date, o.createdAt]) as any,
+      expenses: filterArrRange(slice.expenses, (e) => [e.date]) as any,
+      inventoryPurchases: filterArrRange(slice.inventoryPurchases, (p) => [p.date]) as any,
+      inventorySuppliers: slice.inventorySuppliers as any,
+      pettyCash: filterArrRange(slice.pettyCash, (p) => [p.date]) as any,
+      cashBankAccounts: slice.cashBankAccounts as any,
+      vouchers: filterArrRange(slice.vouchers, (v) => [v.date]) as any,
+      vendors: slice.vendors as any,
+      ownerPayments: filterArrRange(slice.ownerPayments, (o) => [o.date]) as any,
+      reimbursements: filterArrRange(slice.reimbursements, (r) => [r.date]) as any,
+      dailyClosings: dailyClosings as any,
+      auditLogs: slice.auditLogs as any,
+    });
+  }
 
-  const billingSummary = computeFinanceHubBillingSummary({
-    bookings: hubBookings,
-    invoices: hubInvoices,
-    posOrders: slice.posOrders as any,
-    laundryOrders: slice.laundryOrders as any,
-    miscIncome: slice.miscIncome as any,
-    expenses: slice.expenses as any,
-    vendorBills: slice.vendorBills as any,
-    inSelectedRange,
-  });
+  const previousDate = params.includePreviousDay ? shiftYmd(todayIst, -1) : null;
+  const previousPack = previousDate ? dayFinancialsFor(slice, hotel, dailyClosings, previousDate) : null;
 
-  const financialSummary = computeHotelFinancialSummary({
+  const payload = {
     hotelId,
-    invoices: filterArrRange(slice.invoices, (i) => [
-      i.checkInDate,
-      i.checkOutDate,
-      i.dateCreated,
-      i.invoiceDate,
-      i.date,
-      i.revisedAt,
-    ]) as any,
-    checkins: filterArrRange(slice.checkins, (c) => [c.checkInDate, c.checkOutDate, c.checkedOutDateTime]) as any,
-    bookings: filterArrRange(slice.bookings, (b) => [b.checkInDate, b.checkOutDate, b.bookingDate]) as any,
-    posOrders: filterArrRange(slice.posOrders, (o) => [o.date, o.createdAt]) as any,
-    expenses: filterArrRange(slice.expenses, (e) => [e.date]) as any,
-    inventoryPurchases: filterArrRange(slice.inventoryPurchases, (p) => [p.date]) as any,
-    inventorySuppliers: slice.inventorySuppliers as any,
-    pettyCash: filterArrRange(slice.pettyCash, (p) => [p.date]) as any,
-    cashBankAccounts: slice.cashBankAccounts as any,
-    vouchers: filterArrRange(slice.vouchers, (v) => [v.date]) as any,
-    vendors: slice.vendors as any,
-    ownerPayments: filterArrRange(slice.ownerPayments, (o) => [o.date]) as any,
-    reimbursements: filterArrRange(slice.reimbursements, (r) => [r.date]) as any,
-    dailyClosings: dailyClosings as any,
-    auditLogs: slice.auditLogs as any,
-  });
-
-  const dailySheet = computeDailyCollectionSheet({
-    selectedDate: todayIst,
-    rooms: slice.rooms as any,
-    bookings: slice.bookings as any,
-    checkins: slice.checkins as any,
-    invoices: slice.invoices as any,
-    expenses: slice.expenses as any,
-    posOrders: slice.posOrders as any,
-    posAdvanceBookings: slice.posAdvanceBookings as any,
-    handovers: slice.handovers as any,
-    ownerPayments: slice.ownerPayments as any,
-    waterBottles: slice.waterBottles as any,
-    laundryOrders: slice.laundryOrders as any,
-    hotelSettings: hotel as any,
-  });
-  const opening = computeAuthoritativeOpeningCash({
-    selectedDate: todayIst,
-    dailyClosings: dailyClosings as any,
-    bookings: slice.bookings as any,
-    checkins: slice.checkins as any,
-    invoices: slice.invoices as any,
-    posOrders: slice.posOrders as any,
-    expenses: slice.expenses as any,
-    handovers: slice.handovers as any,
-    ownerPayments: slice.ownerPayments as any,
-  });
-  const expectedClosingCash = r2(
-    opening.openingCash + dailySheet.totals.cash - dailySheet.totalExpenseAmt - dailySheet.autoOwnerHandover
-  );
-
-  const dayFinancials = {
-    date: todayIst,
-    totalBilling: r2(dailySheet.totals.grandTotal),
-    roomRevenue: r2(dailySheet.totals.totalRoom),
-    posRevenue: r2(dailySheet.totals.totalFoodAmt || dailySheet.totals.food),
-    otherRevenue: r2(
-      (dailySheet.totals.waterBottle || 0) + (dailySheet.totals.laundry || 0) + (dailySheet.totals.anyOthers || 0)
-    ),
-    paymentReceived: r2(dailySheet.totals.totalPayment),
-    pendingDue: r2(dailySheet.totals.balanceDue),
-    cash: r2(dailySheet.totals.cash),
-    upi: r2(dailySheet.totals.upi),
-    card: r2(dailySheet.totals.icici),
-    expenses: r2(dailySheet.totalExpenseAmt),
-    openingCash: opening.openingCash,
-    expectedClosingCash,
-  };
-
-  return {
-    hotelId,
-    stateRevision: Number(stateData._stateRevision || 0),
+    stateRevision,
     date: todayIst,
     fromDate: fromDate || null,
     toDate: toDate || null,
     billingSummary,
     financialSummary,
-    dayFinancials,
-    cashDrawer: {
-      date: todayIst,
-      openingCash: opening.openingCash,
-      anchorDate: opening.anchorDate,
-      anchorClosingCash: opening.anchorClosingCash,
-      cashInToday: dailySheet.totals.cash,
-      upiInToday: dailySheet.totals.upi,
-      iciciInToday: dailySheet.totals.icici,
-      cashExpensesOutToday: dailySheet.totalExpenseAmt,
-      cashHandoversToday: dailySheet.autoOwnerHandover,
-      expectedClosingCash,
-    },
+    dayFinancials: todayPack.dayFinancials,
+    previousDayFinancials: previousPack?.dayFinancials || null,
+    cashDrawer: todayPack.cashDrawer,
   };
+  hubSummaryCache.set(cacheKey, { revision: stateRevision, payload });
+  if (hubSummaryCache.size > 40) {
+    const oldest = hubSummaryCache.keys().next().value;
+    if (oldest) hubSummaryCache.delete(oldest);
+  }
+  return payload;
+}
+
+function shiftYmd(ymd: string, days: number): string {
+  const [y, m, d] = ymd.split('-').map((n) => Number(n));
+  if (!y || !m || !d) return ymd;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return dt.toISOString().slice(0, 10);
 }
 
 export async function buildAuthoritativeDailyCollectionReport(

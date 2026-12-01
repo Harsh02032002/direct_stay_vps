@@ -287,7 +287,7 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
       setAuthHubError('Authoritative finance totals require an active session.');
       return;
     }
-    setAuthHubStatus('loading');
+    if (!authHub) setAuthHubStatus('loading');
     const qs = new URLSearchParams();
     const hid =
       hotelId ||
@@ -314,7 +314,7 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [hotelId, fromDate, toDate, authReload, expenses, invoices, bookings, pettyCash, ownerLedger, reimbursements, vendorBills]);
+  }, [hotelId, fromDate, toDate, authReload]);
 
   // Local synced state
   const [localExpenses, setLocalExpenses] = useState<FinanceExpenseRecord[]>(expenses);

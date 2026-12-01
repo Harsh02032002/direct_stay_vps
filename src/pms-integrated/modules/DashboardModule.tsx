@@ -28,7 +28,7 @@ import {
   ClipboardList,
 } from 'lucide-react';
 import { BookingRecord, HousekeepingTask, RoomAsset, RoomBlockRecord } from '../types';
-import { getTodayIst, formatDdmmyyyy, addDaysIst } from '../../utils/reportingDates';
+import { getTodayIst, formatDdmmyyyy } from '../../utils/reportingDates';
 import { fetchAuthoritativeBillingApi, hasAuthSessionToken } from '../../utils/billingApi';
 import { formatCurrency } from '../utils/formatters';
 import type { Booking, GuestCheckIn, Invoice, PosOrder, Room } from '../../types';
@@ -208,39 +208,34 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
 
   const [serverDay, setServerDay] = useState<any>(null);
   const [serverYesterday, setServerYesterday] = useState<any>(null);
-  const [dashboardFinanceNote, setDashboardFinanceNote] = useState('Loading authoritative dashboard totals.');
+  const [dashboardFinanceNote, setDashboardFinanceNote] = useState('');
+  const dashboardHotelId = String(hotelSettings?.id || hotelSettings?.hotelId || '');
 
   useEffect(() => {
     let cancelled = false;
     if (!hasAuthSessionToken()) {
       setServerDay(null);
       setServerYesterday(null);
-      setDashboardFinanceNote('Authoritative dashboard totals require an active session.');
+      setDashboardFinanceNote('Sign in again to load dashboard totals.');
       return;
     }
-    const hotelId = hotelSettings?.id || hotelSettings?.hotelId || '';
-    const load = (date: string) => {
-      const qs = new URLSearchParams({ date });
-      if (hotelId) qs.set('hotelId', String(hotelId));
-      return fetchAuthoritativeBillingApi<any>(`/api/finance/hub-summary?${qs.toString()}`);
-    };
-    Promise.all([load(selectedDate), load(addDaysIst(selectedDate, -1))])
-      .then(([today, yesterday]) => {
+    const qs = new URLSearchParams({ date: selectedDate, scope: 'day', includePreviousDay: '1' });
+    if (dashboardHotelId) qs.set('hotelId', dashboardHotelId);
+    fetchAuthoritativeBillingApi<any>(`/api/finance/hub-summary?${qs.toString()}`)
+      .then((today) => {
         if (cancelled) return;
         setServerDay(today?.dayFinancials || null);
-        setServerYesterday(yesterday?.dayFinancials || null);
-        setDashboardFinanceNote(today?.dayFinancials ? '' : 'Authoritative dashboard totals were empty.');
+        setServerYesterday(today?.previousDayFinancials || null);
+        setDashboardFinanceNote('');
       })
       .catch((err: any) => {
         if (cancelled) return;
-        setServerDay(null);
-        setServerYesterday(null);
-        setDashboardFinanceNote(err?.message || 'Authoritative dashboard totals failed to load.');
+        setDashboardFinanceNote(err?.message || 'Dashboard totals failed to load.');
       });
     return () => {
       cancelled = true;
     };
-  }, [selectedDate, hotelSettings, appInvoices, appCheckins, appBookings, appPosOrders]);
+  }, [selectedDate, dashboardHotelId]);
 
   const financialKpis = serverDay
     ? {
@@ -588,7 +583,7 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
       {/* ==================================================================== */}
       {dashboardFinanceNote && (
         <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2 text-xs text-amber-950">
-          {dashboardFinanceNote} Local revenue, ADR, and RevPAR are not shown.
+          {dashboardFinanceNote}
         </div>
       )}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3">
