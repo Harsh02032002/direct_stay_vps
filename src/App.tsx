@@ -709,14 +709,14 @@ export default function App() {
     setIsLoadingNotifications(true);
     setNotificationError(null);
     try {
-      const res = await fetchNotificationsApi({ page: 1, limit: 100 });
+      const res = await fetchNotificationsApi({ page: 1, limit: 15 });
       if (res.success && Array.isArray(res.notifications)) {
         setRawNotifications((prev) => {
           const serverMap = new Map(res.notifications.map((n: AppNotification) => [n.id, n]));
           const merged = [
             ...res.notifications,
-            ...prev.filter((p) => !serverMap.has(p.id))
-          ];
+            ...prev.filter((p) => !serverMap.has(p.id)),
+          ].slice(0, 15);
           savePmsData({ notifications: merged }, true);
           return merged;
         });

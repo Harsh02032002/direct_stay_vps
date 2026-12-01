@@ -8090,9 +8090,16 @@ async function startServer() {
 
   // Helper to load notifications from write-through FULL_PMS_BACKUP cache (with fallback to collection)
   async function loadAllNotificationsFromDb(db: Db): Promise<any[]> {
-    const stateDoc = await db
-      .collection("pms_app_state")
-      .findOne({ _id: "FULL_PMS_BACKUP" as any });
+    const memNotes = memStateDoc?.data?.notifications;
+    if (Array.isArray(memNotes)) return memNotes;
+
+    const stateDoc = rawMongoDb
+      ? await rawMongoDb
+          .collection("pms_app_state")
+          .findOne({ _id: "FULL_PMS_BACKUP" as any }, { projection: { "data.notifications": 1 } })
+      : await db
+          .collection("pms_app_state")
+          .findOne({ _id: "FULL_PMS_BACKUP" as any }, { projection: { "data.notifications": 1 } });
     if (stateDoc && stateDoc.data && Array.isArray(stateDoc.data.notifications) && stateDoc.data.notifications.length > 0) {
       return stateDoc.data.notifications;
     }
@@ -8126,7 +8133,7 @@ async function startServer() {
     }
 
     const page = Math.max(1, parseInt(String(req.query.page || "1"), 10) || 1);
-    const limit = Math.min(100, Math.max(1, parseInt(String(req.query.limit || "50"), 10) || 50));
+    const limit = Math.min(20, Math.max(1, parseInt(String(req.query.limit || "15"), 10) || 15));
     const unreadOnly = String(req.query.unreadOnly || "false").toLowerCase() === "true";
     const typeFilter = String(req.query.type || "").trim();
 
