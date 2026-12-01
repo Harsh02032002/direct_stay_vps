@@ -14735,8 +14735,9 @@ An error occurred while connecting to the Gemini engines: *"${err.message}"*.
     }
   });
 
-  // Server-side 301 / 302 SEO Redirect Manager middleware (runs before SPA fallback)
-  app.use(async (req, res, next) => {
+  // SEO redirects must not wait on Mongo. A full state read here held every page,
+  // including /admin, until the backup downloaded, which left a blank Loading tab.
+  app.use((req, res, next) => {
     if (req.method !== "GET") return next();
     const p = req.path || "/";
     if (
@@ -14750,24 +14751,19 @@ An error occurred while connecting to the Gemini engines: *"${err.message}"*.
     ) {
       return next();
     }
-    try {
-      const db = await getMongoDatabase();
-      const doc = await db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any });
-      const redirects: any[] = Array.isArray(doc?.data?.systemWebsite?.seoSettings?.redirects)
-        ? doc.data.systemWebsite.seoSettings.redirects
-        : [];
-      const normPath = p.toLowerCase().replace(/\/+$/, "") || "/";
-      const match = redirects.find((r) => {
-        if (!r || r.isActive === false || !r.fromPath || !r.toPath) return false;
-        const fromNorm = String(r.fromPath).trim().toLowerCase().replace(/\/+$/, "") || "/";
-        return fromNorm === normPath;
-      });
-      if (match && String(match.toPath).trim() !== p) {
-        const code = Number(match.statusCode) === 302 ? 302 : 301;
-        return res.redirect(code, String(match.toPath).trim());
-      }
-    } catch {
-      // Fall through cleanly if DB unavailable
+    const redirects: any[] = Array.isArray(memStateDoc?.data?.systemWebsite?.seoSettings?.redirects)
+      ? memStateDoc.data.systemWebsite.seoSettings.redirects
+      : [];
+    if (redirects.length === 0) return next();
+    const normPath = p.toLowerCase().replace(/\/+$/, "") || "/";
+    const match = redirects.find((r) => {
+      if (!r || r.isActive === false || !r.fromPath || !r.toPath) return false;
+      const fromNorm = String(r.fromPath).trim().toLowerCase().replace(/\/+$/, "") || "/";
+      return fromNorm === normPath;
+    });
+    if (match && String(match.toPath).trim() !== p) {
+      const code = Number(match.statusCode) === 302 ? 302 : 301;
+      return res.redirect(code, String(match.toPath).trim());
     }
     return next();
   });
