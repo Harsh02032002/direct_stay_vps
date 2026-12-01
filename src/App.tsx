@@ -10,6 +10,7 @@ import {
   onboardHotelApi,
   appendAuditLogToCloud,
   fetchNotificationsApi,
+  fetchUnreadCountApi,
   createNotificationApi,
   markNotificationReadApi,
   markAllNotificationsReadApi,
@@ -704,6 +705,14 @@ export default function App() {
     };
   }, []);
 
+  const [notificationBadge, setNotificationBadge] = useState(0);
+
+  const refreshNotificationBadge = React.useCallback(async () => {
+    if (!isAuthenticated || !isBackendServerActive()) return;
+    const res = await fetchUnreadCountApi();
+    if (res.success) setNotificationBadge(res.unreadCount);
+  }, [isAuthenticated]);
+
   const refreshNotificationsFromServer = React.useCallback(async () => {
     if (!isAuthenticated || !isBackendServerActive()) return;
     setIsLoadingNotifications(true);
@@ -711,6 +720,7 @@ export default function App() {
     try {
       const res = await fetchNotificationsApi({ page: 1, limit: 15 });
       if (res.success && Array.isArray(res.notifications)) {
+        if (typeof res.unreadCount === 'number') setNotificationBadge(res.unreadCount);
         setRawNotifications((prev) => {
           const serverMap = new Map(res.notifications.map((n: AppNotification) => [n.id, n]));
           const merged = [
@@ -728,7 +738,7 @@ export default function App() {
     }
   }, [isAuthenticated, currentRole, selectedHotelId]);
 
-  // Lightweight non-blocking notification polling (avoids holding persistent HTTP/1.1 proxy sockets open across tabs)
+  // Badge only on login. The notification list loads when the bell or tab is opened.
   useEffect(() => {
     if (!isAuthenticated || typeof window === 'undefined' || !isBackendServerActive()) {
       setIsRealtimeConnected(false);
@@ -736,19 +746,23 @@ export default function App() {
     }
 
     setIsRealtimeConnected(true);
-    refreshNotificationsFromServer();
-
-    const fallbackPoll = setInterval(() => {
-      if (isBackendServerActive() && document.visibilityState === 'visible') {
-        refreshNotificationsFromServer();
-      }
-    }, 20000);
+    const start = window.setTimeout(() => {
+      void refreshNotificationBadge();
+    }, 5000);
+    const fallbackPoll = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void refreshNotificationBadge();
+    }, 30000);
 
     return () => {
-      clearInterval(fallbackPoll);
+      window.clearTimeout(start);
+      window.clearInterval(fallbackPoll);
       setIsRealtimeConnected(false);
     };
-  }, [isAuthenticated, currentRole, selectedHotelId, refreshNotificationsFromServer]);
+  }, [isAuthenticated, currentRole, selectedHotelId, refreshNotificationBadge]);
+
+  useEffect(() => {
+    if (activeTab === 'notifications') void refreshNotificationsFromServer();
+  }, [activeTab, refreshNotificationsFromServer]);
 
   const emitNotification = (params: {
     hotelId: string;
@@ -806,14 +820,17 @@ export default function App() {
 
   const handleMarkNotificationAsRead = (notificationId: string) => {
     setRawNotifications(prev => {
+      const wasUnread = prev.some(n => n.id === notificationId && !n.isRead);
+      if (wasUnread) setNotificationBadge(count => Math.max(0, count - 1));
       const updated = prev.map(n => n.id === notificationId ? { ...n, isRead: true } : n);
-      savePmsData({ notifications: updated });
+      savePmsData({ notifications: updated }, true);
       return updated;
     });
     markNotificationReadApi(notificationId).catch(() => {});
   };
 
   const handleMarkAllNotificationsAsRead = () => {
+    setNotificationBadge(0);
     setRawNotifications(prev => {
       const visibleIds = new Set(
         filterNotificationsForRoleAndHotel(prev, currentRole, selectedHotelId).map(n => n.id)
@@ -5430,6 +5447,7 @@ export default function App() {
               isLoading={isLoadingNotifications}
               error={notificationError}
               isRealtimeConnected={isRealtimeConnected}
+              badgeCount={notificationBadge}
               onRefresh={refreshNotificationsFromServer}
             />
           }
@@ -5554,6 +5572,7 @@ export default function App() {
               isLoading={isLoadingNotifications}
               error={notificationError}
               isRealtimeConnected={isRealtimeConnected}
+              badgeCount={notificationBadge}
               onRefresh={refreshNotificationsFromServer}
             />
           </div>

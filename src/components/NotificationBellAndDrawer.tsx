@@ -31,6 +31,7 @@ interface NotificationBellAndDrawerProps {
   error?: string | null;
   isRealtimeConnected?: boolean;
   onRefresh?: () => void;
+  badgeCount?: number;
 }
 
 export function resolveNotificationActionLink(
@@ -145,7 +146,8 @@ export default function NotificationBellAndDrawer({
   isLoading = false,
   error = null,
   isRealtimeConnected = false,
-  onRefresh
+  onRefresh,
+  badgeCount
 }: NotificationBellAndDrawerProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [filterMode, setFilterMode] = useState<'all' | 'unread'>('all');
@@ -157,7 +159,9 @@ export default function NotificationBellAndDrawer({
     selectedHotelId
   );
 
-  const unreadCount = visibleNotifications.filter((n) => !n.isRead).length;
+  const unreadCount = typeof badgeCount === 'number'
+    ? badgeCount
+    : visibleNotifications.filter((n) => !n.isRead).length;
   const displayedNotifications =
     filterMode === 'unread'
       ? visibleNotifications.filter((n) => !n.isRead)
@@ -268,7 +272,11 @@ export default function NotificationBellAndDrawer({
     <div className="relative" ref={drawerRef}>
       <button
         type="button"
-        onClick={() => setIsOpen(!isOpen)}
+        onClick={() => {
+          const next = !isOpen;
+          setIsOpen(next);
+          if (next) onRefresh?.();
+        }}
         aria-label="Notifications"
         className="relative p-2 rounded-xl bg-luxury-beige-50 hover:bg-luxury-gold-500/15 border border-luxury-brown-200 hover:border-luxury-gold-500 text-luxury-brown-900 transition-all cursor-pointer"
       >
