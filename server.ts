@@ -528,11 +528,7 @@ function generateServerAuditId(prefix = "AUD"): string {
 // Async mutex to serialize state & audit log writes so rapid concurrent events never overwrite each other
 let stateWriteChain: Promise<any> = Promise.resolve();
 function withStateWriteLock<T>(fn: () => Promise<T>): Promise<T> {
-  const run = () => {
-    memStateLastRemoteCheckMs = 0;
-    return fn();
-  };
-  const next = stateWriteChain.then(run, run);
+  const next = stateWriteChain.then(fn, fn);
   stateWriteChain = next.catch(() => {});
   return next;
 }
@@ -641,21 +637,20 @@ async function syncAuditLogsAppendOnly(
   }
 }
 
-function liteValue(value: any, depth = 0): any {
-  if (typeof value === "string") return value.length > 120 ? `${value.length}:${value.slice(0, 16)}` : value;
-  if (value == null || typeof value !== "object") return value;
-  if (depth > 5) return Array.isArray(value) ? value.length : 1;
-  if (Array.isArray(value)) return value.map((entry) => liteValue(entry, depth + 1));
-  const out: Record<string, any> = {};
-  for (const key of Object.keys(value)) {
-    if (key === "updatedAt" || key === "persistedAt") continue;
-    out[key] = liteValue(value[key], depth + 1);
-  }
-  return out;
-}
-
-function liteRecordSig(item: any): string {
-  return JSON.stringify(liteValue(item));
+function recordTouched(prev: any, next: any): boolean {
+  if (!prev) return true;
+  return (
+    prev.updatedAt !== next.updatedAt ||
+    prev._version !== next._version ||
+    prev.status !== next.status ||
+    prev.currentGuest !== next.currentGuest ||
+    prev.currentStock !== next.currentStock ||
+    prev.pendingAmount !== next.pendingAmount ||
+    prev.invoiceNumber !== next.invoiceNumber ||
+    prev.totalAmount !== next.totalAmount ||
+    prev.roomNumber !== next.roomNumber ||
+    prev.dueAmount !== next.dueAmount
+  );
 }
 
 function diffCollectionRecords(prevItems: any[], nextItems: any[]): { upserts: any[]; removedIds: any[] } {
@@ -670,7 +665,7 @@ function diffCollectionRecords(prevItems: any[], nextItems: any[]): { upserts: a
     const id = String(item.id);
     nextIds.add(id);
     const prev = prevById.get(id);
-    if (!prev || liteRecordSig(prev) !== liteRecordSig(item)) upserts.push(item);
+    if (!prev || recordTouched(prev, next)) upserts.push(item);
   }
   const removedIds: any[] = [];
   for (const id of prevById.keys()) {
