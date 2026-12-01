@@ -1,4 +1,5 @@
 import { BookingRecord } from '../types';
+import { calculateBill, normalizeBillSettings, type BillCharge, type BillChargeKind } from '../../utils/billCalculator';
 
 export const formatINR = (amount: number): string => {
   const num = Number(amount || 0);
@@ -178,6 +179,10 @@ function formatInrPdf(amount: number): string {
   return `Rs. ${Number(amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
 }
 
+/**
+ * @deprecated Prefer authoritative invoice snapshots rendered via `src/utils/pdfDownload.ts`.
+ * Retained for backward compatibility; delegates calculation strictly to the shared `calculateBill` engine.
+ */
 export function downloadClassicInvoicePdf(
   booking: BookingRecord,
   scope: 'Only Booking' | 'Booking + Other Services',
@@ -186,15 +191,56 @@ export function downloadClassicInvoicePdf(
   customInvoiceNumber?: string
 ) {
   const includeServices = scope === 'Booking + Other Services';
-  const otherTotal = includeServices ? booking.otherServices.reduce((s, o) => s + o.amount, 0) : 0;
-  const sub = booking.roomSubtotal + otherTotal;
-  const disc = booking.discountAmount || 0;
-  const taxable = Math.max(0, sub - disc);
   const gstRate = overrideGstRate !== undefined ? overrideGstRate : booking.gstInvoice ? booking.taxRate : 0;
-  const gstAmt = +(taxable * (gstRate / 100)).toFixed(2);
-  const grandTotal = +(taxable + gstAmt).toFixed(2);
-  const paidAmt = booking.amountPaid;
-  const dueAmt = Math.max(0, +(grandTotal - paidAmt).toFixed(2));
+  const charges: BillCharge[] = [
+    {
+      id: `room-${booking.id}`,
+      kind: 'room',
+      description: `Room Rent (${booking.nights} Night(s))`,
+      amount: Number(booking.roomSubtotal) || 0,
+      roomNumber: booking.roomNumbers?.[0],
+    },
+  ];
+  if (includeServices && Array.isArray(booking.otherServices)) {
+    booking.otherServices.forEach((srv, idx) => {
+      const t = String(srv.serviceType || '').toLowerCase();
+      const desc = String(srv.description || '').toLowerCase();
+      const kind: BillChargeKind =
+        desc.includes('damage') || desc.includes('fine') || desc.includes('penalty')
+          ? 'fine'
+          : t.includes('food') || t.includes('pos') || t.includes('restaurant')
+          ? 'food'
+          : t.includes('water')
+          ? 'water'
+          : t.includes('laundry')
+          ? 'laundry'
+          : 'other';
+      charges.push({
+        id: String(srv.id || `srv-${idx}`),
+        kind,
+        description: srv.description || srv.serviceType || 'Service',
+        amount: Number(srv.amount) || 0,
+      });
+    });
+  }
+  const bill = calculateBill({
+    charges,
+    discount: Number(booking.discountAmount) || 0,
+    payments: Number(booking.amountPaid) > 0 ? [{ id: `pay-${booking.id}`, amount: Number(booking.amountPaid), method: 'Payment' }] : [],
+    gstEnabled: gstRate > 0,
+    settings: normalizeBillSettings({
+      defaultGstRate: gstRate,
+      foodGstRate: gstRate,
+      roomRateIncludesGst: Boolean((booking as any).roomRateIncludesGst),
+    }),
+  });
+  const sub = bill.subtotal;
+  const disc = bill.discount;
+  const taxable = bill.taxableAmount;
+  const gstAmt = bill.totalTax;
+  const grandTotal = bill.grandTotal;
+  const paidAmt = bill.receipts;
+  const dueAmt = bill.balance;
 
   const ops: string[] = [];
   const setFill = (r: number, g: number, b: number) =>

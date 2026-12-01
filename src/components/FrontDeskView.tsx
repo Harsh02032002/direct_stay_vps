@@ -3154,6 +3154,103 @@ export default function FrontDeskView({
 
     const newPendingAmount = Math.max(0, r2(newTotalAmount - totalPaidFinal));
 
+    // For already checked-out stays with an active backend session, route exclusively through
+    // POST /api/billing/checkout/:stayId/revise FIRST so local state & /api/db/sync never race
+    // with the authoritative invoice revision (prevents 409 conflicts and stale reverts).
+    const checkedOutAlready = Boolean(
+      editingInHouseGuest.checkedOutDateTime ||
+      String(editingInHouseGuest.status || '').toLowerCase().includes('checked out')
+    );
+    if (checkedOutAlready && hasAuthSessionToken()) {
+      const reviseHotelId = editingInHouseGuest.hotelId || (hotelSettings as any)?.id || selectedHotelId;
+      const paySource = (editPaymentDirty ? nextPayments : editingInHouseGuest.payments) || [];
+      callAuthoritativeBillingApi<any>(
+        `/api/billing/checkout/${encodeURIComponent(editingInHouseGuest.id)}/revise`,
+        {
+          hotelId: reviseHotelId,
+          guestName: editGuestName.trim(),
+          mobile: editGuestMobile.trim(),
+          emailAddress: editGuestEmail.trim() || undefined,
+          companyName: editGuestCompanyName.trim() || undefined,
+          gstNumber: editGuestGstNumber.trim().toUpperCase() || undefined,
+          address: editGuestAddress.trim(),
+          idType: editGuestIdType,
+          idNumber: editGuestIdNumber.trim(),
+          numberOfGuests: Number(editGuestNumGuests) || 1,
+          checkInDate: editGuestCheckInDate,
+          checkOutDate: editGuestCheckOutDate,
+          roomRate: Number(editGuestRoomRate) || 0,
+          gstMode: editGuestGstMode,
+          exemptionReason: editGuestGstMode === 'non_gst' ? 'Non-GST Bill of Supply' : undefined,
+          hasExtraBed: editGuestHasExtraBed,
+          extraBedCount: editGuestHasExtraBed ? Math.max(1, Number(editGuestExtraBedCount) || 1) : 0,
+          extraBedRate: Math.max(0, Number(editGuestExtraBedRate) || 0),
+          extraBedNights: effectiveExtraBedNights,
+          hasExtraPerson: editGuestHasExtraPerson,
+          extraPersonCount: editGuestHasExtraPerson ? Math.max(1, Number(editGuestExtraPersonCount) || 1) : 0,
+          extraPersonRate: Math.max(0, Number(editGuestExtraPersonRate) || 0),
+          extraPersonNights: effectiveExtraPersonNights,
+          discount: discountVal,
+          extraCharges: editGuestExtraCharges || [],
+          payments: paySource
+            .filter((p) => p && Number(p.amount) > 0)
+            .map((p) => ({
+              id: p.id,
+              amount: Number(p.amount) || 0,
+              method: p.paymentMethod || (p as any).method || 'Cash',
+              paymentType: p.paymentType || 'Settle Balance',
+              dateTime: p.dateTime || (p as any).date,
+              notes: p.notes,
+            })),
+          idempotencyKey: generateIdempotencyKey('EDIT-CO'),
+        },
+        { expectedRevision: getClientKnownStateRevision() }
+      )
+        .then((saved) => {
+          publishAuthoritativeStatePatch({
+            hotelId: reviseHotelId,
+            stateRevision: saved?.stateRevision,
+            invoices: saved?.invoices,
+            checkins: saved?.checkins,
+            bookings: saved?.bookings,
+            auditLogs: saved?.auditLogs,
+          });
+          const billed = Number(saved?.invoice?.totalAmount || saved?.bill?.grandTotal || 0);
+          const due = Number(saved?.invoice?.pendingAmount ?? saved?.bill?.balance ?? 0);
+          showToast(
+            `Checked-out bill revised. Billing ₹${billed.toLocaleString('en-IN')}, pending ₹${due.toLocaleString('en-IN')}.`,
+            'success'
+          );
+          setEditingInHouseGuest(null);
+          if (openInvoiceAfterSave) {
+            const matchedRevBooking =
+              (Array.isArray(saved?.bookings)
+                ? saved.bookings.find((b: any) => b && (b.id === editingInHouseGuest.id || b.id === editingInHouseGuest.bookingId))
+                : null) ||
+              ({
+                id: editingInHouseGuest.id,
+                guestName: editGuestName.trim(),
+                mobile: editGuestMobile.trim(),
+                roomNumber: editGuestRoomNo,
+                roomType: (targetRoomObj?.category || editingInHouseGuest.roomType || 'Standard') as any,
+                checkInDate: editGuestCheckInDate,
+                checkOutDate: editGuestCheckOutDate,
+                nights: stayNights,
+                bookingAmount: billed,
+                advanceAmount: totalPaidFinal,
+                status: 'Checked Out',
+                isCheckedIn: false,
+              } as unknown as Booking);
+            setSelectedBookingForInvoice(matchedRevBooking);
+            onSelectSubTab('billing');
+          }
+        })
+        .catch((err: any) => {
+          showToast(err?.message || 'Checked-out bill could not be revised on the server.', 'error');
+        });
+      return;
+    }
+
     const updatedCheckin: GuestCheckIn = {
       ...editingInHouseGuest,
       guestName: editGuestName.trim(),
@@ -3434,58 +3531,6 @@ export default function FrontDeskView({
           return r;
         })
       );
-    }
-
-    const checkedOutAlready = Boolean(
-      editingInHouseGuest.checkedOutDateTime ||
-      String(editingInHouseGuest.status || '').toLowerCase().includes('checked out')
-    );
-    if (checkedOutAlready && hasAuthSessionToken()) {
-      const reviseHotelId = editingInHouseGuest.hotelId || (hotelSettings as any)?.id || selectedHotelId;
-      const paySource = (editPaymentDirty ? nextPayments : editingInHouseGuest.payments) || [];
-      callAuthoritativeBillingApi<any>(
-        `/api/billing/checkout/${encodeURIComponent(editingInHouseGuest.id)}/revise`,
-        {
-          hotelId: reviseHotelId,
-          checkInDate: editGuestCheckInDate,
-          checkOutDate: editGuestCheckOutDate,
-          roomRate: Number(editGuestRoomRate) || 0,
-          gstMode: editGuestGstMode,
-          discount: discountVal,
-          extraCharges: editGuestExtraCharges || [],
-          payments: paySource
-            .filter((p) => p && Number(p.amount) > 0)
-            .map((p) => ({
-              id: p.id,
-              amount: Number(p.amount) || 0,
-              method: p.paymentMethod || (p as any).method || 'Cash',
-              paymentType: p.paymentType || 'Settle Balance',
-              dateTime: p.dateTime || (p as any).date,
-              notes: p.notes,
-            })),
-          idempotencyKey: generateIdempotencyKey('EDIT-CO'),
-        },
-        { expectedRevision: getClientKnownStateRevision() }
-      )
-        .then((saved) => {
-          publishAuthoritativeStatePatch({
-            hotelId: reviseHotelId,
-            stateRevision: saved?.stateRevision,
-            invoices: saved?.invoices,
-            checkins: saved?.checkins,
-            bookings: saved?.bookings,
-            auditLogs: saved?.auditLogs,
-          });
-          const billed = Number(saved?.invoice?.totalAmount || saved?.bill?.grandTotal || 0);
-          const due = Number(saved?.invoice?.pendingAmount ?? saved?.bill?.balance ?? 0);
-          showToast(
-            `Checked-out bill revised. Billing ₹${billed.toLocaleString('en-IN')}, pending ₹${due.toLocaleString('en-IN')}.`,
-            'success'
-          );
-        })
-        .catch((err: any) => {
-          showToast(err?.message || 'Checked-out bill could not be revised on the server.', 'error');
-        });
     }
 
     onAddAuditLog(

@@ -1,10 +1,18 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { 
   Booking, Invoice, Expense, ExpenseCategory, PosOrder, PettyCashTransaction, CashBankAccount, 
   FinanceVoucher, Vendor, OwnerDirectorPayment, StaffReimbursement, DailyClosingRecord,
   HotelSettings, UserRole, InventoryPurchase, RecurringExpenseSchedule, ExpenseCategoryDefinition
 } from '../types';
 import { INITIAL_RECURRING_EXPENSES, INITIAL_EXPENSE_CATEGORIES } from '../utils/dummyData';
+import {
+  callAuthoritativeBillingApi,
+  fetchAuthoritativeBillingApi,
+  generateIdempotencyKey,
+  hasAuthSessionToken,
+  publishAuthoritativeStatePatch,
+} from '../utils/billingApi';
+import { getTodayIst } from '../utils/reportingDates';
 import { 
   TrendingUp, TrendingDown, Coins, Landmark, Receipt, Building2, UserCheck, 
   Wallet, Clock, LayoutDashboard, Plus, Search, Filter, Download, CheckCircle, 
@@ -50,6 +58,7 @@ interface FinanceViewProps {
 }
 
 export default function FinanceView({
+  hotelId,
   currentSubTab = 'dashboard',
   onSelectSubTab,
   bookings = [],
@@ -177,8 +186,54 @@ export default function FinanceView({
 
   const [showClosingModal, setShowClosingModal] = useState(false);
   const [closingForm, setClosingForm] = useState({
-    openingCash: 30000, actualCash: 0, notes: ''
+    openingCash: 0, actualCash: 0, notes: ''
   });
+  const [serverClosingPreview, setServerClosingPreview] = useState<{
+    openingCash: number;
+    expectedClosingCash: number;
+    roomCash: number;
+    posCash: number;
+    cashExpenses: number;
+    upi: number;
+    card: number;
+  } | null>(null);
+
+  const effectiveHotelId = String(hotelId || (hotelSettings as any)?.id || (hotelSettings as any)?.hotelId || '');
+
+  useEffect(() => {
+    if (!showClosingModal || !hasAuthSessionToken()) return;
+    let cancelled = false;
+    const qs = new URLSearchParams({ date: getTodayIst() });
+    if (effectiveHotelId) qs.set('hotelId', effectiveHotelId);
+    fetchAuthoritativeBillingApi<any>(`/api/reports/daily-collection?${qs.toString()}`)
+      .then((rep) => {
+        if (cancelled) return;
+        const openingCash = Number(rep?.openingBalance ?? rep?.opening?.openingCash ?? 0) || 0;
+        const expectedClosingCash = Number(rep?.expectedClosingCash ?? openingCash) || 0;
+        const totalCash = Number(rep?.totals?.cash ?? 0) || 0;
+        const posCash = Number(rep?.totals?.kitchenCash ?? 0) || 0;
+        setServerClosingPreview({
+          openingCash,
+          expectedClosingCash,
+          roomCash: Math.max(0, totalCash - posCash),
+          posCash,
+          cashExpenses: Number(rep?.totalExpenseAmt ?? 0) || 0,
+          upi: Number(rep?.totals?.upi ?? 0) || 0,
+          card: Number(rep?.totals?.icici ?? 0) || 0,
+        });
+        setClosingForm((prev) => ({
+          ...prev,
+          openingCash,
+          actualCash: prev.actualCash || expectedClosingCash,
+        }));
+      })
+      .catch(() => {
+        if (!cancelled) setServerClosingPreview(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showClosingModal, effectiveHotelId]);
 
   const [selectedVoucherForPrint, setSelectedVoucherForPrint] = useState<FinanceVoucher | null>(null);
 
@@ -787,33 +842,76 @@ export default function FinanceView({
     onUpdateReimbursements(updated);
   };
 
-  const handleAddDailyClosing = (e: React.FormEvent) => {
+  const latestSavedClosingCash = useMemo(() => {
+    const sorted = [...dailyClosings].sort((a, b) => String(b?.date || '').localeCompare(String(a?.date || '')));
+    return Number(sorted[0]?.closingCashActual ?? 0) || 0;
+  }, [dailyClosings]);
+
+  const expectedTillCash = serverClosingPreview
+    ? serverClosingPreview.expectedClosingCash
+    : latestSavedClosingCash;
+
+  const handleAddDailyClosing = async (e: React.FormEvent) => {
     e.preventDefault();
-    const systemCash = 34500; // Expected from Front Desk Cash Drawer
-    const actualCash = Number(closingForm.actualCash);
-    const disc = actualCash - systemCash;
+    const todayIst = getTodayIst();
+    const actualCash = Number(closingForm.actualCash) || 0;
+    const notesText = closingForm.notes || 'End of day shift audit completed.';
+
+    if (hasAuthSessionToken()) {
+      try {
+        const saved = await callAuthoritativeBillingApi<any>('/api/reports/daily-closing', {
+          hotelId: effectiveHotelId || undefined,
+          date: todayIst,
+          openingCash: Number(closingForm.openingCash) || undefined,
+          actualCash,
+          notes: notesText,
+          closedBy: `${currentRole} User`,
+          idempotencyKey: generateIdempotencyKey('DC'),
+        });
+        if (Array.isArray(saved?.dailyClosings)) {
+          publishAuthoritativeStatePatch({
+            hotelId: saved.hotelId || effectiveHotelId || 'hotel-1',
+            stateRevision: saved.stateRevision,
+            dailyClosings: saved.dailyClosings,
+            auditLogs: saved.auditLogs,
+          });
+          onUpdateDailyClosings(saved.dailyClosings);
+        } else if (saved?.closing) {
+          onUpdateDailyClosings([saved.closing, ...dailyClosings]);
+        }
+        setShowClosingModal(false);
+        setClosingForm({ openingCash: Number(saved?.nextOpeningCash ?? actualCash), actualCash: 0, notes: '' });
+        return;
+      } catch (err: any) {
+        alert(err?.message || 'Daily Closing could not be saved to server.');
+        return;
+      }
+    }
+
+    const systemCash = expectedTillCash;
+    const disc = Number((actualCash - systemCash).toFixed(2));
     const newClosing: DailyClosingRecord = {
       id: `dc-${Date.now()}`,
-      date: new Date().toISOString().split('T')[0],
+      date: todayIst,
       closedBy: `${currentRole} User`,
-      openingCash: Number(closingForm.openingCash),
-      roomCashCollected: 12500,
-      posCashCollected: 1800,
-      otherCashInflow: 2800,
-      pettyCashOutflow: 1120,
+      openingCash: Number(closingForm.openingCash) || latestSavedClosingCash,
+      roomCashCollected: serverClosingPreview?.roomCash || 0,
+      posCashCollected: serverClosingPreview?.posCash || 0,
+      otherCashInflow: 0,
+      pettyCashOutflow: serverClosingPreview?.cashExpenses || 0,
       cashHandedOver: actualCash,
       closingCashSystem: systemCash,
       closingCashActual: actualCash,
       discrepancy: disc,
-      upiCollected: 18400,
-      cardCollected: 15200,
-      bankTransferCollected: 18500,
-      status: disc === 0 ? 'Balanced' : 'Discrepancy Logged',
-      notes: closingForm.notes || 'End of day shift audit completed.'
+      upiCollected: serverClosingPreview?.upi || 0,
+      cardCollected: serverClosingPreview?.card || 0,
+      bankTransferCollected: 0,
+      status: Math.abs(disc) < 0.01 ? 'Balanced' : 'Discrepancy Logged',
+      notes: notesText
     };
     onUpdateDailyClosings([newClosing, ...dailyClosings]);
     setShowClosingModal(false);
-    setClosingForm({ openingCash: 30000, actualCash: 0, notes: '' });
+    setClosingForm({ openingCash: actualCash, actualCash: 0, notes: '' });
   };
 
   const navTabs = [
@@ -2899,7 +2997,7 @@ export default function FinanceView({
             <h3 className="text-lg font-serif font-bold text-white">Daily Shift EOD Reconciliation</h3>
             <form onSubmit={handleAddDailyClosing} className="space-y-3 text-xs">
               <div className="p-3 bg-luxury-brown-900 rounded-lg border border-luxury-brown-800 text-luxury-gold-300 font-mono">
-                System Expected Till Cash: <strong>₹34,500</strong>
+                System Expected Till Cash: <strong>₹{expectedTillCash.toLocaleString('en-IN')}</strong>
               </div>
 
               <div>
@@ -2909,7 +3007,7 @@ export default function FinanceView({
                   value={closingForm.actualCash || ''}
                   onChange={e => setClosingForm(c => ({ ...c, actualCash: Number(e.target.value) }))}
                   className="w-full bg-luxury-brown-900 border border-luxury-brown-700 rounded-lg p-2.5 text-white font-mono text-base font-bold"
-                  placeholder="34500"
+                  placeholder={String(expectedTillCash || 0)}
                 />
               </div>
 

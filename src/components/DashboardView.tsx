@@ -198,9 +198,27 @@ export default function DashboardView({
   const onlineCollection = checkins.reduce((sum, c) => sum + c.onlineAmountPaid, 0) + 
     bookings.filter(b => b.paymentMethod !== 'Cash').reduce((sum, b) => sum + b.advanceAmount, 0);
 
-  // Pending payments
-  const pendingPayments = checkins.reduce((sum, c) => sum + c.pendingAmount, 0) +
-    activeInvoices.filter(inv => !inv.isPaid).reduce((sum, inv) => sum + inv.finalAmount, 0);
+  // Pending payments — deduplicate stays covered by active invoices & use actual balance due (never double-count finalAmount + checkin.pendingAmount)
+  const invoicedStayKeys = new Set<string>();
+  const pendingFromInvoices = activeInvoices.reduce((sum, inv) => {
+    if (inv.bookingId) invoicedStayKeys.add(String(inv.bookingId));
+    if (inv.checkInId) invoicedStayKeys.add(String(inv.checkInId));
+    if (inv.isPaid) return sum;
+    const total = Number(inv.finalAmount ?? inv.totalAmount ?? 0) || 0;
+    const paid = Number((inv as any).amountPaid ?? (inv as any).paidAmount ?? inv.advancePaid ?? 0) || 0;
+    const due =
+      inv.pendingAmount !== undefined && inv.pendingAmount !== null
+        ? Math.max(0, Number(inv.pendingAmount) || 0)
+        : Math.max(0, total - paid);
+    return sum + due;
+  }, 0);
+  const pendingFromUninvoicedCheckins = checkins.reduce((sum, c) => {
+    if (!c) return sum;
+    if (c.checkedOutDateTime || String((c as any).status || '').toLowerCase().includes('checked out')) return sum;
+    if (invoicedStayKeys.has(String(c.id)) || (c.bookingId && invoicedStayKeys.has(String(c.bookingId)))) return sum;
+    return sum + Math.max(0, Number(c.pendingAmount) || 0);
+  }, 0);
+  const pendingPayments = Math.round((pendingFromInvoices + pendingFromUninvoicedCheckins) * 100) / 100;
 
   // Staff statistics calculation (excluding Hotel Admin accounts)
   const nonAdminStaff = (staff || []).filter(s => 

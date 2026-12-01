@@ -1580,30 +1580,60 @@ export async function executeAuthoritativeCheckoutFinalize(
             const priorForFood = Math.max(0, r2(priorPaid - priorForRoom));
             const explicitSplitRoom: AnyRec[] | null = Array.isArray(payload.splitRoomPayments) ? payload.splitRoomPayments : null;
             const explicitSplitFood: AnyRec[] | null = Array.isArray(payload.splitFoodPayments) ? payload.splitFoodPayments : null;
-            const roomPays: BillPayment[] = explicitSplitRoom && explicitSplitRoom.length > 0
-              ? explicitSplitRoom.map((p: AnyRec, idx: number) => ({
-                  id: String(p.id || `pay-room-${Date.now()}-${idx}`),
-                  amount: r2(p.amount),
-                  method: String(p.method || p.paymentMethod || 'Cash'),
-                  date: String(p.date || checkOutDate).slice(0, 10),
-                  reference: p.reference || p.referenceNo,
-                  note: p.note || p.notes || 'Room Bill Settlement',
-                }))
-              : priorForRoom > 0
-              ? [{ id: `pay-room-${Date.now()}`, amount: priorForRoom, method: deriveMethodSummary(bill.paymentItems), date: todayIst, note: 'Room Bill Settlement' }]
-              : [];
-            const foodPays: BillPayment[] = explicitSplitFood && explicitSplitFood.length > 0
-              ? explicitSplitFood.map((p: AnyRec, idx: number) => ({
-                  id: String(p.id || `pay-food-${Date.now()}-${idx}`),
-                  amount: r2(p.amount),
-                  method: String(p.method || p.paymentMethod || 'Cash'),
-                  date: String(p.date || checkOutDate).slice(0, 10),
-                  reference: p.reference || p.referenceNo,
-                  note: p.note || p.notes || 'Food Bill Settlement',
-                }))
-              : priorForFood > 0
-              ? [{ id: `pay-food-${Date.now()}`, amount: priorForFood, method: deriveMethodSummary(bill.paymentItems), date: todayIst, note: 'Food Bill Settlement' }]
-              : [];
+            const mappedExplicitRoom: BillPayment[] =
+              explicitSplitRoom && explicitSplitRoom.length > 0
+                ? explicitSplitRoom
+                    .filter((p: AnyRec) => p && r2(p.amount) > 0)
+                    .map((p: AnyRec, idx: number) => ({
+                      id: String(p.id || `pay-room-${Date.now()}-${idx}`),
+                      amount: r2(p.amount),
+                      method: String(p.method || p.paymentMethod || 'Cash'),
+                      date: String(p.date || checkOutDate).slice(0, 10),
+                      reference: p.reference || p.referenceNo,
+                      note: p.note || p.notes || 'Room Bill Settlement',
+                    }))
+                : [];
+            const mappedExplicitFood: BillPayment[] =
+              explicitSplitFood && explicitSplitFood.length > 0
+                ? explicitSplitFood
+                    .filter((p: AnyRec) => p && r2(p.amount) > 0)
+                    .map((p: AnyRec, idx: number) => ({
+                      id: String(p.id || `pay-food-${Date.now()}-${idx}`),
+                      amount: r2(p.amount),
+                      method: String(p.method || p.paymentMethod || 'Cash'),
+                      date: String(p.date || checkOutDate).slice(0, 10),
+                      reference: p.reference || p.referenceNo,
+                      note: p.note || p.notes || 'Food Bill Settlement',
+                    }))
+                : [];
+            const hasExplicitAdditionalPays =
+              Array.isArray(payload.additionalPayments) && payload.additionalPayments.length > 0;
+            const explicitRoomIds = new Set(mappedExplicitRoom.map((p) => p.id));
+            const explicitFoodIds = new Set(mappedExplicitFood.map((p) => p.id));
+            const priorRoomItems = bill.paymentItems.filter(
+              (p) => p && r2(p.amount) > 0 && !explicitRoomIds.has(p.id) && !explicitFoodIds.has(p.id)
+            );
+            const explicitRoomSum = r2(mappedExplicitRoom.reduce((s, p) => s + p.amount, 0));
+            const priorRoomItemsSum = r2(priorRoomItems.reduce((s, p) => s + p.amount, 0));
+            const shouldPrependPriorToSplitRoom =
+              mappedExplicitRoom.length > 0 &&
+              !hasExplicitAdditionalPays &&
+              priorRoomItems.length > 0 &&
+              r2(priorRoomItemsSum + explicitRoomSum) <= r2(roomBillPrePay.grandTotal) + 0.01;
+            const roomPays: BillPayment[] =
+              mappedExplicitRoom.length > 0
+                ? shouldPrependPriorToSplitRoom
+                  ? [...priorRoomItems, ...mappedExplicitRoom]
+                  : mappedExplicitRoom
+                : priorForRoom > 0
+                ? [{ id: `pay-room-${Date.now()}`, amount: priorForRoom, method: deriveMethodSummary(bill.paymentItems), date: todayIst, note: 'Room Bill Settlement' }]
+                : [];
+            const foodPays: BillPayment[] =
+              mappedExplicitFood.length > 0
+                ? mappedExplicitFood
+                : priorForFood > 0
+                ? [{ id: `pay-food-${Date.now()}`, amount: priorForFood, method: deriveMethodSummary(bill.paymentItems), date: todayIst, note: 'Food Bill Settlement' }]
+                : [];
 
             const roomFinalBill = calculateBill({
               charges: nonFoodCharges,
@@ -1723,7 +1753,35 @@ export async function executeAuthoritativeCheckoutFinalize(
             );
           stateData.invoices = deduplicateInvoicesByBooking([...(createdInvoices as any), ...(prevOtherAndSuperseded as any)]);
 
-          const formattedPays = bill.paymentItems.map((p) => ({
+          // When splitRoomAndFood is used without duplicating room settlement into additionalPayments,
+          // ensure mainInvoice's room paymentHistory is merged into stay formattedPays & payment_ledger
+          // so Undo Checkout retains ALL room receipts (advance + split room settlement) cleanly!
+          const stayPaySourceItems: BillPayment[] = (() => {
+            const out: BillPayment[] = [...bill.paymentItems];
+            const seenPayIds = new Set(out.map((p) => String(p.id || '')));
+            if (isSplitFoodCheckout && Array.isArray(mainInvoice?.paymentHistory)) {
+              const hasExplicitAdditional =
+                Array.isArray(payload.additionalPayments) && payload.additionalPayments.length > 0;
+              if (!hasExplicitAdditional) {
+                for (const ph of mainInvoice.paymentHistory) {
+                  if (!ph || r2(ph.amount) <= 0) continue;
+                  const pid = String(ph.id || '');
+                  if (pid && seenPayIds.has(pid)) continue;
+                  if (pid) seenPayIds.add(pid);
+                  out.push({
+                    id: pid || `pay-room-${Date.now()}-${out.length}`,
+                    amount: r2(ph.amount),
+                    method: String(ph.paymentMethod || ph.method || 'Cash'),
+                    date: String(ph.date || checkOutDate).slice(0, 10),
+                    reference: ph.referenceNo || ph.reference,
+                    note: ph.notes || ph.note || 'Room Bill Settlement',
+                  });
+                }
+              }
+            }
+            return out;
+          })();
+          const formattedPays = stayPaySourceItems.map((p) => ({
             id: p.id,
             amount: p.amount,
             paymentMethod: p.method,
@@ -1733,6 +1791,7 @@ export async function executeAuthoritativeCheckoutFinalize(
             referenceNo: p.reference,
             notes: p.note,
           }));
+          const effectiveStayPaidTotal = r2(formattedPays.reduce((s, p) => s + n(p.amount), 0));
           const cashSum = r2(formattedPays.filter((p) => String(p.paymentMethod).toLowerCase() === 'cash').reduce((s, p) => s + n(p.amount), 0));
           const onlineSum = r2(formattedPays.filter((p) => String(p.paymentMethod).toLowerCase() !== 'cash').reduce((s, p) => s + n(p.amount), 0));
 
@@ -1846,8 +1905,8 @@ export async function executeAuthoritativeCheckoutFinalize(
                 isWithoutGst: mainInvoice.isWithoutGst,
                 gstInvoice: !mainInvoice.isWithoutGst,
                 roomRateIncludesGst: preview.gstMode === 'including_gst',
-                amountPaid: bill.receipts,
-                dueAmount: bill.balance,
+                amountPaid: Math.max(bill.receipts, effectiveStayPaidTotal),
+                dueAmount: Math.max(0, r2(bill.grandTotal - Math.max(bill.receipts, effectiveStayPaidTotal) - (foodInvoice ? r2(foodInvoice.amountPaid || foodInvoice.paidAmount || 0) : 0))),
                 payments: formattedPays,
                 status: 'CheckedOut',
                 isCheckedIn: false,
@@ -2153,6 +2212,57 @@ export async function executeAuthoritativeCheckoutRevise(
           const idNumber = String(payload.idNumber ?? dbCheckin?.idNumber ?? dbBooking?.aadhaarNumber ?? '').trim();
           const numGuests = Math.max(1, Math.floor(n(payload.numberOfGuests ?? dbCheckin?.numberOfGuests ?? dbCheckin?.adults ?? dbBooking?.adults ?? 1) || 1));
 
+          const hasExtraBedVal =
+            payload.hasExtraBed !== undefined
+              ? Boolean(payload.hasExtraBed)
+              : Boolean(dbCheckin?.hasExtraBed ?? dbBooking?.hasExtraBed);
+          const extraBedCountVal = hasExtraBedVal
+            ? Math.max(1, Math.floor(n(payload.extraBedCount ?? dbCheckin?.extraBedCount ?? dbBooking?.extraBedCount ?? 1) || 1))
+            : 0;
+          const extraBedRateVal =
+            payload.extraBedRate !== undefined
+              ? Math.max(0, r2(payload.extraBedRate))
+              : Math.max(0, r2(dbCheckin?.extraBedRate ?? dbBooking?.extraBedRate ?? 0));
+          const extraBedNightsVal =
+            payload.extraBedNights !== undefined
+              ? Math.max(0, Math.floor(n(payload.extraBedNights)))
+              : dbCheckin?.extraBedNights ?? dbBooking?.extraBedNights;
+
+          const hasExtraPersonVal =
+            payload.hasExtraPerson !== undefined
+              ? Boolean(payload.hasExtraPerson)
+              : Boolean(dbCheckin?.hasExtraPerson ?? dbBooking?.hasExtraPerson);
+          const extraPersonCountVal = hasExtraPersonVal
+            ? Math.max(1, Math.floor(n(payload.extraPersonCount ?? dbCheckin?.extraPersonCount ?? dbBooking?.extraPersonCount ?? 1) || 1))
+            : 0;
+          const extraPersonRateVal =
+            payload.extraPersonRate !== undefined
+              ? Math.max(0, r2(payload.extraPersonRate))
+              : Math.max(0, r2(dbCheckin?.extraPersonRate ?? dbBooking?.extraPersonRate ?? 0));
+          const extraPersonNightsVal =
+            payload.extraPersonNights !== undefined
+              ? Math.max(0, Math.floor(n(payload.extraPersonNights)))
+              : dbCheckin?.extraPersonNights ?? dbBooking?.extraPersonNights;
+
+          const extraBedPatch =
+            payload.hasExtraBed !== undefined || payload.extraBedCount !== undefined || payload.extraBedRate !== undefined
+              ? {
+                  hasExtraBed: hasExtraBedVal,
+                  extraBedCount: extraBedCountVal,
+                  extraBedRate: extraBedRateVal,
+                  ...(extraBedNightsVal !== undefined ? { extraBedNights: extraBedNightsVal } : {}),
+                }
+              : {};
+          const extraPersonPatch =
+            payload.hasExtraPerson !== undefined || payload.extraPersonCount !== undefined || payload.extraPersonRate !== undefined
+              ? {
+                  hasExtraPerson: hasExtraPersonVal,
+                  extraPersonCount: extraPersonCountVal,
+                  extraPersonRate: extraPersonRateVal,
+                  ...(extraPersonNightsVal !== undefined ? { extraPersonNights: extraPersonNightsVal } : {}),
+                }
+              : {};
+
           const tempCheckin = dbCheckin
             ? {
                 ...dbCheckin,
@@ -2167,6 +2277,8 @@ export async function executeAuthoritativeCheckoutRevise(
                 isWithoutGst: editGstMode === 'non_gst',
                 gstRate: resolvedGstRate,
                 extraCharges: sanitizedExtraCharges,
+                ...extraBedPatch,
+                ...extraPersonPatch,
                 payments: [],
                 advanceAmount: 0,
                 cashAmountPaid: 0,
@@ -2186,6 +2298,8 @@ export async function executeAuthoritativeCheckoutRevise(
                 roomRateIncludesGst,
                 isWithoutGst: editGstMode === 'non_gst',
                 gstRate: resolvedGstRate,
+                ...extraBedPatch,
+                ...extraPersonPatch,
                 payments: [],
                 advanceAmount: 0,
               }
@@ -2384,8 +2498,8 @@ export async function executeAuthoritativeCheckoutRevise(
               isFinalInvoice: true,
               isFoodRoomSplitSettled: isRoomOnlyPostFood,
               ...(isRoomOnlyPostFood ? { invoiceScope: 'room_only' } : {}),
-              extraBedCount: dbCheckin?.hasExtraBed ? dbCheckin?.extraBedCount || 1 : 0,
-              extraBedRate: dbCheckin?.extraBedRate || 500,
+              extraBedCount: hasExtraBedVal ? extraBedCountVal : 0,
+              extraBedRate: extraBedRateVal || dbCheckin?.extraBedRate || 500,
               notes: prevPrimaryInv?.notes,
               guestEmail,
               billingAddress: guestAddress,
@@ -2516,6 +2630,8 @@ export async function executeAuthoritativeCheckoutRevise(
                 discount: finalBill.discount,
                 discountAmount: finalBill.discount,
                 extraCharges: sanitizedExtraCharges,
+                ...extraBedPatch,
+                ...extraPersonPatch,
                 advanceAmount: advSum,
                 cashAmountPaid: nonAdvCash,
                 onlineAmountPaid: nonAdvOnline,
@@ -2557,6 +2673,8 @@ export async function executeAuthoritativeCheckoutRevise(
                 taxRate: revisedInvoice.gstRate,
                 gstAmount: finalBill.totalTax,
                 taxAmount: finalBill.totalTax,
+                ...extraBedPatch,
+                ...extraPersonPatch,
                 discount: finalBill.discount,
                 discountAmount: finalBill.discount,
                 bookingAmount: finalBill.netSubtotal,

@@ -649,7 +649,19 @@ function recordTouched(prev: any, next: any): boolean {
     prev.invoiceNumber !== next.invoiceNumber ||
     prev.totalAmount !== next.totalAmount ||
     prev.roomNumber !== next.roomNumber ||
-    prev.dueAmount !== next.dueAmount
+    prev.dueAmount !== next.dueAmount ||
+    prev.isSuperseded !== next.isSuperseded ||
+    prev.invoiceStatus !== next.invoiceStatus ||
+    prev.amountPaid !== next.amountPaid ||
+    prev.paidAmount !== next.paidAmount ||
+    prev.advanceAmount !== next.advanceAmount ||
+    prev.isPaid !== next.isPaid ||
+    prev.paymentStatus !== next.paymentStatus ||
+    prev.cleaningStatus !== next.cleaningStatus ||
+    prev.checkedOutDateTime !== next.checkedOutDateTime ||
+    prev.isCompleted !== next.isCompleted ||
+    (Array.isArray(prev.payments) ? prev.payments.length : 0) !== (Array.isArray(next.payments) ? next.payments.length : 0) ||
+    (Array.isArray(prev.paymentHistory) ? prev.paymentHistory.length : 0) !== (Array.isArray(next.paymentHistory) ? next.paymentHistory.length : 0)
   );
 }
 
@@ -665,7 +677,7 @@ function diffCollectionRecords(prevItems: any[], nextItems: any[]): { upserts: a
     const id = String(item.id);
     nextIds.add(id);
     const prev = prevById.get(id);
-    if (!prev || recordTouched(prev, next)) upserts.push(item);
+    if (!prev || recordTouched(prev, item)) upserts.push(item);
   }
   const removedIds: any[] = [];
   for (const id of prevById.keys()) {

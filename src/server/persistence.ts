@@ -284,37 +284,50 @@ export async function commitAuthoritativeStateMutation<TResult>(
 
     nextStateData._stateRevision = nextRevision;
 
-    const col = opts.db.collection('pms_app_state');
-    const setDoc: Record<string, any> = {
-      updatedAt: nowIso,
-      'data._stateRevision': nextRevision,
-    };
-    if (opts.changedKeys && opts.changedKeys.size > 0) {
-      for (const key of opts.changedKeys) {
-        if (Object.prototype.hasOwnProperty.call(nextStateData, key)) {
-          setDoc[`data.${key}`] = nextStateData[key];
+    const persistWrites = async () => {
+      // Write durably to raw MongoDB using targeted $set on changedKeys only (fast: avoids uploading full 4.7MB state)
+      // while syncing only touched domain documents in parallel before reporting success to the client.
+      const target = !opts.isSandbox && rawDb ? rawDb : opts.db;
+      const col = target.collection('pms_app_state');
+      const setDoc: Record<string, any> = {
+        updatedAt: nowIso,
+        'data._stateRevision': nextRevision,
+      };
+      if (opts.changedKeys && opts.changedKeys.size > 0) {
+        for (const key of opts.changedKeys) {
+          if (Object.prototype.hasOwnProperty.call(nextStateData, key)) {
+            setDoc[`data.${key}`] = nextStateData[key];
+          }
         }
       }
-    }
-    // The state cache applies this in memory and flushes the full backup in the background.
-    // Waiting here re-uploads every historical stay and is what made check-in feel stuck.
-    const updated = await col.updateOne({ _id: 'FULL_PMS_BACKUP' as any }, { $set: setDoc });
-    if (!updated.matchedCount) {
-      await col.replaceOne(
-        { _id: 'FULL_PMS_BACKUP' as any },
-        {
-          _id: 'FULL_PMS_BACKUP' as any,
-          data: nextStateData,
-          updatedAt: nowIso,
-        },
-        { upsert: true }
-      );
+      const writeBackupDoc = async () => {
+        const updated = await col.updateOne({ _id: 'FULL_PMS_BACKUP' as any }, { $set: setDoc });
+        if (!updated.matchedCount) {
+          await col.replaceOne(
+            { _id: 'FULL_PMS_BACKUP' as any },
+            {
+              _id: 'FULL_PMS_BACKUP' as any,
+              data: nextStateData,
+              updatedAt: nowIso,
+            },
+            { upsert: true }
+          );
+        }
+      };
+      await Promise.all([
+        writeBackupDoc(),
+        opts.syncDomains(nextStateData, opts.changedKeys, baseData),
+      ]);
+    };
+
+    if (!opts.isSandbox && opts.mongoClient) {
+      await runWithOptionalMongoTransaction(opts.mongoClient, persistWrites);
+    } else {
+      await persistWrites();
     }
 
+    // Commit to RAM cache strictly after durable DB persistence succeeds
     opts.syncMemState(nextStateData, nowIso);
-    void opts.syncDomains(nextStateData, opts.changedKeys, baseData).catch((err) => {
-      console.warn('Background domain sync warning:', err?.message || err);
-    });
 
     return {
       result: mutationOut.result,
