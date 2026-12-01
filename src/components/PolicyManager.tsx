@@ -948,7 +948,7 @@ export default function PolicyManager({
                         onChange={(e) =>
                           setInvNumSettings((prev) => ({
                             ...prev,
-                            gstPrefix: sanitizeInvoicePrefix(e.target.value, ''),
+                            gstPrefix: e.target.value.toUpperCase().replace(/[^A-Z0-9/-]/g, ''),
                           }))
                         }
                         placeholder="GST"
@@ -988,7 +988,7 @@ export default function PolicyManager({
                         onChange={(e) =>
                           setInvNumSettings((prev) => ({
                             ...prev,
-                            nonGstPrefix: sanitizeInvoicePrefix(e.target.value, ''),
+                            nonGstPrefix: e.target.value.toUpperCase().replace(/[^A-Z0-9/-]/g, ''),
                           }))
                         }
                         placeholder="BOS"

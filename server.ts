@@ -3418,9 +3418,16 @@ async function startServer() {
       const maxExistingGstSeq = Math.max(gstScan.maxSequence, regGstMax);
       const maxExistingNonGstSeq = Math.max(nonGstScan.maxSequence, regNonGstMax);
 
+      const isConfigured = Boolean(
+        hotelObj?.invoiceNumberingSettings &&
+          typeof hotelObj.invoiceNumberingSettings === "object"
+      );
+
       return res.json({
         success: true,
         hotelId,
+        isConfigured,
+        storedSettings: isConfigured ? hotelObj.invoiceNumberingSettings : null,
         settings,
         currentFinancialYear: fy.fyLabel,
         maxExistingGstSeq,
@@ -3519,10 +3526,29 @@ async function startServer() {
 
         const maxExistingGstSeq = Math.max(gstScan.maxSequence, regGstMax);
         const maxExistingNonGstSeq = Math.max(nonGstScan.maxSequence, regNonGstMax);
+
+        // Allow editing the OTHER series, padding, FY or separator later without tripping
+        // duplicate-start errors on an untouched series whose stored starting number wasn't modified.
+        const prevConfigured =
+          existingHotel?.invoiceNumberingSettings &&
+          typeof existingHotel.invoiceNumberingSettings === "object"
+            ? normalizeInvoiceNumberingSettings(existingHotel)
+            : null;
+        const gstStartUnchanged = Boolean(
+          prevConfigured &&
+            prevConfigured.gstPrefix === nextSettings.gstPrefix &&
+            prevConfigured.gstStartingNumber === nextSettings.gstStartingNumber
+        );
+        const nonGstStartUnchanged = Boolean(
+          prevConfigured &&
+            prevConfigured.nonGstPrefix === nextSettings.nonGstPrefix &&
+            prevConfigured.nonGstStartingNumber === nextSettings.nonGstStartingNumber
+        );
+
         const validation = validateInvoiceNumberingSettings(nextSettings, {
           date: now,
-          maxExistingGstSeq,
-          maxExistingNonGstSeq,
+          maxExistingGstSeq: gstStartUnchanged ? 0 : maxExistingGstSeq,
+          maxExistingNonGstSeq: nonGstStartUnchanged ? 0 : maxExistingNonGstSeq,
         });
 
         if (!validation.valid) {
