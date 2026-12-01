@@ -21,37 +21,48 @@ import { showToast, dismissToast, subscribeToasts, ToastItem } from './utils/toa
 import { deduplicateInvoicesByBooking, normalizeInvoiceConditions } from './utils/invoiceConditions';
 import { Room, Booking, GuestCheckIn, Invoice, Expense, CashHandover, HotelPolicy, UserRole, WaterBottleRecord, Staff, AuditLog, RoomVerification, HotelSettings, Hotel, SystemWebsiteConfig, Testimonial, RolePermission, SaaSPackage, CustomPage, InventoryProduct, InventoryCategory, InventorySupplier, InventoryPurchase, InventoryStockMovement, PosItem, PosOrder, PosCategory, PosTableRecord, PettyCashTransaction, CashBankAccount, FinanceVoucher, Vendor, OwnerDirectorPayment, StaffReimbursement, DailyClosingRecord, LaundryItemMaster, LaundryOrder, LostAndFoundItem, HousekeepingCleaningLog, AppNotification, NotificationEventType, DeletedItemRecord, TravelAgent, AgentCommissionPayment, FoodAdvanceBooking, StaffLeaveRequest } from './types';
 import Sidebar from './components/Sidebar';
-import DashboardView from './components/DashboardView';
-import TodayBookingsView from './components/TodayBookingsView';
-import RoomManagementView from './components/RoomManagementView';
-import CalendarBookingView from './components/CalendarBookingView';
-import ReservationView from './components/ReservationView';
-import CheckInFormView from './components/CheckInFormView';
-import InvoiceView from './components/InvoiceView';
-import ReportsView from './components/ReportsView';
-import DailyReportView from './components/DailyReportView';
-import PolicyManager from './components/PolicyManager';
-import ExpenseView from './components/ExpenseView';
-import CashHandoverView from './components/CashHandoverView';
-import StaffManagementView from './components/StaffManagementView';
-import GuestUserListView from './components/GuestUserListView';
-import AuditLogsView from './components/AuditLogsView';
-import OtaManagerView from './components/OtaManagerView';
-import SuperAdminHub from './components/SuperAdminHub';
-import HotelOwnerView, { HotelOwnerSubTab } from './components/HotelOwnerView';
+import type { HotelOwnerSubTab } from './components/HotelOwnerView';
 import NotificationBellAndDrawer, {
   resolveNotificationActionLink,
   filterNotificationsForRoleAndHotel
 } from './components/NotificationBellAndDrawer';
-import ProfileSettingsView from './components/ProfileSettingsView';
-import InventoryView from './components/InventoryView';
-import PosView from './components/PosView';
-import FinanceView from './components/FinanceView';
-import FrontDeskView from './components/FrontDeskView';
-import { HousekeepingView } from './components/HousekeepingView';
+import LoginView, { LoginPortalMode } from './components/LoginView';
+import FrontWebsite from './components/FrontWebsite';
+import FrontWebsitePrototype from './components/FrontWebsitePrototype';
+import HotelPublicBookingPage from './components/HotelPublicBookingPage';
+import DigitalMenuView from './components/DigitalMenuView';
+import WhatsAppSupportWidget, { DEFAULT_WHATSAPP_NUMBER, buildDirectStayWhatsappUrl } from './components/WhatsAppSupportWidget';
 
-import IntegratedAdminPmsHub from './pms-integrated/IntegratedAdminPmsHub';
-import { StandalonePosLayout } from './pms-integrated/components/StandalonePosLayout';
+const DashboardView = React.lazy(() => import('./components/DashboardView'));
+const TodayBookingsView = React.lazy(() => import('./components/TodayBookingsView'));
+const RoomManagementView = React.lazy(() => import('./components/RoomManagementView'));
+const CalendarBookingView = React.lazy(() => import('./components/CalendarBookingView'));
+const ReservationView = React.lazy(() => import('./components/ReservationView'));
+const CheckInFormView = React.lazy(() => import('./components/CheckInFormView'));
+const InvoiceView = React.lazy(() => import('./components/InvoiceView'));
+const ReportsView = React.lazy(() => import('./components/ReportsView'));
+const DailyReportView = React.lazy(() => import('./components/DailyReportView'));
+const PolicyManager = React.lazy(() => import('./components/PolicyManager'));
+const ExpenseView = React.lazy(() => import('./components/ExpenseView'));
+const CashHandoverView = React.lazy(() => import('./components/CashHandoverView'));
+const StaffManagementView = React.lazy(() => import('./components/StaffManagementView'));
+const GuestUserListView = React.lazy(() => import('./components/GuestUserListView'));
+const AuditLogsView = React.lazy(() => import('./components/AuditLogsView'));
+const OtaManagerView = React.lazy(() => import('./components/OtaManagerView'));
+const SuperAdminHub = React.lazy(() => import('./components/SuperAdminHub'));
+const HotelOwnerView = React.lazy(() => import('./components/HotelOwnerView'));
+const ProfileSettingsView = React.lazy(() => import('./components/ProfileSettingsView'));
+const InventoryView = React.lazy(() => import('./components/InventoryView'));
+const PosView = React.lazy(() => import('./components/PosView'));
+const FinanceView = React.lazy(() => import('./components/FinanceView'));
+const FrontDeskView = React.lazy(() => import('./components/FrontDeskView'));
+const HousekeepingView = React.lazy(() =>
+  import('./components/HousekeepingView').then((m) => ({ default: m.HousekeepingView }))
+);
+const IntegratedAdminPmsHub = React.lazy(() => import('./pms-integrated/IntegratedAdminPmsHub'));
+const StandalonePosLayout = React.lazy(() =>
+  import('./pms-integrated/components/StandalonePosLayout').then((m) => ({ default: m.StandalonePosLayout }))
+);
 import {
   mapPosPathToSubTab,
   mapPosSubTabToPath,
@@ -64,12 +75,6 @@ import {
   CascadeDeleteTarget,
   removeGuestFromCustomProfiles,
 } from './utils/guestCascadeDelete';
-import LoginView, { LoginPortalMode } from './components/LoginView';
-import FrontWebsite from './components/FrontWebsite';
-import FrontWebsitePrototype from './components/FrontWebsitePrototype';
-import HotelPublicBookingPage from './components/HotelPublicBookingPage';
-import DigitalMenuView from './components/DigitalMenuView';
-import WhatsAppSupportWidget, { DEFAULT_WHATSAPP_NUMBER, buildDirectStayWhatsappUrl } from './components/WhatsAppSupportWidget';
 import {
   PublicSeoPageKey,
   PUBLIC_SEO_PAGES,
