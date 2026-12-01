@@ -81,6 +81,13 @@ import {
   buildAuthoritativeHubSummary,
   executeAuthoritativeDailyClosing,
 } from "./src/server/financeReports";
+import {
+  dispatchDailySalesReportForHotel,
+  getClockPartsInTimeZone,
+  normalizeDailySalesSchedule,
+  runScheduledDailySalesEmailTick,
+  saveHotelDailySalesSchedule,
+} from "./src/server/dailySalesEmailScheduler";
 
 dotenv.config();
 
@@ -3891,6 +3898,7 @@ async function startServer() {
               const mergedHotel = {
                 ...ph,
                 ...nextOwnHotel,
+                dailySalesReportSchedule: ph.dailySalesReportSchedule,
                 status:
                   prevOwnHotel?.status === "Approved"
                     ? "Approved"
@@ -3977,6 +3985,7 @@ async function startServer() {
               const merged = {
                 ...ph,
                 ...nh,
+                dailySalesReportSchedule: ph.dailySalesReportSchedule,
                 password:
                   nh.password && nh.password !== "[REDACTED]" ? nh.password : ph.password,
                 ownerPassword:
@@ -10122,6 +10131,121 @@ async function startServer() {
   app.post("/api/reports/daily-closing", handleClosingRoute("daily_closing"));
   app.post("/api/reports/night-audit", handleClosingRoute("night_audit"));
 
+  // Dynamic Per-Hotel Scheduled Daily Sales Report Email APIs + Cron Trigger
+  const SALES_EMAIL_ADMIN_ROLES = ["SuperAdmin", "Owner", "Admin", "Manager"];
+
+  app.get("/api/reports/daily-sales-email/schedule", async (req, res) => {
+    const auth = verifyFinanceAccess(req, SALES_EMAIL_ADMIN_ROLES);
+    if (!auth.ok || !auth.caller || !auth.effectiveHotelId) {
+      return res.status(auth.status).json({ success: false, error: auth.error });
+    }
+    try {
+      const db = await getMongoDatabase();
+      const doc: any = await db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any });
+      const hotelsList: any[] = Array.isArray(doc?.data?.hotels) ? doc.data.hotels : [];
+      const hotel = hotelsList.find((h) => h && String(h.id) === auth.effectiveHotelId);
+      if (!hotel) {
+        return res.status(404).json({ success: false, error: "Hotel property not found." });
+      }
+      const schedule = normalizeDailySalesSchedule(hotel.dailySalesReportSchedule, hotel);
+      const serverClock = getClockPartsInTimeZone(new Date(), schedule.timeZone || "Asia/Kolkata");
+      return res.status(200).json({
+        success: true,
+        hotelId: auth.effectiveHotelId,
+        schedule,
+        serverClock,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to load daily sales email schedule.",
+      });
+    }
+  });
+
+  const handleSaveDailySalesSchedule = async (req: express.Request, res: express.Response) => {
+    const auth = verifyFinanceAccess(req, SALES_EMAIL_ADMIN_ROLES);
+    if (!auth.ok || !auth.caller || !auth.effectiveHotelId) {
+      return res.status(auth.status).json({ success: false, error: auth.error });
+    }
+    try {
+      const db = await getMongoDatabase();
+      const out = await saveHotelDailySalesSchedule(buildStayOpsDeps(db), {
+        hotelId: auth.effectiveHotelId,
+        caller: auth.caller as any,
+        payload: req.body || {},
+      });
+      return res.status(out.status).json(out.body);
+    } catch (err: any) {
+      return handleStayOpsHttpError(res, err, "Failed to save daily sales report email schedule.");
+    }
+  };
+  app.put("/api/reports/daily-sales-email/schedule", handleSaveDailySalesSchedule);
+  app.post("/api/reports/daily-sales-email/schedule", handleSaveDailySalesSchedule);
+
+  app.post("/api/reports/daily-sales-email/send-now", async (req, res) => {
+    const auth = verifyFinanceAccess(req, SALES_EMAIL_ADMIN_ROLES);
+    if (!auth.ok || !auth.caller || !auth.effectiveHotelId) {
+      return res.status(auth.status).json({ success: false, error: auth.error });
+    }
+    try {
+      const db = await getMongoDatabase();
+      const doc: any = await db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any });
+      const stateData: any = doc?.data || {};
+      const hotelsList: any[] = Array.isArray(stateData.hotels) ? stateData.hotels : [];
+      const hotel = hotelsList.find((h) => h && String(h.id) === auth.effectiveHotelId);
+      if (!hotel) {
+        return res.status(404).json({ success: false, error: "Hotel property not found." });
+      }
+      const out = await dispatchDailySalesReportForHotel({
+        deps: buildStayOpsDeps(db),
+        dispatchEmail: dispatchEmailNotification,
+        hotel,
+        stateData,
+        dateYmd: req.body?.date ? String(req.body.date).slice(0, 10) : undefined,
+        recipientEmailOverride: req.body?.recipientEmail ? String(req.body.recipientEmail) : undefined,
+        triggerSource: "manual",
+      });
+      return res.status(out.status || (out.ok ? 200 : 400)).json({ success: out.ok, ...out });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to send Daily Sales Report email.",
+      });
+    }
+  });
+
+  app.post("/api/cron/daily-sales-reports", async (req, res) => {
+    const cronSecretEnv = String(process.env.CRON_SECRET || "").trim();
+    const headerSecret = String(req.headers["x-cron-secret"] || req.body?.cronSecret || "").trim();
+    const caller = resolveCallerIdentity(req);
+    const authorizedBySecret = Boolean(cronSecretEnv && headerSecret && headerSecret === cronSecretEnv);
+    const authorizedBySuperAdmin = Boolean(caller.authenticated && caller.isSuperAdmin);
+    if (!authorizedBySecret && !authorizedBySuperAdmin) {
+      return res.status(caller.authenticated ? 403 : 401).json({
+        success: false,
+        error: "Unauthorized: SuperAdmin session or valid x-cron-secret required.",
+      });
+    }
+    try {
+      const db = await getMongoDatabase();
+      const simDate = req.body?.simulateNowIso ? new Date(String(req.body.simulateNowIso)) : new Date();
+      const effectiveNow = Number.isNaN(simDate.getTime()) ? new Date() : simDate;
+      const stats = await runScheduledDailySalesEmailTick({
+        deps: buildStayOpsDeps(db),
+        dispatchEmail: dispatchEmailNotification,
+        now: effectiveNow,
+        onlyHotelId: req.body?.hotelId ? String(req.body.hotelId) : undefined,
+      });
+      return res.status(200).json({ success: true, ...stats });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Daily sales email cron tick failed.",
+      });
+    }
+  });
+
   // 2. POST /api/finance/expenses — Create Expense (Separates Recording, Approval & Payment)
   app.post("/api/finance/expenses", async (req, res) => {
     const auth = verifyFinanceAccess(req);
@@ -14950,6 +15074,26 @@ An error occurred while connecting to the Gemini engines: *"${err.message}"*.
   };
   setTimeout(() => void runScheduledSubscriptionEmailAlerts(), 45_000);
   setInterval(() => void runScheduledSubscriptionEmailAlerts(), 6 * 60 * 60 * 1000);
+
+  // Automatic 1-minute cron scheduler for per-hotel Dynamic Daily Sales Report emails (IST)
+  const runScheduledDailySalesReports = async () => {
+    try {
+      const db = await getMongoDatabase();
+      const stats = await runScheduledDailySalesEmailTick({
+        deps: buildStayOpsDeps(db),
+        dispatchEmail: dispatchEmailNotification,
+      });
+      if (stats.sent > 0 || stats.errors > 0) {
+        console.log(
+          `[Daily Sales Email Cron] checked=${stats.checked} due=${stats.due} sent=${stats.sent} errors=${stats.errors}`
+        );
+      }
+    } catch (err: any) {
+      console.warn("[Daily Sales Email Cron] Tick warning:", err?.message || err);
+    }
+  };
+  setTimeout(() => void runScheduledDailySalesReports(), 20_000);
+  setInterval(() => void runScheduledDailySalesReports(), 60 * 1000);
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);

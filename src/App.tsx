@@ -2350,6 +2350,7 @@ export default function App() {
   const activeHotel = hotels.find(h => h.id === selectedHotelId) || hotels[0];
   const hotelSettings: HotelSettings = activeHotel ? {
     id: activeHotel.id,
+    dailySalesReportSchedule: activeHotel.dailySalesReportSchedule,
     logoUrl: activeHotel.logoUrl,
     name: activeHotel.name,
     address: activeHotel.address,
@@ -3088,7 +3089,19 @@ export default function App() {
 
   const auditSeqRef = React.useRef(0);
 
-  const handleUpdateGlobalHotels = (updatedHotels: Hotel[]) => {
+  const handleUpdateGlobalHotels = (updatedHotels: Hotel[], scheduleAlreadySaved = false) => {
+    if (scheduleAlreadySaved) {
+      const [updatedHotel] = updatedHotels;
+      const applySchedule = (currentHotels: Hotel[]) => currentHotels.map((hotel) =>
+        hotel.id === updatedHotel.id
+          ? { ...hotel, dailySalesReportSchedule: updatedHotel.dailySalesReportSchedule }
+          : hotel
+      );
+      setHotels(applySchedule);
+      savePmsData({ hotels: applySchedule(getPmsData().hotels) }, true);
+      return;
+    }
+
     const prevHotels = hotels;
     setHotels(updatedHotels);
     savePmsData({ hotels: updatedHotels });

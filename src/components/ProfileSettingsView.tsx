@@ -53,7 +53,7 @@ interface ProfileSettingsViewProps {
   activeSection?: ConfigurationSectionType;
   onSelectSection?: (section: ConfigurationSectionType) => void;
   onUpdateHotelSettings?: (updated: HotelSettings) => void;
-  onUpdateGlobalHotels: (updatedHotels: Hotel[]) => void;
+  onUpdateGlobalHotels: (updatedHotels: Hotel[], scheduleAlreadySaved?: boolean) => void;
   onUpdateGlobalStaff: (updatedStaff: Staff[]) => void;
   onAddAuditLog?: (action: string, details: string) => void;
   onSelectHotel?: (hotelId: string) => void;
@@ -533,14 +533,16 @@ export default function ProfileSettingsView({
       )}
 
       {effectiveSec === 'master' && (
-        <MasterSetupView
-          activeHotel={activeHotel}
-          hotelSettings={hotelSettings}
-          currentRole={currentRole}
-          onUpdateGlobalHotels={onUpdateGlobalHotels}
-          onUpdateHotelSettings={onUpdateHotelSettings}
-          onAddAuditLog={onAddAuditLog}
-        />
+        <React.Fragment key={activeHotel.id}>
+          <MasterSetupView
+            activeHotel={activeHotel}
+            hotelSettings={hotelSettings}
+            currentRole={currentRole}
+            onUpdateGlobalHotels={onUpdateGlobalHotels}
+            onUpdateHotelSettings={onUpdateHotelSettings}
+            onAddAuditLog={onAddAuditLog}
+          />
+        </React.Fragment>
       )}
 
       {effectiveSec === 'renewal' && (() => {

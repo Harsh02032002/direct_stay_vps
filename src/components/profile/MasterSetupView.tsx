@@ -21,7 +21,8 @@ import {
   Trash2,
   Droplets
 } from 'lucide-react';
-import { Hotel, HotelSettings, UserRole } from '../../types';
+import { DailySalesReportSchedule, Hotel, HotelSettings, UserRole } from '../../types';
+import { callAuthoritativeBillingApi, fetchAuthoritativeBillingApi, hasAuthSessionToken } from '../../utils/billingApi';
 import { showToast } from '../../utils/toast';
 import { syncAllToSupabase, isBackendServerActive } from '../../utils/supabaseClient';
 
@@ -29,9 +30,35 @@ interface MasterSetupViewProps {
   activeHotel: Hotel;
   hotelSettings?: HotelSettings;
   currentRole: UserRole;
-  onUpdateGlobalHotels: (updatedHotels: Hotel[]) => void;
+  onUpdateGlobalHotels: (updatedHotels: Hotel[], scheduleAlreadySaved?: boolean) => void;
   onUpdateHotelSettings?: (updated: HotelSettings) => void;
   onAddAuditLog?: (action: string, details: string) => void;
+}
+
+const SALES_EMAIL_SCHEDULE_API = '/api/reports/daily-sales-email/schedule';
+const SALES_EMAIL_TIME_ZONE = 'Asia/Kolkata';
+const DELIVERY_TIME = new Intl.DateTimeFormat('en-IN', {
+  dateStyle: 'medium', timeStyle: 'short', timeZone: SALES_EMAIL_TIME_ZONE,
+});
+
+interface SalesScheduleResponse {
+  hotelId: string;
+  schedule: DailySalesReportSchedule;
+  nextRunNote?: string;
+  serverClock?: { dateYmd: string };
+}
+
+interface SalesSendResponse {
+  date: string;
+  deliveryStatus: string;
+  results: { recipient: string; delivered: boolean; dryRun?: boolean }[];
+}
+
+function formatScheduleTime(time: string): string {
+  if (!time) return '';
+  const [hours, minutes] = time.split(':');
+  const hour = Number(hours);
+  return `${hour % 12 || 12}:${minutes} ${hour < 12 ? 'AM' : 'PM'} IST`;
 }
 
 export default function MasterSetupView({
@@ -66,6 +93,93 @@ export default function MasterSetupView({
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+
+  const recipientInputRef = React.useRef<HTMLInputElement>(null);
+  const hotelId = safeHotel.id;
+  const savedHotelSchedule = activeHotel?.dailySalesReportSchedule ?? hotelSettings?.dailySalesReportSchedule;
+  const propertyEmail = activeHotel?.emailAddress || hotelSettings?.emailAddress || '';
+  const canManageSalesEmail = ['Admin', 'Owner', 'Manager', 'SuperAdmin'].includes(currentRole);
+  const [loadedSchedule, setLoadedSchedule] = useState<SalesScheduleResponse | null>(null);
+  const [scheduleDraft, setScheduleDraft] = useState<DailySalesReportSchedule>(() => ({
+    enabled: savedHotelSchedule?.enabled ?? false,
+    sendTime: savedHotelSchedule?.sendTime || '22:00',
+    recipientEmail: savedHotelSchedule?.recipientEmail || propertyEmail,
+  }));
+  const [scheduleAction, setScheduleAction] = useState<'loading' | 'saving' | 'sending' | null>(null);
+  const currentSchedule = loadedSchedule?.schedule ?? savedHotelSchedule;
+  const nextRunNote = loadedSchedule?.nextRunNote ?? (
+    currentSchedule?.enabled
+      ? currentSchedule.skipDate && currentSchedule.skipDate === loadedSchedule?.serverClock?.dateYmd
+        ? `Today's window has passed. Next automatic email is tomorrow at ${formatScheduleTime(currentSchedule.sendTime)}.`
+        : `Scheduled daily at ${formatScheduleTime(currentSchedule.sendTime)}.`
+      : 'Automated daily emails are paused.'
+  );
+  const lastSentAt = currentSchedule?.lastSentAt ? new Date(currentSchedule.lastSentAt) : null;
+
+  useEffect(() => {
+    if (!canManageSalesEmail || !hasAuthSessionToken()) return;
+    let active = true;
+    setScheduleAction('loading');
+    fetchAuthoritativeBillingApi<SalesScheduleResponse>(
+      `${SALES_EMAIL_SCHEDULE_API}?hotelId=${encodeURIComponent(hotelId)}`
+    ).then((result) => {
+      if (!active || result.hotelId !== hotelId) return;
+      setLoadedSchedule(result);
+      setScheduleDraft(result.schedule);
+    }).catch(() => {
+      // The property record remains available when the schedule endpoint cannot be reached.
+    }).finally(() => {
+      if (active) setScheduleAction(null);
+    });
+    return () => { active = false; };
+  }, [canManageSalesEmail, hotelId]);
+
+  const handleSaveSalesSchedule = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (scheduleAction || isSaving || !canManageSalesEmail) return;
+    setScheduleAction('saving');
+    try {
+      const result = await callAuthoritativeBillingApi<SalesScheduleResponse>(SALES_EMAIL_SCHEDULE_API, {
+        hotelId,
+        enabled: scheduleDraft.enabled,
+        sendTime: scheduleDraft.sendTime,
+        recipientEmail: scheduleDraft.recipientEmail?.trim(),
+        timeZone: SALES_EMAIL_TIME_ZONE,
+      });
+      setLoadedSchedule(result);
+      setScheduleDraft(result.schedule);
+      onUpdateGlobalHotels([{ ...safeHotel, dailySalesReportSchedule: result.schedule }], true);
+      showToast(result.nextRunNote || 'Daily sales email schedule saved.', 'success', 'Schedule Saved');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Could not save the schedule.', 'error', 'Schedule Save Failed');
+    } finally {
+      setScheduleAction(null);
+    }
+  };
+
+  const handleSendSalesReport = async () => {
+    if (scheduleAction || isSaving || !canManageSalesEmail || !recipientInputRef.current?.reportValidity()) return;
+    setScheduleAction('sending');
+    try {
+      const result = await callAuthoritativeBillingApi<SalesSendResponse>('/api/reports/daily-sales-email/send-now', {
+        hotelId,
+        recipientEmail: scheduleDraft.recipientEmail?.trim() || propertyEmail,
+      });
+      const delivered = result.results.filter((recipient) => recipient.delivered).length;
+      const testCount = result.results.filter((recipient) => recipient.dryRun).length;
+      if (delivered === result.results.length && delivered > 0) {
+        showToast(`Sales report for ${result.date} sent to ${delivered} recipient(s).`, 'success', 'Report Sent');
+      } else if (delivered > 0 || testCount > 0) {
+        showToast(`${delivered} delivered, ${testCount} test run(s), ${result.results.length - delivered - testCount} undelivered.`, 'warning', 'Report Delivery Status');
+      } else {
+        showToast(result.deliveryStatus, 'error', 'Report Undelivered');
+      }
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Could not send the sales report.', 'error', 'Send Failed');
+    } finally {
+      setScheduleAction(null);
+    }
+  };
 
   // Identity Form States
   const [hotelName, setHotelName] = useState('');
@@ -198,6 +312,7 @@ export default function MasterSetupView({
     try {
       const updatedHotel: Hotel = {
         ...safeHotel,
+        ...(currentSchedule ? { dailySalesReportSchedule: currentSchedule } : {}),
         name: hotelName.trim(),
         ownerName: hotelOwnerName.trim(),
         phoneNumber: hotelPhone.trim(),
@@ -236,6 +351,7 @@ export default function MasterSetupView({
             website: hotelWebsite.trim(),
           }),
           id: safeHotel.id,
+          ...(currentSchedule ? { dailySalesReportSchedule: currentSchedule } : {}),
           name: hotelName.trim(),
           address: hotelAddress.trim(),
           phoneNumber: hotelPhone.trim(),
@@ -738,7 +854,7 @@ export default function MasterSetupView({
         <div className="flex items-center justify-end gap-3 pt-2">
           <button
             type="submit"
-            disabled={isSaving}
+            disabled={isSaving || scheduleAction === 'saving'}
             className="inline-flex items-center gap-2 px-6 py-3 rounded-2xl bg-luxury-brown-950 hover:bg-luxury-brown-900 text-white font-bold text-xs shadow-md transition-all cursor-pointer disabled:opacity-50"
           >
             <Save className="w-4 h-4 text-luxury-gold-400" />
@@ -746,6 +862,73 @@ export default function MasterSetupView({
           </button>
         </div>
       </form>
+
+      {canManageSalesEmail && (
+        <form id="daily-sales-email-form" onSubmit={handleSaveSalesSchedule} className="bg-white border border-luxury-brown-100 rounded-3xl p-6 shadow-sm space-y-4">
+          <h3 className="text-sm font-serif font-bold text-luxury-brown-950 pb-2 border-b border-luxury-brown-50">
+            Daily Automated Sales Report Email
+          </h3>
+          <fieldset disabled={Boolean(scheduleAction) || isSaving} className="space-y-4 disabled:opacity-60">
+            <label className="flex items-center gap-2 text-xs font-bold text-luxury-brown-800">
+              <input
+                type="checkbox"
+                role="switch"
+                checked={scheduleDraft.enabled}
+                onChange={(event) => setScheduleDraft({ ...scheduleDraft, enabled: event.target.checked })}
+                className="accent-luxury-gold-600"
+              />
+              Enable daily sales report email
+            </label>
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <label className="space-y-1 text-xs font-bold text-luxury-brown-800">
+                <span>Send time (IST)</span>
+                <input
+                  type="time"
+                  required
+                  value={scheduleDraft.sendTime}
+                  onChange={(event) => setScheduleDraft({ ...scheduleDraft, sendTime: event.target.value })}
+                  className="block w-full text-xs bg-white border border-luxury-brown-100 rounded-xl px-3 py-2"
+                />
+                <span className="block font-normal text-luxury-brown-500">{formatScheduleTime(scheduleDraft.sendTime)}</span>
+              </label>
+              <label className="space-y-1 text-xs font-bold text-luxury-brown-800">
+                <span>Recipient Email(s)</span>
+                <input
+                  type="email"
+                  name="recipientEmail"
+                  ref={recipientInputRef}
+                  multiple
+                  value={scheduleDraft.recipientEmail || ''}
+                  onChange={(event) => setScheduleDraft({ ...scheduleDraft, recipientEmail: event.target.value })}
+                  placeholder={propertyEmail || 'reports@example.com'}
+                  className="block w-full text-xs bg-white border border-luxury-brown-100 rounded-xl px-3 py-2"
+                />
+                <span className="block font-normal text-luxury-brown-500">Separate addresses with commas. Leave blank to use the property email.</span>
+              </label>
+            </div>
+            <div className="flex flex-wrap gap-3">
+              <button type="submit" className="px-4 py-2 rounded-xl bg-luxury-brown-950 text-white font-bold text-xs">
+                {scheduleAction === 'saving' ? 'Saving Schedule…' : 'Save Schedule'}
+              </button>
+              <button type="button" onClick={handleSendSalesReport} className="px-4 py-2 rounded-xl border border-luxury-brown-100 text-luxury-brown-950 font-bold text-xs">
+                {scheduleAction === 'sending' ? 'Sending Report…' : 'Send Report Now'}
+              </button>
+            </div>
+          </fieldset>
+          <div className="space-y-1 text-xs text-luxury-brown-500" role="status">
+            <p>{scheduleAction === 'loading' ? 'Loading schedule…' : nextRunNote}</p>
+            {(currentSchedule?.lastSentDate || currentSchedule?.lastSentAt || currentSchedule?.lastStatus) && (
+              <p>
+                {[
+                  currentSchedule.lastSentDate && `Report date ${currentSchedule.lastSentDate}`,
+                  lastSentAt && !Number.isNaN(lastSentAt.getTime()) && `Dispatched ${DELIVERY_TIME.format(lastSentAt)} IST`,
+                  currentSchedule.lastStatus,
+                ].filter(Boolean).join(' · ')}
+              </p>
+            )}
+          </div>
+        </form>
+      )}
     </div>
   );
 }

@@ -137,6 +137,26 @@ export interface SubscriptionInvoice {
   notes?: string;
 }
 
+export interface DailySalesReportSchedule {
+  enabled: boolean;
+  /** 24-hour IST time in "HH:mm" format, e.g. "22:00" or "23:30" */
+  sendTime: string;
+  /** Comma-separated recipient email(s); defaults to hotel emailAddress when blank */
+  recipientEmail?: string;
+  /** Timezone identifier (defaults to "Asia/Kolkata") */
+  timeZone?: string;
+  /** Optional IST date (YYYY-MM-DD) skipped when enabled after today's configured sendTime */
+  skipDate?: string;
+  /** Last IST business date (YYYY-MM-DD) for which the scheduled report was sent */
+  lastSentDate?: string;
+  /** ISO timestamp when the last report was dispatched */
+  lastSentAt?: string;
+  /** Delivery status summary of the last run */
+  lastStatus?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
 export interface Hotel {
   id: string;
   name: string;
@@ -224,6 +244,7 @@ export interface Hotel {
   shiftSettings?: any;
   coupons?: PosCoupon[];
   customFloors?: string[];
+  dailySalesReportSchedule?: DailySalesReportSchedule;
 }
 
 export interface Room {
@@ -1198,6 +1219,7 @@ export interface HotelSettings {
   shiftSettings?: any;
   coupons?: PosCoupon[];
   customFloors?: string[];
+  dailySalesReportSchedule?: DailySalesReportSchedule;
 }
 
 export interface Testimonial {

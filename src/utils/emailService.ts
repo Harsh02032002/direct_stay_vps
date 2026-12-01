@@ -953,6 +953,176 @@ export function getDailyNightAuditSummaryEmail(data: {
   return { subject, text, html };
 }
 
+// 12B. Scheduled Daily Sales Report Email (Authoritative Backend Summary To Hotel Admin / Owner)
+export function getDailySalesReportEmail(data: {
+  hotelName: string;
+  date: string;
+  scheduledTimeLabel?: string;
+  triggerSource?: 'scheduled' | 'manual';
+  occupancyPct?: number;
+  occupiedRooms?: number;
+  totalRooms?: number;
+  roomRevenue: number;
+  foodRevenue: number;
+  otherRevenue: number;
+  totalBilling: number;
+  cashCollected: number;
+  upiCollected: number;
+  cardCollected: number;
+  totalCollected: number;
+  pendingDues: number;
+  cashExpensesOut: number;
+  cashHandovers: number;
+  openingCash: number;
+  expectedClosingCash: number;
+  activeStaysCount?: number;
+}): { subject: string; text: string; html: string } {
+  const scheduleTag = data.scheduledTimeLabel ? ` (${data.scheduledTimeLabel} IST)` : '';
+  const subject = `Daily Sales Report (${data.date}) — ${data.hotelName}`;
+  const text = [
+    `Daily Sales Report — ${data.hotelName} (${data.date})${scheduleTag}`,
+    data.occupancyPct !== undefined
+      ? `Occupancy: ${data.occupancyPct}% (${data.occupiedRooms || 0}/${data.totalRooms || 0} rooms)`
+      : null,
+    `Room Revenue: ${fmtInr(data.roomRevenue)}`,
+    `Food / POS Revenue: ${fmtInr(data.foodRevenue)}`,
+    `Other Services Revenue: ${fmtInr(data.otherRevenue)}`,
+    `Total Day Billing: ${fmtInr(data.totalBilling)}`,
+    `--- Collections ---`,
+    `Cash Collected: ${fmtInr(data.cashCollected)}`,
+    `UPI / Online Collected: ${fmtInr(data.upiCollected)}`,
+    `Card / Bank Collected: ${fmtInr(data.cardCollected)}`,
+    `Total Payment Received: ${fmtInr(data.totalCollected)}`,
+    `Pending Balance Due: ${fmtInr(data.pendingDues)}`,
+    `--- Cash Drawer ---`,
+    `Opening Cash: ${fmtInr(data.openingCash)}`,
+    `Cash Expenses Out: ${fmtInr(data.cashExpensesOut)}`,
+    `Cash Handovers: ${fmtInr(data.cashHandovers)}`,
+    `Expected Closing Cash: ${fmtInr(data.expectedClosingCash)}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const salesRows: EmailDetailRow[] = [];
+  if (data.occupancyPct !== undefined) {
+    salesRows.push({
+      label: 'Property Occupancy',
+      value: `${data.occupancyPct}% (${data.occupiedRooms || 0} / ${data.totalRooms || 0} Rooms)`,
+    });
+  }
+  salesRows.push({ label: 'Room Sales / Tariff', value: fmtInr(data.roomRevenue) });
+  salesRows.push({ label: 'Food & Restaurant POS Sales', value: fmtInr(data.foodRevenue) });
+  if (Number(data.otherRevenue || 0) > 0) {
+    salesRows.push({ label: 'Other Services (Water / Laundry / Misc)', value: fmtInr(data.otherRevenue) });
+  }
+  salesRows.push({
+    label: 'Total Day Sales / Billing',
+    value: fmtInr(data.totalBilling),
+    labelColor: '#0F172A',
+    valueColor: '#2C5263',
+    boldLabel: true,
+    topBorder: true,
+  });
+
+  const collectionRows: EmailDetailRow[] = [
+    {
+      label: 'Cash Received',
+      value: fmtInr(data.cashCollected),
+      valueColor: '#15803D',
+    },
+    {
+      label: 'UPI / Digital Received',
+      value: fmtInr(data.upiCollected),
+      valueColor: '#15803D',
+    },
+    {
+      label: 'Card / Bank Received',
+      value: fmtInr(data.cardCollected),
+      valueColor: '#15803D',
+    },
+    {
+      label: 'Total Payment Collected',
+      value: fmtInr(data.totalCollected),
+      labelColor: '#0F172A',
+      valueColor: '#15803D',
+      boldLabel: true,
+      topBorder: true,
+    },
+    {
+      label: 'Pending Balance Due',
+      value: fmtInr(data.pendingDues),
+      labelColor: data.pendingDues > 0 ? '#B45309' : '#475569',
+      valueColor: data.pendingDues > 0 ? '#B45309' : '#475569',
+      boldLabel: data.pendingDues > 0,
+    },
+  ];
+
+  const cashDrawerRows: EmailDetailRow[] = [
+    { label: 'Opening Cash Balance', value: fmtInr(data.openingCash) },
+    { label: 'Cash Collections (+)', value: `+${fmtInr(data.cashCollected)}`, valueColor: '#15803D' },
+    { label: 'Cash Expenses (-)', value: `-${fmtInr(data.cashExpensesOut)}`, valueColor: '#B91C1C' },
+    ...(Number(data.cashHandovers || 0) > 0
+      ? [{ label: 'Cash Handovers (-)', value: `-${fmtInr(data.cashHandovers)}`, valueColor: '#B91C1C' }]
+      : []),
+    {
+      label: 'Expected Closing Cash',
+      value: fmtInr(data.expectedClosingCash),
+      labelColor: '#0F172A',
+      valueColor: '#0F172A',
+      boldLabel: true,
+      topBorder: true,
+    },
+  ];
+
+  const html = wrapEmailShell({
+    brandTitle: data.hotelName,
+    brandSubtitle: `Daily Sales Report — ${data.date}`,
+    bodyHtml: `
+      <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-left:4px solid #C6A15B;border-radius:10px;padding:12px 16px;margin-bottom:16px;color:#334155;font-size:13px;">
+        <strong style="color:#0F172A;">${data.triggerSource === 'manual' ? 'Manual Sales Report Dispatch' : 'Automated Daily Sales Report'}</strong>
+        &nbsp;•&nbsp; Business Date: <strong>${escHtml(data.date)}</strong>${data.scheduledTimeLabel ? ` &nbsp;•&nbsp; Scheduled: <strong>${escHtml(data.scheduledTimeLabel)} IST</strong>` : ''}
+      </div>
+
+      <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 16px 0;">
+        <tr>
+          <td width="50%" style="padding-right:6px;">
+            <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;padding:14px 16px;">
+              <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.6px;color:#64748B;font-weight:600;">Total Day Sales</div>
+              <div style="font-size:22px;font-weight:700;color:#2C5263;margin-top:4px;">${fmtInr(data.totalBilling)}</div>
+            </div>
+          </td>
+          <td width="50%" style="padding-left:6px;">
+            <div style="background:#F0FDF4;border:1px solid #BBF7D0;border-radius:12px;padding:14px 16px;">
+              <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.6px;color:#166534;font-weight:600;">Total Collected</div>
+              <div style="font-size:22px;font-weight:700;color:#15803D;margin-top:4px;">${fmtInr(data.totalCollected)}</div>
+            </div>
+          </td>
+        </tr>
+      </table>
+
+      <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.7px;color:#64748B;font-weight:700;margin:14px 0 6px 2px;">Sales &amp; Occupancy Breakdown</div>
+      <div class="ds-box" style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;padding:14px 18px;margin-bottom:14px;">
+        ${renderSummaryTable(salesRows)}
+      </div>
+
+      <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.7px;color:#64748B;font-weight:700;margin:14px 0 6px 2px;">Payment Collections &amp; Receivables</div>
+      <div class="ds-box" style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;padding:14px 18px;margin-bottom:14px;">
+        ${renderSummaryTable(collectionRows)}
+      </div>
+
+      <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.7px;color:#64748B;font-weight:700;margin:14px 0 6px 2px;">Front Desk Cash Drawer</div>
+      <div class="ds-box" style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;padding:14px 18px;margin-bottom:14px;">
+        ${renderSummaryTable(cashDrawerRows)}
+      </div>
+
+      <p style="font-size:12px;color:#64748B;margin:14px 0 0 0;line-height:1.5;">
+        You can update the daily delivery time or recipient email anytime from <strong>Configuration &rarr; Master Property Setup</strong> in DirectStay PMS.
+      </p>
+    `,
+  });
+  return { subject, text, html };
+}
+
 // 13. SaaS Renewal Payment Receipt & Tax Invoice Email (To Hotel Owner)
 export function getSaaSRenewalReceiptEmail(data: {
   hotelName: string;
