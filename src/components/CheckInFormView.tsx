@@ -4579,6 +4579,7 @@ export default function CheckInFormView({
         publishAuthoritativeStatePatch({
           hotelId: activeHotelId,
           stateRevision: authRes.stateRevision,
+          mergeMode: authRes.mergeMode || 'upsert',
           checkins: authRes.checkins,
           bookings: authRes.bookings,
           rooms: authRes.rooms,

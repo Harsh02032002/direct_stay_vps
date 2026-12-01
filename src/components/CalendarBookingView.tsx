@@ -1064,6 +1064,7 @@ export default function CalendarBookingView({
           publishAuthoritativeStatePatch({
             hotelId: rooms[0]?.hotelId,
             stateRevision: authRes.stateRevision,
+            mergeMode: authRes.mergeMode || 'upsert',
             bookings: authRes.bookings,
             checkins: authRes.checkins,
             rooms: authRes.rooms,
@@ -1646,6 +1647,7 @@ export default function CalendarBookingView({
         publishAuthoritativeStatePatch({
           hotelId: activeBookingModal.hotelId || rooms[0]?.hotelId,
           stateRevision: authRes.stateRevision,
+          mergeMode: authRes.mergeMode || 'upsert',
           bookings: authRes.bookings,
           checkins: authRes.checkins,
           rooms: authRes.rooms,

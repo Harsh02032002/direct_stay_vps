@@ -641,6 +641,85 @@ async function syncAuditLogsAppendOnly(
   }
 }
 
+function liteValue(value: any, depth = 0): any {
+  if (typeof value === "string") return value.length > 120 ? `${value.length}:${value.slice(0, 16)}` : value;
+  if (value == null || typeof value !== "object") return value;
+  if (depth > 5) return Array.isArray(value) ? value.length : 1;
+  if (Array.isArray(value)) return value.map((entry) => liteValue(entry, depth + 1));
+  const out: Record<string, any> = {};
+  for (const key of Object.keys(value)) {
+    if (key === "updatedAt" || key === "persistedAt") continue;
+    out[key] = liteValue(value[key], depth + 1);
+  }
+  return out;
+}
+
+function liteRecordSig(item: any): string {
+  return JSON.stringify(liteValue(item));
+}
+
+function diffCollectionRecords(prevItems: any[], nextItems: any[]): { upserts: any[]; removedIds: any[] } {
+  const prevById = new Map<string, any>();
+  for (const item of prevItems) {
+    if (item && item.id != null) prevById.set(String(item.id), item);
+  }
+  const upserts: any[] = [];
+  const nextIds = new Set<string>();
+  for (const item of nextItems) {
+    if (!item || item.id == null) continue;
+    const id = String(item.id);
+    nextIds.add(id);
+    const prev = prevById.get(id);
+    if (!prev || liteRecordSig(prev) !== liteRecordSig(item)) upserts.push(item);
+  }
+  const removedIds: any[] = [];
+  for (const id of prevById.keys()) {
+    if (!nextIds.has(id)) removedIds.push(id);
+  }
+  return { upserts, removedIds };
+}
+
+async function syncTouchedCollectionDocs(
+  db: Db,
+  collectionName: string,
+  upserts: any[],
+  removedIds: any[],
+  existingNames?: Set<string>
+) {
+  if (!upserts.length && !removedIds.length) return;
+  if (collectionName === "audit_logs") {
+    return syncAuditLogsAppendOnly(db, upserts, existingNames);
+  }
+  try {
+    const names = existingNames || (await ensureExistingColNames(db));
+    if (!names.has(collectionName)) {
+      const created = await db.createCollection(collectionName).then(() => true).catch(() => false);
+      if (!created) return;
+      names.add(collectionName);
+    }
+    const col = db.collection(collectionName);
+    const validItems = upserts.filter((item) => item && item.id);
+    if (validItems.length > 0) {
+      const nowIso = new Date().toISOString();
+      await col.bulkWrite(
+        validItems.map((item) => ({
+          replaceOne: {
+            filter: { _id: item.id as any },
+            replacement: { ...item, _id: item.id, updatedAt: item.updatedAt || nowIso },
+            upsert: true,
+          },
+        })),
+        { ordered: false }
+      );
+    }
+    if (removedIds.length > 0) {
+      await col.deleteMany({ _id: { $in: removedIds } });
+    }
+  } catch (err) {
+    console.warn(`Warning syncing touched docs in ${collectionName}:`, err);
+  }
+}
+
 async function syncCollectionDocs(
   db: Db,
   collectionName: string,
@@ -899,7 +978,7 @@ function scheduleDomainCollectionSync(db: Db, data: any, changedKeys?: Set<strin
   });
 }
 
-async function syncAllDomainCollections(db: Db, data: any, changedKeys?: Set<string>) {
+async function syncAllDomainCollections(db: Db, data: any, changedKeys?: Set<string>, previous?: any) {
   const existingNames = await ensureExistingColNames(db);
 
   const pairsToSync =
@@ -908,9 +987,15 @@ async function syncAllDomainCollections(db: Db, data: any, changedKeys?: Set<str
       : DATA_KEY_TO_COLLECTION;
 
   await Promise.all(
-    pairsToSync.map(([dataKey, colName]) =>
-      syncCollectionDocs(db, colName, data[dataKey], existingNames)
-    )
+    pairsToSync.map(async ([dataKey, colName]) => {
+      const nextItems = data?.[dataKey];
+      const prevItems = previous?.[dataKey];
+      if (Array.isArray(nextItems) && Array.isArray(prevItems)) {
+        const { upserts, removedIds } = diffCollectionRecords(prevItems, nextItems);
+        return syncTouchedCollectionDocs(db, colName, upserts, removedIds, existingNames);
+      }
+      return syncCollectionDocs(db, colName, nextItems, existingNames);
+    })
   );
 
   if ((!changedKeys || changedKeys.has("hotels")) && Array.isArray(data?.hotels) && data.hotels.length > 0) {
@@ -6075,7 +6160,7 @@ async function startServer() {
           updatedAt,
         };
       },
-      syncDomains: (data, keys) => syncAllDomainCollections(db, data, keys),
+      syncDomains: (data, keys, previous) => syncAllDomainCollections(db, data, keys, previous),
       allocateGrc: allocateAtomicGrcFromDb,
       allocateInvoiceNumber: allocateAtomicInvoiceNumberFromDb,
       generateAuditId: generateServerAuditId,

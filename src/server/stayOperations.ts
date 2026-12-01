@@ -78,7 +78,11 @@ export interface StayOperationDeps {
   isSandbox: boolean;
   withLock: <T>(fn: () => Promise<T>) => Promise<T>;
   syncMemState: (data: Record<string, any>, updatedAt: string) => void;
-  syncDomains: (data: Record<string, any>, keys: Set<string>) => Promise<void>;
+  syncDomains: (
+    data: Record<string, any>,
+    keys: Set<string>,
+    previous?: Record<string, any>
+  ) => Promise<void>;
   allocateGrc: (
     db: Db,
     opts: {
@@ -841,6 +845,10 @@ export async function executeAuthoritativeCheckIn(
             );
           }
 
+          const waterBefore: AnyRec[] = Array.isArray(stateData.waterBottles) ? stateData.waterBottles : [];
+          const inventoryBefore: AnyRec[] = Array.isArray(stateData.inventoryProducts) ? stateData.inventoryProducts : [];
+          const movementBefore: AnyRec[] = Array.isArray(stateData.inventoryStockMovements) ? stateData.inventoryStockMovements : [];
+
           // Optional Water inventory stock deduction + WaterBottle & StockMovement records
           if (payload.waterProductId && n(payload.waterDeductQty) > 0 && Array.isArray(stateData.inventoryProducts)) {
             const qty = Math.max(0, n(payload.waterDeductQty));
@@ -938,24 +946,46 @@ export async function executeAuthoritativeCheckIn(
           };
           stateData.auditLogs = [auditEntry, ...(Array.isArray(stateData.auditLogs) ? stateData.auditLogs : [])];
 
+          const changedForHotel = (before: AnyRec[], after: AnyRec[]) => {
+            const prevById = new Map<string, AnyRec>();
+            for (const item of before || []) {
+              if (item?.id != null) prevById.set(String(item.id), item);
+            }
+            return (after || []).filter((item) => {
+              if (!item?.id || (item.hotelId || 'hotel-1') !== hotelId) return false;
+              const prev = prevById.get(String(item.id));
+              if (!prev) return true;
+              return (
+                prev.updatedAt !== item.updatedAt ||
+                prev._version !== item._version ||
+                prev.status !== item.status ||
+                prev.currentGuest !== item.currentGuest ||
+                prev.currentStock !== item.currentStock ||
+                prev.pendingAmount !== item.pendingAmount ||
+                prev.invoiceNumber !== item.invoiceNumber
+              );
+            });
+          };
+
           return {
             result: {
               status: 200,
               body: {
                 success: true,
+                mergeMode: 'upsert',
                 stateRevision: ctx.revision,
                 bill,
                 checkin: checkinRecord,
                 booking: updatedBooking,
                 invoice: generatedInvoice,
-                checkins: (stateData.checkins as AnyRec[]).filter((c) => c && (c.hotelId || 'hotel-1') === hotelId),
-                bookings: (stateData.bookings as AnyRec[]).filter((b) => b && (b.hotelId || 'hotel-1') === hotelId),
-                rooms: (stateData.rooms as AnyRec[]).filter((r) => r && (r.hotelId || 'hotel-1') === hotelId),
-                invoices: (stateData.invoices as AnyRec[]).filter((i) => i && (i.hotelId || 'hotel-1') === hotelId),
-                waterBottles: (Array.isArray(stateData.waterBottles) ? stateData.waterBottles : []).filter((w: AnyRec) => w && (w.hotelId || 'hotel-1') === hotelId),
-                inventoryProducts: (Array.isArray(stateData.inventoryProducts) ? stateData.inventoryProducts : []).filter((p: AnyRec) => p && (p.hotelId || 'hotel-1') === hotelId),
-                inventoryStockMovements: (Array.isArray(stateData.inventoryStockMovements) ? stateData.inventoryStockMovements : []).filter((m: AnyRec) => m && (m.hotelId || 'hotel-1') === hotelId),
-                auditLogs: (stateData.auditLogs as AnyRec[]).filter((a) => a && (a.hotelId || 'hotel-1') === hotelId),
+                checkins: changedForHotel(checkinsList, stateData.checkins as AnyRec[]),
+                bookings: changedForHotel(bookingsList, stateData.bookings as AnyRec[]),
+                rooms: changedForHotel(roomsList, stateData.rooms as AnyRec[]),
+                invoices: changedForHotel(invoicesList, stateData.invoices as AnyRec[]),
+                waterBottles: changedForHotel(waterBefore, (stateData.waterBottles as AnyRec[]) || []),
+                inventoryProducts: changedForHotel(inventoryBefore, (stateData.inventoryProducts as AnyRec[]) || []),
+                inventoryStockMovements: changedForHotel(movementBefore, (stateData.inventoryStockMovements as AnyRec[]) || []),
+                auditLogs: [auditEntry],
               },
             },
           };

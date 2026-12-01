@@ -7,6 +7,8 @@ import { savePmsData } from './dummyData';
 export interface AuthoritativeStatePatchEvent {
   hotelId?: string;
   stateRevision?: number;
+  /** upsert merges these rows by id. A full list still replaces that hotel's rows. */
+  mergeMode?: 'replace' | 'upsert';
   bookings?: any[];
   checkins?: any[];
   invoices?: any[];
@@ -111,7 +113,7 @@ export function publishAuthoritativeStatePatch(patch: AuthoritativeStatePatchEve
       cachePatch[k] = patch[k];
     }
   });
-  if (Object.keys(cachePatch).length > 0) {
+  if (patch.mergeMode !== 'upsert' && Object.keys(cachePatch).length > 0) {
     savePmsData(cachePatch, true);
   }
   if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {

@@ -1373,12 +1373,24 @@ export default function App() {
 
   // Merge authoritative backend billing patches into App root state without triggering redundant /api/db/sync
   useEffect(() => {
-    const mergeHotelScoped = <T extends { hotelId?: string }>(
+    const mergeHotelScoped = <T extends { hotelId?: string; id?: string }>(
       prev: T[],
       incoming: T[] | undefined,
-      hotelId: string
+      hotelId: string,
+      mergeMode?: 'replace' | 'upsert'
     ): T[] | null => {
       if (!Array.isArray(incoming)) return null;
+      if (mergeMode === 'upsert') {
+        const map = new Map(prev.map(item => [String(item?.id || ''), item]));
+        for (const item of incoming) {
+          const id = String(item?.id || '');
+          if (!id) continue;
+          const stamped = { ...item, hotelId: item?.hotelId || hotelId };
+          const old = map.get(id);
+          map.set(id, old ? { ...old, ...stamped } : stamped);
+        }
+        return Array.from(map.values()).filter(item => String(item?.id || ''));
+      }
       const others = prev.filter(item => (item?.hotelId || 'hotel-1') !== hotelId);
       const stamped = incoming.map(item => ({ ...item, hotelId: item?.hotelId || hotelId }));
       return [...others, ...stamped];
@@ -1394,7 +1406,7 @@ export default function App() {
       ) => {
         if (!Array.isArray(incoming)) return;
         setter(prev => {
-          const merged = mergeHotelScoped(prev, incoming, targetHotelId);
+          const merged = mergeHotelScoped(prev, incoming, targetHotelId, patch.mergeMode);
           if (!merged) return prev;
           cachePatch[cacheKey] = merged;
           return merged;

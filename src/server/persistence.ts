@@ -221,7 +221,11 @@ export interface AuthoritativeMutationOptions<TResult> {
   expectedRevision?: number | null;
   changedKeys: Set<string>;
   syncMemState: (data: Record<string, any>, updatedAt: string) => void;
-  syncDomains: (data: Record<string, any>, keys: Set<string>) => Promise<void>;
+  syncDomains: (
+    data: Record<string, any>,
+    keys: Set<string>,
+    previous?: Record<string, any>
+  ) => Promise<void>;
   mutate: (
     stateData: Record<string, any>,
     ctx: { revision: number; nowIso: string; db: Db; rawDb: Db | null }
@@ -281,18 +285,22 @@ export async function commitAuthoritativeStateMutation<TResult>(
     nextStateData._stateRevision = nextRevision;
 
     const persistWrites = async () => {
-      if (!opts.isSandbox && rawDb) {
-        await rawDb.collection('pms_app_state').replaceOne(
-          { _id: 'FULL_PMS_BACKUP' as any },
-          {
-            _id: 'FULL_PMS_BACKUP' as any,
-            data: nextStateData,
-            updatedAt: nowIso,
-          },
-          { upsert: true }
-        );
-      } else {
-        await opts.db.collection('pms_app_state').replaceOne(
+      const target = !opts.isSandbox && rawDb ? rawDb : opts.db;
+      const col = target.collection('pms_app_state');
+      const setDoc: Record<string, any> = {
+        updatedAt: nowIso,
+        'data._stateRevision': nextRevision,
+      };
+      if (opts.changedKeys && opts.changedKeys.size > 0) {
+        for (const key of opts.changedKeys) {
+          if (Object.prototype.hasOwnProperty.call(nextStateData, key)) {
+            setDoc[`data.${key}`] = nextStateData[key];
+          }
+        }
+      }
+      const updated = await col.updateOne({ _id: 'FULL_PMS_BACKUP' as any }, { $set: setDoc });
+      if (!updated.matchedCount) {
+        await col.replaceOne(
           { _id: 'FULL_PMS_BACKUP' as any },
           {
             _id: 'FULL_PMS_BACKUP' as any,
@@ -302,7 +310,7 @@ export async function commitAuthoritativeStateMutation<TResult>(
           { upsert: true }
         );
       }
-      await opts.syncDomains(nextStateData, opts.changedKeys);
+      await opts.syncDomains(nextStateData, opts.changedKeys, baseData);
     };
 
     if (!opts.isSandbox && opts.mongoClient) {

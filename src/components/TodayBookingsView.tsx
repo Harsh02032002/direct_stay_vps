@@ -669,6 +669,7 @@ export default function TodayBookingsView({
         publishAuthoritativeStatePatch({
           hotelId: booking.hotelId || hotelSettings?.id,
           stateRevision: authRes.stateRevision,
+          mergeMode: authRes.mergeMode || 'upsert',
           rooms: authRes.rooms,
           bookings: authRes.bookings,
           checkins: authRes.checkins,
