@@ -238,8 +238,8 @@ export default function TaxSetupView({
       activeHotel.foodGstRate ??
       hotelSettings?.foodGstRate ??
       +(savedTax.fnbCgst + savedTax.fnbSgst).toFixed(2);
-    setHotelDefaultGstRate(Number(rTotal) || 5);
-    setHotelFoodGstRate(Number(fTotal) || 5);
+    setHotelDefaultGstRate(Number.isFinite(Number(rTotal)) ? Math.max(0, Number(rTotal)) : 5);
+    setHotelFoodGstRate(Number.isFinite(Number(fTotal)) ? Math.max(0, Number(fTotal)) : 5);
 
     setHotelRoomRateIncludesGst(
       Boolean(activeHotel.roomRateIncludesGst ?? hotelSettings?.roomRateIncludesGst ?? false)

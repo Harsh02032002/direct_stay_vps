@@ -79,9 +79,17 @@ export function resolveDynamicFinancialYear(
   startMonth = 4,
   overrideLabel?: string
 ): { fyLabel: string; compactFy: string; startYear: number } {
+  const istParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(date);
+  const istYear = Number(istParts.find((p) => p.type === 'year')?.value) || date.getFullYear();
+  const istMonth = Number(istParts.find((p) => p.type === 'month')?.value) || date.getMonth() + 1;
+
   const override = String(overrideLabel || '').trim();
   if (override && /^\d{4}(?:-\d{2})?$/.test(override)) {
-    const startYear = Number(override.slice(0, 4)) || date.getFullYear();
+    const startYear = Number(override.slice(0, 4)) || istYear;
     const compactFy = override.includes('-')
       ? `${override.slice(2, 4)}${override.slice(5, 7)}`
       : override.slice(2, 4);
@@ -89,8 +97,8 @@ export function resolveDynamicFinancialYear(
   }
 
   const m = Math.min(12, Math.max(1, Math.floor(Number(startMonth) || 4)));
-  const year = date.getFullYear();
-  const month1Based = date.getMonth() + 1;
+  const year = istYear;
+  const month1Based = istMonth;
 
   if (m === 1) {
     return {
@@ -555,7 +563,9 @@ export function getMaxSequenceForSeries(params: {
       } else {
         const rawDate = String(inv.dateCreated || inv.date || inv.createdAt || '').slice(0, 10);
         if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
-          const parsedDt = new Date(`${rawDate}T00:00:00`);
+          const [yStr, mStr, dStr] = rawDate.split('-');
+          // Noon IST (06:30 UTC) prevents timezone day/month boundary shifts across servers
+          const parsedDt = new Date(Date.UTC(Number(yStr), Number(mStr) - 1, Number(dStr), 6, 30, 0));
           if (!Number.isNaN(parsedDt.getTime())) {
             const derivedFy = resolveDynamicFinancialYear(
               parsedDt,

@@ -15,7 +15,15 @@ import {
   calculateBill,
   r2,
 } from '../utils/billCalculator';
-import { buildStayBill, buildInvoiceRecord } from '../utils/stayBilling';
+import {
+  buildStayBill,
+  buildInvoiceRecord,
+  isActiveInvoice,
+  reconcileScopedStayInvoice,
+  InvoiceScopeType,
+  ROOM_ONLY_CHARGE_KINDS,
+} from '../utils/stayBilling';
+import { stayNights } from '../utils/folioCollector';
 import {
   evaluateAndBuildInvoice,
   normalizeInvoiceConditions,
@@ -890,6 +898,14 @@ export async function executeAuthoritativeCheckIn(
                   invoiceSeries: alloc.series,
                   financialYear: alloc.financialYear,
                 };
+              } else {
+                // Provisional check-in proforma must NOT consume official GST/BOS invoice numbers before finalization
+                invRec = {
+                  ...invRec,
+                  invoiceNumber: `FOLIO/${updatedBooking?.id || checkinRecord.id}`,
+                  invoiceStatus: 'Generated',
+                  isFinalInvoice: false,
+                };
               }
               generatedInvoice = stampEntityVersion(invRec, null, ctx.nowIso, caller.username || 'Front Desk');
               stateData.invoices = deduplicateInvoicesByBooking([generatedInvoice as any, ...(invoicesList as any)]);
@@ -1363,6 +1379,9 @@ export async function executeAuthoritativeCheckoutFinalize(
             ? preview.folio.roomNumbers
             : normRoomList(dbCheckin?.roomNumber || dbBooking?.roomNumber);
 
+          const supersededPairs: Array<{ oldInv: AnyRec; newInv: AnyRec }> = [];
+          const allocatedSoFar: AnyRec[] = [];
+
           const buildAndAllocate = async (
             targetBill: typeof bill,
             invOpts: {
@@ -1375,34 +1394,67 @@ export async function executeAuthoritativeCheckoutFinalize(
               extra?: AnyRec;
             }
           ) => {
-            let invNumber = invOpts.existingInv?.invoiceNumber || '';
-            const series: InvoiceNumberSeries = !targetBill.isGstInvoice ? 'NON_GST' : 'GST';
-            if (!invNumber || String(invNumber).startsWith('FOLIO/') || invOpts.isSeparateInvoice) {
-              const legalCheck = resolveLegalInvoiceSeries({
-                gstEnabled: targetBill.isGstInvoice,
-                isWithoutGst: !targetBill.isGstInvoice,
-                taxableAmount: targetBill.taxableAmount,
-                totalTax: targetBill.totalTax,
-                hotelGstNumber: hotel?.gstNumber,
-                hotelIsGstEnabled: hotel?.isGstEnabled !== false && preview.resolvedSettings.roomGstRate > 0,
-                exemptionReason: payload.exemptionReason,
-                isExemptTransaction: targetBill.subtotal <= 0 || preview.isNc,
-              });
+            const existing = invOpts.existingInv || null;
+            let invNumber = existing?.invoiceNumber || '';
+            const legalCheck = resolveLegalInvoiceSeries({
+              gstEnabled: targetBill.isGstInvoice,
+              isWithoutGst: !targetBill.isGstInvoice,
+              taxableAmount: targetBill.taxableAmount,
+              totalTax: targetBill.totalTax,
+              hotelGstNumber: hotel?.gstNumber,
+              hotelIsGstEnabled: hotel?.isGstEnabled !== false && preview.resolvedSettings.roomGstRate > 0,
+              exemptionReason: payload.exemptionReason,
+              isExemptTransaction: targetBill.subtotal <= 0 || preview.isNc,
+            });
+            const existingIsFinalized = Boolean(
+              existing &&
+                invNumber &&
+                !String(invNumber).startsWith('FOLIO/') &&
+                (existing.isFinalInvoice === true || existing.invoiceStatus === 'Finalized')
+            );
+            const existingSeries: InvoiceNumberSeries | null = existing
+              ? existing.invoiceSeries === 'NON_GST' || existing.isWithoutGst
+                ? 'NON_GST'
+                : 'GST'
+              : null;
+            const seriesChanged = Boolean(existingSeries && existingSeries !== legalCheck.series);
+            const totalsChanged = Boolean(
+              existing &&
+                (Math.abs(n(existing.totalAmount ?? existing.finalAmount) - targetBill.grandTotal) > 0.01 ||
+                  Math.abs(n(existing.taxAmount ?? existing.gst) - targetBill.totalTax) > 0.01)
+            );
+            const mustIssueFreshRevision =
+              !invNumber ||
+              !existingIsFinalized ||
+              seriesChanged ||
+              String(invNumber).startsWith('FOLIO/') ||
+              invOpts.isSeparateInvoice ||
+              (existingIsFinalized && totalsChanged);
+
+            const finalInvId =
+              existingIsFinalized && mustIssueFreshRevision && !invOpts.isSeparateInvoice
+                ? `INV-CO-${dbCheckin?.id || dbBooking?.id}-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`
+                : invOpts.id;
+
+            let allocMeta: { financialYear?: string; series?: InvoiceNumberSeries } = {};
+            if (mustIssueFreshRevision) {
               const alloc = await deps.allocateInvoiceNumber(deps.db, {
                 hotelId,
                 series: legalCheck.series,
                 settings: numberingSettings,
-                existingInvoices: hotelInvoices as any,
-                invoiceId: invOpts.id,
+                existingInvoices: [...allocatedSoFar, ...hotelInvoices] as any,
+                invoiceId: finalInvId,
                 bookingId: dbBooking?.id || dbCheckin?.id || null,
                 suffix: invOpts.suffix,
                 exemptionReason: payload.exemptionReason,
                 allocatedBy: caller.username || caller.role || 'Front Desk',
               });
               invNumber = alloc.invoiceNumber;
+              allocMeta = { financialYear: alloc.financialYear, series: alloc.series };
             }
+
             const rec = buildInvoiceRecord({
-              id: invOpts.id,
+              id: finalInvId,
               invoiceNumber: invNumber,
               hotelId,
               bookingId: dbBooking?.id || dbCheckin?.id || checkinId,
@@ -1421,16 +1473,30 @@ export async function executeAuthoritativeCheckoutFinalize(
               isSeparateInvoice: invOpts.isSeparateInvoice,
               parentInvoiceId: invOpts.parentInvoiceId,
               invoiceScope: invOpts.invoiceScope,
-              dateCreated: invOpts.existingInv?.dateCreated || todayIst,
+              dateCreated: existing?.dateCreated || todayIst,
               invoiceStatus: 'Finalized',
               extra: {
                 isFinalInvoice: true,
                 checkedOutDateTime: ctx.nowIso,
+                ...(allocMeta.financialYear ? { financialYear: allocMeta.financialYear } : {}),
+                ...(allocMeta.series ? { invoiceSeries: allocMeta.series } : {}),
+                ...(existingIsFinalized && mustIssueFreshRevision && existing?.invoiceNumber
+                  ? {
+                      revisedFromInvoiceNumber: existing.invoiceNumber,
+                      revisedFromInvoiceId: existing.id,
+                      revisedAt: ctx.nowIso,
+                    }
+                  : {}),
                 ...(coTimeLabel ? { departureTime: coTimeLabel, checkOutTime: coTimeLabel } : {}),
                 ...(invOpts.extra || {}),
               },
             });
-            return stampEntityVersion(rec, invOpts.existingInv, ctx.nowIso, caller.username || 'Front Desk');
+            const stamped = stampEntityVersion(rec, existing && !mustIssueFreshRevision ? existing : null, ctx.nowIso, caller.username || 'Front Desk');
+            allocatedSoFar.unshift(stamped);
+            if (existingIsFinalized && mustIssueFreshRevision && existing && finalInvId !== existing.id) {
+              supersededPairs.push({ oldInv: existing, newInv: stamped });
+            }
+            return stamped;
           };
 
           const createdInvoices: AnyRec[] = [];
@@ -1524,7 +1590,7 @@ export async function executeAuthoritativeCheckoutFinalize(
             foodInvoice = await buildAndAllocate(foodFinalBill, {
               id: foodInvId,
               isSeparateInvoice: true,
-              parentInvoiceId: roomInvId,
+              parentInvoiceId: mainInvoice.id,
               invoiceScope: 'Only Other Services',
               suffix: '-F',
               extra: { isFoodRoomSplitSettled: true, invoiceScope: 'food_only' },
@@ -1546,18 +1612,54 @@ export async function executeAuthoritativeCheckoutFinalize(
             createdInvoices.push(mainInvoice);
           }
 
+          for (const pair of supersededPairs) {
+            if (pair.oldInv?.invoiceNumber) {
+              const oldNumRaw = String(pair.oldInv.invoiceNumber).trim();
+              await deps.db.collection('invoice_registry').updateOne(
+                { hotelId, invoiceNumberUpper: oldNumRaw.toUpperCase() },
+                {
+                  $set: {
+                    status: 'Superseded',
+                    supersededByInvoiceId: pair.newInv.id,
+                    supersededByInvoiceNumber: pair.newInv.invoiceNumber,
+                    supersededAt: ctx.nowIso,
+                    updatedAt: ctx.nowIso,
+                  },
+                }
+              ).catch(() => {});
+            }
+          }
+
+          const supersededMap = new Map(supersededPairs.map((p) => [String(p.oldInv.id), p.newInv]));
           const createdIds = new Set(createdInvoices.map((i) => String(i.id)));
-          const prevOtherAndSuperseded = invoicesList.filter(
-            (inv) =>
-              inv &&
-              !createdIds.has(String(inv.id)) &&
-              !(
-                (inv.hotelId || 'hotel-1') === hotelId &&
-                isActiveInv(inv) &&
-                !inv.isSeparateInvoice &&
-                (inv.bookingId === (dbBooking?.id || dbCheckin?.id) || inv.checkInId === (dbCheckin?.id || dbBooking?.id))
-              )
-          );
+          const prevOtherAndSuperseded = invoicesList
+            .map((inv) => {
+              if (!inv) return inv;
+              const supNew = supersededMap.get(String(inv.id));
+              if (supNew) {
+                return {
+                  ...inv,
+                  isSuperseded: true,
+                  invoiceStatus: 'Superseded',
+                  supersededByInvoiceId: supNew.id,
+                  supersededByInvoiceNumber: supNew.invoiceNumber,
+                  supersededAt: ctx.nowIso,
+                };
+              }
+              return inv;
+            })
+            .filter(
+              (inv) =>
+                inv &&
+                !createdIds.has(String(inv.id)) &&
+                (supersededMap.has(String(inv.id)) ||
+                  !(
+                    (inv.hotelId || 'hotel-1') === hotelId &&
+                    isActiveInv(inv) &&
+                    !inv.isSeparateInvoice &&
+                    (inv.bookingId === (dbBooking?.id || dbCheckin?.id) || inv.checkInId === (dbCheckin?.id || dbBooking?.id))
+                  ))
+            );
           stateData.invoices = deduplicateInvoicesByBooking([...(createdInvoices as any), ...(prevOtherAndSuperseded as any)]);
 
           const formattedPays = bill.paymentItems.map((p) => ({
@@ -1743,6 +1845,1660 @@ export async function executeAuthoritativeCheckoutFinalize(
                 bookings: (stateData.bookings as AnyRec[]).filter((b) => b && (b.hotelId || 'hotel-1') === hotelId),
                 rooms: (stateData.rooms as AnyRec[]).filter((r) => r && (r.hotelId || 'hotel-1') === hotelId),
                 vouchers: (Array.isArray(stateData.vouchers) ? stateData.vouchers : []).filter((v: AnyRec) => v && (v.hotelId || 'hotel-1') === hotelId),
+                auditLogs: (stateData.auditLogs as AnyRec[]).filter((a) => a && (a.hotelId || 'hotel-1') === hotelId),
+              },
+            },
+          };
+        },
+      });
+      return committed.result;
+    }
+  );
+
+  return exec.payload;
+}
+
+const isValidIsoYmd = (raw: unknown): boolean => /^\d{4}-\d{2}-\d{2}$/.test(String(raw || '').trim());
+
+const normalizePayMode = (raw?: unknown): string => {
+  const m = String(raw || '').toLowerCase();
+  if (m.includes('cash')) return 'Cash';
+  if (m.includes('card') || m.includes('pos')) return 'Card';
+  if (m.includes('bank') || m.includes('neft') || m.includes('rtgs') || m.includes('imps') || m.includes('icici')) {
+    return 'Bank Transfer';
+  }
+  if (m.includes('cheque')) return 'Cheque';
+  if (m.includes('online')) return 'Online';
+  return m.includes('upi') ? 'UPI' : String(raw || 'Cash').trim() || 'Cash';
+};
+
+/**
+ * Authoritative Post-Checkout Revision (`POST /api/billing/checkout/:stayId/revise`).
+ * Fixes repeated Edit Checkout refresh-reset regression (`8000 -> 8500 -> 8000`):
+ * Never mutates finalized invoices in place; instead atomically marks previous active
+ * primary finalized invoice(s) as `Superseded` (registry + state), allocates a fresh
+ * dynamic GST/BOS invoice number, recalculates via `billCalculator`, and commits
+ * `invoices`, `checkins`, `bookings`, and `auditLogs` durably before returning HTTP 200.
+ */
+export async function executeAuthoritativeCheckoutRevise(
+  deps: StayOperationDeps,
+  params: {
+    hotelId: string;
+    stayId: string;
+    caller: ServerCallerCtx;
+    payload: AnyRec;
+    idempotencyKey?: string;
+    expectedRevision?: number | null;
+  }
+): Promise<OpHttpResult> {
+  const { hotelId, caller, payload } = params;
+  const stayId = String(params.stayId || payload.checkinId || payload.bookingId || '').trim();
+  if (!stayId) {
+    return { status: 400, body: { success: false, error: 'stayId, checkinId, or bookingId is required to revise checkout.' } };
+  }
+
+  const checkInYmd = payload.checkInDate ? String(payload.checkInDate).slice(0, 10) : '';
+  const checkOutYmd = payload.checkOutDate ? String(payload.checkOutDate).slice(0, 10) : '';
+  if ((checkInYmd && !isValidIsoYmd(checkInYmd)) || (checkOutYmd && !isValidIsoYmd(checkOutYmd))) {
+    return { status: 400, body: { success: false, error: 'Valid YYYY-MM-DD Check-In and Check-Out dates are required.' } };
+  }
+  if (checkInYmd && checkOutYmd && checkOutYmd < checkInYmd) {
+    return { status: 400, body: { success: false, error: 'Check-Out date cannot be before Check-In date.' } };
+  }
+
+  const effectiveIdemKey =
+    params.idempotencyKey ||
+    `revise:${stayId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+
+  const exec = await withIdempotency(
+    deps,
+    hotelId,
+    'checkout_revise',
+    effectiveIdemKey,
+    async () => {
+      const committed = await commitAuthoritativeStateMutation<OpHttpResult>({
+        db: deps.db,
+        rawDb: deps.rawDb,
+        mongoClient: deps.mongoClient,
+        isSandbox: deps.isSandbox,
+        withLock: deps.withLock,
+        expectedRevision: params.expectedRevision,
+        changedKeys: new Set(['invoices', 'checkins', 'bookings', 'auditLogs']),
+        syncMemState: deps.syncMemState,
+        syncDomains: deps.syncDomains,
+        mutate: async (stateData, ctx) => {
+          const hotel = resolveHotelRecord(stateData, hotelId);
+          const bookingsList: AnyRec[] = Array.isArray(stateData.bookings) ? stateData.bookings : [];
+          const checkinsList: AnyRec[] = Array.isArray(stateData.checkins) ? stateData.checkins : [];
+          const invoicesList: AnyRec[] = Array.isArray(stateData.invoices) ? stateData.invoices : [];
+          const roomsList: AnyRec[] = Array.isArray(stateData.rooms) ? stateData.rooms : [];
+          const posList: AnyRec[] = Array.isArray(stateData.posOrders) ? stateData.posOrders : [];
+          const waterList: AnyRec[] = Array.isArray(stateData.waterBottles) ? stateData.waterBottles : [];
+          const laundryList: AnyRec[] = Array.isArray(stateData.laundryOrders) ? stateData.laundryOrders : [];
+
+          const hotelInvoices = invoicesList.filter((i) => i && (i.hotelId || 'hotel-1') === hotelId);
+          const hotelRooms = roomsList.filter((r) => r && (r.hotelId || 'hotel-1') === hotelId);
+          const hotelPos = posList.filter((o) => o && (o.hotelId || 'hotel-1') === hotelId);
+          const hotelWater = waterList.filter((w) => w && (w.hotelId || 'hotel-1') === hotelId);
+          const hotelLaundry = laundryList.filter((l) => l && (l.hotelId || 'hotel-1') === hotelId);
+
+          const dbCheckin =
+            checkinsList.find(
+              (c) =>
+                c &&
+                (c.hotelId || 'hotel-1') === hotelId &&
+                (c.id === stayId || c.bookingId === stayId || (payload.checkinId && c.id === payload.checkinId))
+            ) || null;
+          const bkgLookupId = String(payload.bookingId || dbCheckin?.bookingId || stayId);
+          const dbBooking =
+            bookingsList.find(
+              (b) => b && (b.hotelId || 'hotel-1') === hotelId && (b.id === bkgLookupId || b.id === stayId)
+            ) || null;
+
+          if (!dbCheckin && !dbBooking) {
+            return {
+              abortPersist: true,
+              result: { status: 404, body: { success: false, error: 'Target checked-out stay not found.' } },
+            };
+          }
+
+          const stayKeySet = new Set(
+            [dbCheckin?.id, dbCheckin?.bookingId, dbBooking?.id, stayId].filter(Boolean).map(String)
+          );
+          const prevActivePrimaries = hotelInvoices.filter(
+            (inv) =>
+              inv &&
+              !inv.isSeparateInvoice &&
+              !String(inv.id || '').startsWith('FOLIO-') &&
+              isActiveInvoice(inv) &&
+              (stayKeySet.has(String(inv.bookingId || '')) || stayKeySet.has(String(inv.checkInId || '')))
+          );
+          const prevPrimaryInv = prevActivePrimaries[0] || null;
+          const settledFood = getSettledFoodInvoiceSummaryForStay(hotelInvoices, Array.from(stayKeySet));
+
+          const todayIst = getTodayIst();
+          const finalCheckInDate = checkInYmd || String(dbCheckin?.checkInDate || dbBooking?.checkInDate || todayIst).slice(0, 10);
+          const finalCheckOutDate =
+            checkOutYmd || String(dbCheckin?.checkOutDate || dbCheckin?.checkedOutDateTime || dbBooking?.checkOutDate || todayIst).slice(0, 10);
+          if (finalCheckOutDate < finalCheckInDate) {
+            return {
+              abortPersist: true,
+              result: { status: 400, body: { success: false, error: 'Check-Out date cannot be before Check-In date.' } },
+            };
+          }
+
+          const baseSettings = resolveAuthoritativeBillSettings(hotel, stateData, hotelId);
+          const prevGstRate = n(prevPrimaryInv?.gstRate ?? dbCheckin?.gstRate ?? dbBooking?.gstRate);
+          const gstModeRaw = String(payload.gstMode || '').trim();
+          const editGstMode: 'non_gst' | 'gst_extra' | 'including_gst' =
+            gstModeRaw === 'non_gst' || gstModeRaw === 'gst_extra' || gstModeRaw === 'including_gst'
+              ? (gstModeRaw as any)
+              : dbCheckin?.isWithoutGst === true || prevPrimaryInv?.isWithoutGst === true
+              ? 'non_gst'
+              : dbCheckin?.roomRateIncludesGst || prevPrimaryInv?.roomRateIncludesGst
+              ? 'including_gst'
+              : 'gst_extra';
+
+          const isNc = Boolean(payload.isNc ?? dbCheckin?.isNc ?? dbBooking?.isNc);
+          const resolvedGstRate =
+            isNc || editGstMode === 'non_gst'
+              ? 0
+              : payload.gstRate !== undefined && Number.isFinite(Number(payload.gstRate))
+              ? Math.max(0, r2(payload.gstRate))
+              : prevGstRate > 0
+              ? prevGstRate
+              : baseSettings.roomGstRate;
+          const gstEnabled = !isNc && editGstMode !== 'non_gst' && resolvedGstRate > 0;
+          const roomRateIncludesGst = gstEnabled && editGstMode === 'including_gst';
+          const effectiveFoodRate =
+            isNc || editGstMode === 'non_gst'
+              ? 0
+              : payload.foodGstRate !== undefined && Number.isFinite(Number(payload.foodGstRate))
+              ? Math.max(0, r2(payload.foodGstRate))
+              : baseSettings.foodGstRate > 0
+              ? baseSettings.foodGstRate
+              : resolvedGstRate;
+
+          const effectiveSettings = {
+            ...baseSettings,
+            roomGstRate: gstEnabled ? resolvedGstRate : 0,
+            foodGstRate: effectiveFoodRate,
+            roomRateIncludesGst,
+          };
+
+          const roomNumPrimary = String(dbCheckin?.roomNumber || dbBooking?.roomNumber || '101');
+          const roomFallbackRate = n(
+            hotelRooms.find((r) => String(r.number) === roomNumPrimary)?.rate || dbCheckin?.roomRate || 2000
+          );
+          const finalRoomRate = isNc
+            ? 0
+            : payload.roomRate !== undefined && Number.isFinite(Number(payload.roomRate))
+            ? Math.max(0, r2(payload.roomRate))
+            : n(dbCheckin?.roomRate) > 0
+            ? n(dbCheckin?.roomRate)
+            : roomFallbackRate;
+
+          const rawExtraCharges: AnyRec[] = Array.isArray(payload.extraCharges)
+            ? payload.extraCharges
+            : Array.isArray(dbCheckin?.extraCharges)
+            ? dbCheckin!.extraCharges
+            : [];
+          const sanitizedExtraCharges = rawExtraCharges
+            .filter((ec) => ec && n(ec.amount) > 0)
+            .map((ec, idx) => ({
+              ...ec,
+              id: String(ec.id || `EC-REV-${Date.now()}-${idx}`),
+              amount: Math.max(0, r2(ec.amount)),
+              description: String(ec.description || ec.category || 'Extra Charge').trim(),
+            }));
+
+          const guestName = String(payload.guestName ?? dbCheckin?.guestName ?? dbBooking?.guestName ?? 'Guest').trim() || 'Guest';
+          const guestMobile = String(payload.mobile ?? dbCheckin?.mobile ?? dbBooking?.mobile ?? '').trim();
+          const guestEmail = String(payload.emailAddress ?? dbCheckin?.emailAddress ?? dbBooking?.email ?? '').trim();
+          const companyName = String(payload.companyName ?? dbCheckin?.companyName ?? prevPrimaryInv?.companyName ?? '').trim();
+          const guestGstNumber = String(payload.gstNumber ?? dbCheckin?.gstNumber ?? prevPrimaryInv?.guestGstNumber ?? '').trim();
+          const guestAddress = String(payload.address ?? dbCheckin?.address ?? dbBooking?.address ?? prevPrimaryInv?.billingAddress ?? '').trim();
+          const idType = String(payload.idType ?? dbCheckin?.idType ?? 'Aadhaar').trim();
+          const idNumber = String(payload.idNumber ?? dbCheckin?.idNumber ?? dbBooking?.aadhaarNumber ?? '').trim();
+          const numGuests = Math.max(1, Math.floor(n(payload.numberOfGuests ?? dbCheckin?.numberOfGuests ?? dbCheckin?.adults ?? dbBooking?.adults ?? 1) || 1));
+
+          const tempCheckin = dbCheckin
+            ? {
+                ...dbCheckin,
+                guestName,
+                mobile: guestMobile,
+                companyName,
+                gstNumber: guestGstNumber,
+                checkInDate: finalCheckInDate,
+                checkOutDate: finalCheckOutDate,
+                roomRate: finalRoomRate,
+                roomRateIncludesGst,
+                isWithoutGst: editGstMode === 'non_gst',
+                gstRate: resolvedGstRate,
+                extraCharges: sanitizedExtraCharges,
+                payments: [],
+                advanceAmount: 0,
+                cashAmountPaid: 0,
+                onlineAmountPaid: 0,
+              }
+            : null;
+          const tempBooking = dbBooking
+            ? {
+                ...dbBooking,
+                guestName,
+                mobile: guestMobile,
+                companyName,
+                gstNumber: guestGstNumber,
+                checkInDate: finalCheckInDate,
+                checkOutDate: finalCheckOutDate,
+                roomRate: finalRoomRate,
+                roomRateIncludesGst,
+                isWithoutGst: editGstMode === 'non_gst',
+                gstRate: resolvedGstRate,
+                payments: [],
+                advanceAmount: 0,
+              }
+            : null;
+
+          const discountVal =
+            payload.discount !== undefined
+              ? Math.max(0, r2(payload.discount))
+              : Math.max(0, r2(prevPrimaryInv?.discount ?? dbCheckin?.discount ?? dbBooking?.discount ?? 0));
+
+          const stayBill = buildStayBill({
+            booking: tempBooking as any,
+            checkin: tempCheckin as any,
+            posOrders: hotelPos as any,
+            waterBottles: hotelWater as any,
+            laundryOrders: hotelLaundry as any,
+            rooms: hotelRooms as any,
+            settings: effectiveSettings,
+            gstEnabledOverride: gstEnabled,
+            discountOverride: discountVal,
+            excludeFoodOrderNumbers: settledFood.hasSettledFoodInvoice ? settledFood.billedPosOrderNumbers : undefined,
+            excludePaymentIds: settledFood.settledFoodPaymentIds,
+            excludeFoodSettlementPayments: settledFood.hasSettledFoodInvoice,
+          });
+
+          if (!isNc && stayBill.folio.charges.length === 0) {
+            return {
+              abortPersist: true,
+              result: {
+                status: 400,
+                body: { success: false, error: 'Cannot issue a revised invoice with zero charges.' },
+              },
+            };
+          }
+
+          const rawPaymentRows: AnyRec[] = Array.isArray(payload.payments)
+            ? payload.payments
+            : Array.isArray(dbCheckin?.payments)
+            ? dbCheckin!.payments
+            : [];
+          const normalizedPayments = rawPaymentRows
+            .filter((p) => p && n(p.amount) > 0)
+            .map((p, idx) => ({
+              id: String(p.id || `PAY-REV-${stayId}-${Date.now()}-${idx + 1}`),
+              amount: r2(p.amount),
+              paymentMethod: normalizePayMode(p.method || p.paymentMethod),
+              paymentType:
+                p.paymentType === 'Advance Deposit'
+                  ? 'Advance Deposit'
+                  : p.paymentType === 'Room Service'
+                  ? 'Room Service'
+                  : 'Settle Balance',
+              dateTime: String(p.date || p.dateTime || finalCheckOutDate).slice(0, 10),
+              date: String(p.date || p.dateTime || finalCheckOutDate).slice(0, 10),
+              referenceId: p.referenceId || p.referenceNo || p.reference || (p.notes ? String(p.notes) : undefined),
+              referenceNo: p.referenceNo || p.reference || undefined,
+              notes:
+                String(p.notes || p.note || '').trim() ||
+                (p.paymentType === 'Advance Deposit'
+                  ? `Advance Payment (${normalizePayMode(p.method || p.paymentMethod)})`
+                  : `Checkout Settlement (${normalizePayMode(p.method || p.paymentMethod)})`),
+            }));
+
+          const billPayments: BillPayment[] = normalizedPayments.map((p) => ({
+            id: p.id,
+            amount: p.amount,
+            method: p.paymentMethod,
+            date: p.date,
+            reference: p.referenceNo,
+            note: p.notes,
+          }));
+
+          const finalBill = calculateBill({
+            charges: stayBill.folio.charges,
+            payments: billPayments,
+            discount: discountVal,
+            gstEnabled,
+            settings: effectiveSettings,
+          });
+
+          const totalPaidNow = finalBill.receipts;
+          if (payload.rejectOverpayment !== false && totalPaidNow > finalBill.grandTotal + 0.5) {
+            return {
+              abortPersist: true,
+              result: {
+                status: 400,
+                body: {
+                  success: false,
+                  error: `Total paid amount (₹${totalPaidNow.toLocaleString('en-IN')}) cannot exceed Final Payable Bill (₹${finalBill.grandTotal.toLocaleString('en-IN')}).`,
+                },
+              },
+            };
+          }
+
+          const legalCheck = resolveLegalInvoiceSeries({
+            gstEnabled: finalBill.isGstInvoice,
+            isWithoutGst: !finalBill.isGstInvoice,
+            taxableAmount: finalBill.taxableAmount,
+            totalTax: finalBill.totalTax,
+            hotelGstNumber: hotel?.gstNumber,
+            hotelIsGstEnabled: hotel?.isGstEnabled !== false && effectiveSettings.roomGstRate > 0,
+            exemptionReason: payload.exemptionReason,
+            isExemptTransaction: finalBill.subtotal <= 0 || isNc,
+          });
+          if (legalCheck.complianceError && finalBill.subtotal > 0 && !isNc) {
+            return {
+              abortPersist: true,
+              result: { status: 400, body: { success: false, error: legalCheck.complianceError } },
+            };
+          }
+
+          const numberingSettings = normalizeInvoiceNumberingSettings(hotel);
+          const historicalInvDate = String(prevPrimaryInv?.dateCreated || finalCheckOutDate || todayIst).slice(0, 10);
+          const allocDate = isValidIsoYmd(historicalInvDate)
+            ? new Date(`${historicalInvDate}T12:00:00+05:30`)
+            : new Date();
+          const newInvId = `INV-REV-${stayId}-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+
+          const alloc = await deps.allocateInvoiceNumber(deps.db, {
+            hotelId,
+            series: legalCheck.series,
+            settings: numberingSettings,
+            existingInvoices: hotelInvoices as any,
+            invoiceId: newInvId,
+            bookingId: dbBooking?.id || dbCheckin?.id || stayId,
+            suffix: settledFood.hasSettledFoodInvoice ? undefined : undefined,
+            exemptionReason: payload.exemptionReason,
+            allocatedBy: caller.username || caller.role || 'Front Desk',
+            date: allocDate,
+          });
+
+          const prevOutYmd = String(dbCheckin?.checkedOutDateTime || '').slice(0, 10);
+          const resolvedCheckedOutIso =
+            dbCheckin?.checkedOutDateTime && prevOutYmd === finalCheckOutDate
+              ? dbCheckin.checkedOutDateTime
+              : `${finalCheckOutDate}T12:00:00`;
+
+          const advSum = r2(
+            normalizedPayments
+              .filter((p) => p.paymentType === 'Advance Deposit')
+              .reduce((s, p) => s + p.amount, 0)
+          );
+          const nonAdvCash = r2(
+            normalizedPayments
+              .filter((p) => p.paymentType !== 'Advance Deposit' && p.paymentMethod === 'Cash')
+              .reduce((s, p) => s + p.amount, 0)
+          );
+          const nonAdvOnline = r2(
+            normalizedPayments
+              .filter((p) => p.paymentType !== 'Advance Deposit' && p.paymentMethod !== 'Cash')
+              .reduce((s, p) => s + p.amount, 0)
+          );
+
+          const modeBuckets: Record<string, number> = {};
+          normalizedPayments.forEach((p) => {
+            modeBuckets[p.paymentMethod] = r2((modeBuckets[p.paymentMethod] || 0) + p.amount);
+          });
+          const modeKeys = Object.keys(modeBuckets);
+          const summaryMethod =
+            modeKeys.length > 1
+              ? modeKeys.map((k) => `${k} ₹${modeBuckets[k]}`).join(' + ')
+              : modeKeys[0] || String(dbCheckin?.paymentMethod || 'Cash');
+
+          const nightsCount = stayNights(finalCheckInDate, finalCheckOutDate);
+          const roomNumsList =
+            stayBill.folio.roomNumbers.length > 0 ? stayBill.folio.roomNumbers : [roomNumPrimary];
+          const isRoomOnlyPostFood = Boolean(settledFood.hasSettledFoodInvoice && finalBill.legacy.foodCharges <= 0);
+          const prevDatePreserveIn = String(prevPrimaryInv?.checkInDate || '').slice(0, 10) === finalCheckInDate;
+          const prevDatePreserveOut = String(prevPrimaryInv?.checkOutDate || '').slice(0, 10) === finalCheckOutDate;
+
+          const builtRevised = buildInvoiceRecord({
+            id: newInvId,
+            invoiceNumber: alloc.invoiceNumber,
+            hotelId,
+            bookingId: dbBooking?.id || dbCheckin?.id || stayId,
+            checkInId: dbCheckin?.id || stayId,
+            guestName,
+            guestMobile,
+            guestAddress,
+            companyName,
+            guestGstNumber,
+            roomNumbers: roomNumsList,
+            checkInDate: finalCheckInDate,
+            checkOutDate: finalCheckOutDate,
+            nights: nightsCount,
+            bill: finalBill,
+            paymentMethod: summaryMethod,
+            invoiceScope: isRoomOnlyPostFood
+              ? 'Only Booking'
+              : finalBill.legacy.foodCharges > 0 || finalBill.legacy.otherCharges > 0
+              ? 'Booking + Other Services'
+              : 'Only Booking',
+            dateCreated: historicalInvDate,
+            invoiceStatus: 'Finalized',
+            extra: {
+              isFinalInvoice: true,
+              isFoodRoomSplitSettled: isRoomOnlyPostFood,
+              ...(isRoomOnlyPostFood ? { invoiceScope: 'room_only' } : {}),
+              extraBedCount: dbCheckin?.hasExtraBed ? dbCheckin?.extraBedCount || 1 : 0,
+              extraBedRate: dbCheckin?.extraBedRate || 500,
+              notes: prevPrimaryInv?.notes,
+              guestEmail,
+              billingAddress: guestAddress,
+              extraCharges: sanitizedExtraCharges,
+              revisedFromInvoiceNumber: prevPrimaryInv?.invoiceNumber || undefined,
+              revisedFromInvoiceId: prevPrimaryInv?.id || undefined,
+              revisedAt: ctx.nowIso,
+              financialYear: alloc.financialYear,
+              invoiceSeries: alloc.series,
+              ...(prevDatePreserveIn && prevPrimaryInv?.arrivalTime ? { arrivalTime: prevPrimaryInv.arrivalTime } : {}),
+              ...(prevDatePreserveOut && (prevPrimaryInv?.departureTime || prevPrimaryInv?.checkOutTime)
+                ? {
+                    departureTime: prevPrimaryInv.departureTime || prevPrimaryInv.checkOutTime,
+                    checkOutTime: prevPrimaryInv.checkOutTime || prevPrimaryInv.departureTime,
+                  }
+                : {}),
+              checkedOutDateTime: resolvedCheckedOutIso,
+            },
+          });
+
+          const revisedInvoice: AnyRec = stampEntityVersion<AnyRec>(
+            {
+              ...builtRevised,
+              gstRate: editGstMode === 'non_gst' || isNc ? 0 : finalBill.headlineGstRate || resolvedGstRate,
+              isWithoutGst: editGstMode === 'non_gst' || isNc || !finalBill.isGstInvoice,
+              roomRateIncludesGst,
+              invoiceType: !finalBill.isGstInvoice || editGstMode === 'non_gst' || isNc ? 'Bill of Supply' : 'Tax Invoice',
+              extraCharges: sanitizedExtraCharges,
+              paymentHistory: normalizedPayments.map((p) => ({
+                id: p.id,
+                amount: p.amount,
+                paymentMethod: p.paymentMethod,
+                date: p.date,
+                notes: p.notes,
+              })),
+            },
+            null,
+            ctx.nowIso,
+            caller.username || caller.role || 'Front Desk'
+          );
+
+          // Atomically supersede prior active primary invoice(s) & mark old numbers Superseded in registry
+          const supersededIds = new Set(prevActivePrimaries.map((i) => String(i.id)));
+          const draftFolioIds = new Set(
+            hotelInvoices
+              .filter(
+                (i) =>
+                  i &&
+                  String(i.id || '').startsWith('FOLIO-') &&
+                  (stayKeySet.has(String(i.bookingId || '')) || stayKeySet.has(String(i.checkInId || '')))
+              )
+              .map((i) => String(i.id))
+          );
+
+          for (const oldInv of prevActivePrimaries) {
+            if (oldInv?.invoiceNumber) {
+              const oldNumRaw = String(oldInv.invoiceNumber).trim();
+              const oldNumUpper = oldNumRaw.toUpperCase();
+              const oldSeries: InvoiceNumberSeries =
+                oldInv.invoiceSeries === 'NON_GST' || oldInv.isWithoutGst ? 'NON_GST' : 'GST';
+              await deps.db.collection('invoice_registry').updateOne(
+                { hotelId, invoiceNumberUpper: oldNumUpper },
+                {
+                  $set: {
+                    status: 'Superseded',
+                    supersededByInvoiceId: revisedInvoice.id,
+                    supersededByInvoiceNumber: revisedInvoice.invoiceNumber,
+                    supersededAt: ctx.nowIso,
+                    updatedAt: ctx.nowIso,
+                  },
+                  $setOnInsert: {
+                    hotelId,
+                    invoiceNumber: oldNumRaw,
+                    invoiceNumberUpper: oldNumUpper,
+                    series: oldSeries,
+                    prefix: oldSeries === 'GST' ? numberingSettings.gstPrefix : numberingSettings.nonGstPrefix,
+                    financialYear: oldInv.financialYear || alloc.financialYear,
+                    invoiceId: oldInv.id || null,
+                    bookingId: oldInv.bookingId || dbBooking?.id || null,
+                    allocatedBy: 'LegacyHistoricalLock',
+                    createdAt: oldInv.dateCreated || ctx.nowIso,
+                  },
+                },
+                { upsert: true }
+              ).catch(() => {});
+            }
+          }
+
+          const mappedExisting = invoicesList
+            .filter((inv) => inv && !draftFolioIds.has(String(inv.id)))
+            .map((inv) =>
+              supersededIds.has(String(inv.id))
+                ? {
+                    ...inv,
+                    isSuperseded: true,
+                    invoiceStatus: 'Superseded',
+                    supersededByInvoiceId: revisedInvoice.id,
+                    supersededByInvoiceNumber: revisedInvoice.invoiceNumber,
+                    supersededAt: ctx.nowIso,
+                  }
+                : inv
+            );
+          stateData.invoices = deduplicateInvoicesByBooking([revisedInvoice as any, ...mappedExisting]);
+
+          let updatedCheckin: AnyRec | null = null;
+          if (dbCheckin) {
+            updatedCheckin = stampEntityVersion(
+              {
+                ...dbCheckin,
+                guestName,
+                mobile: guestMobile,
+                emailAddress: guestEmail,
+                companyName,
+                gstNumber: guestGstNumber,
+                address: guestAddress,
+                idType,
+                idNumber,
+                numberOfGuests: numGuests,
+                adults: numGuests,
+                checkInDate: finalCheckInDate,
+                checkOutDate: finalCheckOutDate,
+                nights: nightsCount,
+                roomRate: finalRoomRate,
+                roomRateIncludesGst,
+                isWithoutGst: revisedInvoice.isWithoutGst,
+                gstRate: revisedInvoice.gstRate,
+                gstAmount: finalBill.totalTax,
+                discount: finalBill.discount,
+                discountAmount: finalBill.discount,
+                extraCharges: sanitizedExtraCharges,
+                advanceAmount: advSum,
+                cashAmountPaid: nonAdvCash,
+                onlineAmountPaid: nonAdvOnline,
+                payments: normalizedPayments,
+                paymentMethod: modeKeys[0] || dbCheckin.paymentMethod || 'Cash',
+                totalAmount: finalBill.grandTotal,
+                pendingAmount: finalBill.balance,
+                checkedOutDateTime: resolvedCheckedOutIso,
+                checkedOutBy: dbCheckin.checkedOutBy || caller.username || 'Front Desk',
+              },
+              dbCheckin,
+              ctx.nowIso,
+              caller.username || 'Front Desk'
+            );
+            stateData.checkins = checkinsList.map((c) => (c && c.id === dbCheckin.id ? updatedCheckin! : c));
+          }
+
+          let updatedBooking: AnyRec | null = null;
+          if (dbBooking) {
+            updatedBooking = stampEntityVersion(
+              {
+                ...dbBooking,
+                guestName,
+                mobile: guestMobile,
+                email: guestEmail || dbBooking.email,
+                companyName,
+                gstNumber: guestGstNumber,
+                address: guestAddress || dbBooking.address,
+                aadhaarNumber: idNumber || dbBooking.aadhaarNumber,
+                adults: numGuests,
+                checkInDate: finalCheckInDate,
+                checkOutDate: finalCheckOutDate,
+                nights: nightsCount,
+                roomRate: finalRoomRate,
+                roomRateIncludesGst,
+                isWithoutGst: revisedInvoice.isWithoutGst,
+                gstInvoice: !revisedInvoice.isWithoutGst,
+                gstRate: revisedInvoice.gstRate,
+                taxRate: revisedInvoice.gstRate,
+                gstAmount: finalBill.totalTax,
+                taxAmount: finalBill.totalTax,
+                discount: finalBill.discount,
+                discountAmount: finalBill.discount,
+                bookingAmount: finalBill.netSubtotal,
+                totalPayable: finalBill.grandTotal,
+                totalAmount: finalBill.grandTotal,
+                advanceAmount: advSum > 0 ? advSum : dbBooking.advanceAmount,
+                amountPaid: totalPaidNow,
+                dueAmount: finalBill.balance,
+                isCheckedIn: false,
+                isCompleted: true,
+                isCheckedOut: true,
+                status: 'CheckedOut',
+                paymentStatus:
+                  finalBill.balance <= 0 ? 'Paid' : totalPaidNow > 0 ? 'Partially Paid' : 'Unpaid',
+                payments: normalizedPayments.map((p) => ({
+                  id: p.id,
+                  amount: p.amount,
+                  method: p.paymentMethod,
+                  paymentMethod: p.paymentMethod,
+                  paymentType: p.paymentType,
+                  date: p.date,
+                  notes: p.notes,
+                })),
+              },
+              dbBooking,
+              ctx.nowIso,
+              caller.username || 'Front Desk'
+            );
+            stateData.bookings = bookingsList.map((b) => (b && b.id === dbBooking.id ? updatedBooking! : b));
+          }
+
+          const prevNumStr = prevPrimaryInv?.invoiceNumber ? ` (Superseded ${prevPrimaryInv.invoiceNumber})` : '';
+          const auditEntry = {
+            id: deps.generateAuditId('AUD-REV'),
+            hotelId,
+            timestamp: ctx.nowIso,
+            dateTime: ctx.nowIso,
+            action: 'Check-Out Revised (Authoritative)',
+            performedBy: `${caller.username || caller.role || 'Staff'} (${caller.role || 'Staff'})`,
+            details: `Revised Check-Out for ${guestName} (Room ${roomNumPrimary}). New Invoice: #${revisedInvoice.invoiceNumber}${prevNumStr}. Final Bill: ₹${finalBill.grandTotal}, Paid: ₹${totalPaidNow} (${summaryMethod}), Balance: ₹${finalBill.balance}.`,
+          };
+          stateData.auditLogs = [auditEntry, ...(Array.isArray(stateData.auditLogs) ? stateData.auditLogs : [])];
+
+          return {
+            result: {
+              status: 200,
+              body: {
+                success: true,
+                stateRevision: ctx.revision,
+                bill: finalBill,
+                invoice: revisedInvoice,
+                supersededInvoiceNumbers: prevActivePrimaries.map((i) => i.invoiceNumber).filter(Boolean),
+                checkin: updatedCheckin,
+                booking: updatedBooking,
+                invoices: (stateData.invoices as AnyRec[]).filter((i) => i && (i.hotelId || 'hotel-1') === hotelId),
+                checkins: (stateData.checkins as AnyRec[]).filter((c) => c && (c.hotelId || 'hotel-1') === hotelId),
+                bookings: (stateData.bookings as AnyRec[]).filter((b) => b && (b.hotelId || 'hotel-1') === hotelId),
+                auditLogs: (stateData.auditLogs as AnyRec[]).filter((a) => a && (a.hotelId || 'hotel-1') === hotelId),
+              },
+            },
+          };
+        },
+      });
+      return committed.result;
+    }
+  );
+
+  return exec.payload;
+}
+
+/**
+ * Authoritative Invoice Center Reissue / Split / Combine (`POST /api/billing/invoices/:id/reissue`).
+ * Handles BOTH `EditInvoiceModal` ('edit_reissue') and Hub `InvoicePreviewModal` split/scope creation ('scoped_reissue').
+ * Guarantees:
+ * - Zero-value incompatible scopes rejected with HTTP 400 without consuming invoice numbers.
+ * - Superseded finalized invoices are immutably linked & marked in `invoice_registry` (zero double revenue).
+ * - Invoices, bookings, checkins, and auditLogs stay durably synchronized across refresh & restart.
+ */
+export async function executeAuthoritativeInvoiceReissue(
+  deps: StayOperationDeps,
+  params: {
+    hotelId: string;
+    invoiceId?: string;
+    stayId?: string;
+    caller: ServerCallerCtx;
+    payload: AnyRec;
+    idempotencyKey?: string;
+    expectedRevision?: number | null;
+  }
+): Promise<OpHttpResult> {
+  const { hotelId, caller, payload } = params;
+  const action = String(payload.action || 'edit_reissue').trim();
+  const targetInvoiceId = String(params.invoiceId || payload.invoiceId || '').trim();
+  const targetStayId = String(params.stayId || payload.bookingId || payload.checkinId || '').trim();
+
+  if (action === 'edit_reissue' && !targetInvoiceId) {
+    return { status: 400, body: { success: false, error: 'invoiceId is required to reissue invoice.' } };
+  }
+  if (action === 'scoped_reissue' && !targetStayId) {
+    return { status: 400, body: { success: false, error: 'bookingId or stayId is required for scoped invoice issue.' } };
+  }
+
+  const effectiveIdemKey =
+    params.idempotencyKey ||
+    `reissue:${targetInvoiceId || targetStayId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+
+  const exec = await withIdempotency(
+    deps,
+    hotelId,
+    'invoice_reissue',
+    effectiveIdemKey,
+    async () => {
+      const committed = await commitAuthoritativeStateMutation<OpHttpResult>({
+        db: deps.db,
+        rawDb: deps.rawDb,
+        mongoClient: deps.mongoClient,
+        isSandbox: deps.isSandbox,
+        withLock: deps.withLock,
+        expectedRevision: params.expectedRevision,
+        changedKeys: new Set(['invoices', 'bookings', 'checkins', 'vouchers', 'auditLogs']),
+        syncMemState: deps.syncMemState,
+        syncDomains: deps.syncDomains,
+        mutate: async (stateData, ctx) => {
+          const hotel = resolveHotelRecord(stateData, hotelId);
+          const bookingsList: AnyRec[] = Array.isArray(stateData.bookings) ? stateData.bookings : [];
+          const checkinsList: AnyRec[] = Array.isArray(stateData.checkins) ? stateData.checkins : [];
+          const invoicesList: AnyRec[] = Array.isArray(stateData.invoices) ? stateData.invoices : [];
+          const roomsList: AnyRec[] = Array.isArray(stateData.rooms) ? stateData.rooms : [];
+          const posList: AnyRec[] = Array.isArray(stateData.posOrders) ? stateData.posOrders : [];
+          const waterList: AnyRec[] = Array.isArray(stateData.waterBottles) ? stateData.waterBottles : [];
+          const laundryList: AnyRec[] = Array.isArray(stateData.laundryOrders) ? stateData.laundryOrders : [];
+          const vouchersList: AnyRec[] = Array.isArray(stateData.vouchers) ? stateData.vouchers : [];
+
+          const hotelInvoices = invoicesList.filter((i) => i && (i.hotelId || 'hotel-1') === hotelId);
+          const hotelRooms = roomsList.filter((r) => r && (r.hotelId || 'hotel-1') === hotelId);
+          const hotelPos = posList.filter((o) => o && (o.hotelId || 'hotel-1') === hotelId);
+          const hotelWater = waterList.filter((w) => w && (w.hotelId || 'hotel-1') === hotelId);
+          const hotelLaundry = laundryList.filter((l) => l && (l.hotelId || 'hotel-1') === hotelId);
+          const baseSettings = resolveAuthoritativeBillSettings(hotel, stateData, hotelId);
+          const numberingSettings = normalizeInvoiceNumberingSettings(hotel);
+          const todayIst = getTodayIst();
+
+          const markSupersededInRegistry = async (oldInvs: AnyRec[], replacedBy: AnyRec) => {
+            for (const oldInv of oldInvs) {
+              if (oldInv?.invoiceNumber) {
+                const oldNumRaw = String(oldInv.invoiceNumber).trim();
+                const oldNumUpper = oldNumRaw.toUpperCase();
+                const oldSeries: InvoiceNumberSeries =
+                  oldInv.invoiceSeries === 'NON_GST' || oldInv.isWithoutGst ? 'NON_GST' : 'GST';
+                await deps.db.collection('invoice_registry').updateOne(
+                  { hotelId, invoiceNumberUpper: oldNumUpper },
+                  {
+                    $set: {
+                      status: 'Superseded',
+                      supersededByInvoiceId: replacedBy.id,
+                      supersededByInvoiceNumber: replacedBy.invoiceNumber,
+                      supersededAt: ctx.nowIso,
+                      updatedAt: ctx.nowIso,
+                    },
+                    $setOnInsert: {
+                      hotelId,
+                      invoiceNumber: oldNumRaw,
+                      invoiceNumberUpper: oldNumUpper,
+                      series: oldSeries,
+                      prefix: oldSeries === 'GST' ? numberingSettings.gstPrefix : numberingSettings.nonGstPrefix,
+                      financialYear: oldInv.financialYear || replacedBy.financialYear || '',
+                      invoiceId: oldInv.id || null,
+                      bookingId: oldInv.bookingId || null,
+                      allocatedBy: 'LegacyHistoricalLock',
+                      createdAt: oldInv.dateCreated || ctx.nowIso,
+                    },
+                  },
+                  { upsert: true }
+                ).catch(() => {});
+              }
+            }
+          };
+
+          // -----------------------------------------------------------------
+          // MODE 1: Scoped Split / Tax-Mode Reissue (Hub InvoicePreviewModal)
+          // -----------------------------------------------------------------
+          if (action === 'scoped_reissue') {
+            const scope = String(payload.scope || 'Booking + Other Services') as InvoiceScopeType;
+            const withGst = Boolean(payload.targetWithGst);
+            const confirmedRefundAmount = Math.max(0, r2(payload.confirmedRefundAmount || 0));
+
+            const dbBooking =
+              bookingsList.find(
+                (b) =>
+                  b &&
+                  (b.hotelId || 'hotel-1') === hotelId &&
+                  (b.id === targetStayId || b.bookingNo === targetStayId)
+              ) || null;
+            const dbCheckin =
+              checkinsList.find(
+                (c) =>
+                  c &&
+                  (c.hotelId || 'hotel-1') === hotelId &&
+                  (c.id === targetStayId || c.bookingId === (dbBooking?.id || targetStayId))
+              ) || null;
+
+            if (!dbBooking && !dbCheckin) {
+              return {
+                abortPersist: true,
+                result: { status: 404, body: { success: false, error: 'Target stay booking not found.' } },
+              };
+            }
+
+            const stayBill = buildStayBill({
+              booking: dbBooking as any,
+              checkin: dbCheckin as any,
+              posOrders: hotelPos as any,
+              laundryOrders: hotelLaundry as any,
+              waterBottles: hotelWater as any,
+              rooms: hotelRooms as any,
+              settings: baseSettings,
+              gstEnabledOverride: withGst,
+            });
+
+            let folioForReconcile = stayBill.folio;
+            if (scope === 'Only Other Services') {
+              const folioFoodCharges = stayBill.folio.charges.filter((c) => c.kind === 'food');
+              if (folioFoodCharges.length > 0) {
+                const detailedFood = extractDetailedFoodLinesForStay({
+                  checkinRecord: dbCheckin as any,
+                  bookingRecord: dbBooking as any,
+                  posOrders: hotelPos as any,
+                });
+                if (detailedFood.length > 0) {
+                  const folioFoodTotal = r2(folioFoodCharges.reduce((s, c) => s + r2(c.amount), 0));
+                  const detTotal = r2(detailedFood.reduce((s, d) => s + r2(d.amount), 0));
+                  const shouldScale = folioFoodTotal > 0 && detTotal > 0 && Math.abs(detTotal - folioFoodTotal) > 0.05;
+                  let running = 0;
+                  const fallbackRoom =
+                    stayBill.folio.roomNumbers[0] || String(dbBooking?.roomNumber || dbCheckin?.roomNumber || '');
+                  const expandedFoodCharges: BillCharge[] = detailedFood.map((it, idx) => {
+                    let amt = r2(it.amount);
+                    if (shouldScale) {
+                      amt =
+                        idx === detailedFood.length - 1
+                          ? Math.max(0, r2(folioFoodTotal - running))
+                          : r2((amt / detTotal) * folioFoodTotal);
+                    }
+                    running = r2(running + amt);
+                    return {
+                      id: `sep-food-${idx}-${it.orderNo}`,
+                      kind: 'food' as const,
+                      description: it.description,
+                      amount: amt,
+                      date: it.dateLabel || it.dateIso || todayIst,
+                      roomNumber: fallbackRoom,
+                      itemName: it.itemName,
+                      quantity: it.qty,
+                      rate: it.rate,
+                      orderNo: it.orderNo,
+                    };
+                  });
+                  folioForReconcile = {
+                    ...stayBill.folio,
+                    charges: [
+                      ...stayBill.folio.charges.filter((c) => c.kind !== 'food'),
+                      ...expandedFoodCharges,
+                    ],
+                  };
+                }
+              }
+            }
+
+            const stayKeySet = new Set(
+              [dbBooking?.id, dbBooking?.bookingNo, dbCheckin?.id, dbCheckin?.bookingId, targetStayId]
+                .filter(Boolean)
+                .map(String)
+            );
+            const existingForStay = hotelInvoices.filter(
+              (inv) =>
+                inv &&
+                !String(inv.id || '').startsWith('FOLIO-') &&
+                (stayKeySet.has(String(inv.bookingId || '')) ||
+                  stayKeySet.has(String(inv.checkInId || '')) ||
+                  stayKeySet.has(String(inv.bookingNo || '')))
+            );
+
+            const reconciled = reconcileScopedStayInvoice({
+              folio: folioForReconcile,
+              scope,
+              withGst,
+              settings: baseSettings,
+              existingInvoicesForStay: existingForStay,
+              confirmedRefundAmount,
+              forceNoGstOverride: true,
+            });
+
+            if (
+              reconciled.scopedCharges.length === 0 ||
+              (!(dbBooking?.isNc || dbCheckin?.isNc) && reconciled.bill.subtotal <= 0)
+            ) {
+              return {
+                abortPersist: true,
+                result: {
+                  status: 400,
+                  body: {
+                    success: false,
+                    error: `Cannot generate "${scope}" invoice: no chargeable items exist in that scope.`,
+                  },
+                },
+              };
+            }
+
+            const finalBill = reconciled.bill;
+            const hasFoodInScoped = r2(finalBill.legacy.foodCharges) > 0;
+            const nonFoodScopedCharges = reconciled.scopedCharges.filter(
+              (c) => !ROOM_ONLY_CHARGE_KINDS.includes(c.kind) && c.kind !== 'food'
+            );
+            const isPureFoodSeparate =
+              scope === 'Only Other Services' && hasFoodInScoped && nonFoodScopedCharges.length === 0;
+            const isFoodSplitInvoice = scope === 'Only Other Services' && hasFoodInScoped;
+            const hasRetainedSplit = reconciled.retainedActiveInvoices.length > 0;
+            const isSeparate = hasRetainedSplit || scope === 'Only Other Services';
+
+            const legalCheck = resolveLegalInvoiceSeries({
+              gstEnabled: finalBill.isGstInvoice,
+              isWithoutGst: !finalBill.isGstInvoice,
+              taxableAmount: finalBill.taxableAmount,
+              totalTax: finalBill.totalTax,
+              hotelGstNumber: hotel?.gstNumber,
+              hotelIsGstEnabled: hotel?.isGstEnabled !== false && baseSettings.roomGstRate > 0,
+              exemptionReason: payload.exemptionReason,
+              isExemptTransaction: finalBill.subtotal <= 0 || Boolean(dbBooking?.isNc || dbCheckin?.isNc),
+            });
+            if (legalCheck.complianceError && finalBill.subtotal > 0) {
+              return {
+                abortPersist: true,
+                result: { status: 400, body: { success: false, error: legalCheck.complianceError } },
+              };
+            }
+
+            const newInvId = `INV-SCP-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+            const alloc = await deps.allocateInvoiceNumber(deps.db, {
+              hotelId,
+              series: legalCheck.series,
+              settings: numberingSettings,
+              existingInvoices: hotelInvoices as any,
+              invoiceId: newInvId,
+              bookingId: dbBooking?.id || dbCheckin?.id || null,
+              suffix: isPureFoodSeparate ? '-F' : undefined,
+              exemptionReason: payload.exemptionReason,
+              allocatedBy: caller.username || caller.role || 'Admin',
+              date: new Date(),
+            });
+
+            const existingPrimary =
+              existingForStay.find((i) => !i.isSeparateInvoice && isActiveInvoice(i)) || null;
+            const safeRooms =
+              stayBill.folio.roomNumbers.length > 0
+                ? stayBill.folio.roomNumbers
+                : Array.isArray(dbBooking?.roomNumbers) && dbBooking!.roomNumbers.length > 0
+                ? dbBooking!.roomNumbers
+                : [String(dbCheckin?.roomNumber || dbBooking?.roomNumber || '101')];
+            const firstPayMethod = String(
+              finalBill.paymentItems?.[0]?.method ||
+                dbBooking?.payments?.[0]?.paymentMethod ||
+                dbCheckin?.paymentMethod ||
+                'UPI'
+            );
+
+            const builtScopedInv = buildInvoiceRecord({
+              id: newInvId,
+              invoiceNumber: alloc.invoiceNumber,
+              hotelId,
+              bookingId: dbBooking?.id || dbCheckin?.id || targetStayId,
+              checkInId: dbCheckin?.id,
+              guestName: String(dbBooking?.customerName || dbBooking?.guestName || dbCheckin?.guestName || 'Guest'),
+              guestMobile: String(dbBooking?.mobile || dbCheckin?.mobile || ''),
+              guestAddress: String(dbBooking?.address || dbCheckin?.address || ''),
+              companyName: String(dbBooking?.companyName || dbCheckin?.companyName || ''),
+              guestGstNumber: String(dbBooking?.companyGst || dbBooking?.gstNumber || dbCheckin?.gstNumber || ''),
+              roomNumbers: safeRooms,
+              checkInDate: String(dbBooking?.checkInDate || dbCheckin?.checkInDate || todayIst).slice(0, 10),
+              checkOutDate: String(dbBooking?.checkOutDate || dbCheckin?.checkOutDate || todayIst).slice(0, 10),
+              nights: stayBill.folio.nights,
+              bill: finalBill,
+              paymentMethod: firstPayMethod,
+              isSeparateInvoice: isSeparate,
+              parentInvoiceId: existingPrimary?.id,
+              invoiceScope: isPureFoodSeparate ? 'Only Other Services' : scope,
+              dateCreated: todayIst,
+              invoiceStatus: 'Finalized',
+              extra: {
+                bookingNo: dbBooking?.bookingNo,
+                isFinalInvoice: true,
+                financialYear: alloc.financialYear,
+                invoiceSeries: alloc.series,
+                ...(isFoodSplitInvoice ? { isFoodRoomSplitSettled: true } : {}),
+                ...(isPureFoodSeparate ? { invoiceScope: 'food_only', rawInvoiceScope: 'food_only' } : { rawInvoiceScope: scope }),
+              },
+            });
+            const newInvoice = stampEntityVersion(builtScopedInv, null, ctx.nowIso, caller.username || 'Admin');
+
+            const supersededSet = new Set(reconciled.supersededInvoiceIds);
+            const retainedSet = new Set(reconciled.retainedActiveInvoices.map((i) => String(i.id)));
+            const oldSuperseded = hotelInvoices.filter((i) => supersededSet.has(String(i.id)));
+            await markSupersededInRegistry(oldSuperseded, newInvoice);
+
+            const updatedInvoices = [
+              newInvoice as any,
+              ...invoicesList.map((inv) =>
+                supersededSet.has(String(inv?.id))
+                  ? {
+                      ...inv,
+                      invoiceStatus: 'Superseded',
+                      isSuperseded: true,
+                      supersededByInvoiceId: newInvId,
+                      supersededByInvoiceNumber: alloc.invoiceNumber,
+                      supersededAt: ctx.nowIso,
+                    }
+                  : isFoodSplitInvoice && retainedSet.has(String(inv?.id))
+                  ? { ...inv, isFoodRoomSplitSettled: true }
+                  : inv
+              ),
+            ];
+            stateData.invoices = deduplicateInvoicesByBooking(updatedInvoices);
+
+            // Synchronize Booking & Checkin when replacing full-bill invoice or updating totals
+            if (dbBooking && scope === 'Booking + Other Services' && supersededSet.size > 0) {
+              const reconciledPays = finalBill.paymentItems.map((ap, idx) => ({
+                id: ap.id || `PAY-REC-${idx}`,
+                bookingId: dbBooking.id,
+                amount: r2(ap.amount),
+                paymentMethod: ap.method || 'UPI',
+                transactionId: ap.reference || `TXN-${idx + 1}`,
+                date: ap.date || todayIst,
+                time: '',
+                recordedBy: caller.username || 'Admin',
+                notes: ap.note || 'Stay Receipt',
+              }));
+              if (confirmedRefundAmount > 0 && finalBill.refundDue > 0) {
+                reconciledPays.push({
+                  id: `REF-REC-${Date.now()}`,
+                  bookingId: dbBooking.id,
+                  amount: -r2(finalBill.refundDue),
+                  paymentMethod: reconciledPays[0]?.paymentMethod || 'UPI',
+                  transactionId: `REF-${Date.now().toString().slice(-6)}`,
+                  date: todayIst,
+                  time: '',
+                  recordedBy: caller.username || 'Admin',
+                  notes: 'Confirmed refund on tax-mode re-issue',
+                });
+              }
+              const updBkg = stampEntityVersion(
+                {
+                  ...dbBooking,
+                  gstInvoice: finalBill.isGstInvoice,
+                  isWithoutGst: !finalBill.isGstInvoice,
+                  gstRate: finalBill.headlineGstRate,
+                  taxRate: finalBill.headlineGstRate,
+                  taxAmount: finalBill.totalTax,
+                  gstAmount: finalBill.totalTax,
+                  totalPayable: finalBill.grandTotal,
+                  totalAmount: finalBill.grandTotal,
+                  amountPaid: finalBill.receipts,
+                  dueAmount: finalBill.balance,
+                  refundAmount: finalBill.refundDue,
+                  paymentStatus:
+                    finalBill.refundDue > 0 && finalBill.balance <= 0
+                      ? 'Refunded'
+                      : finalBill.paymentStatus === 'Paid'
+                      ? 'Fully Paid'
+                      : finalBill.paymentStatus,
+                  payments: reconciledPays,
+                },
+                dbBooking,
+                ctx.nowIso,
+                caller.username || 'Admin'
+              );
+              stateData.bookings = bookingsList.map((b) => (b && b.id === dbBooking.id ? updBkg : b));
+              if (dbCheckin) {
+                const updCi = stampEntityVersion(
+                  {
+                    ...dbCheckin,
+                    isWithoutGst: !finalBill.isGstInvoice,
+                    gstRate: finalBill.headlineGstRate,
+                    gstAmount: finalBill.totalTax,
+                    totalAmount: finalBill.grandTotal,
+                    pendingAmount: finalBill.balance,
+                  },
+                  dbCheckin,
+                  ctx.nowIso,
+                  caller.username || 'Admin'
+                );
+                stateData.checkins = checkinsList.map((c) => (c && c.id === dbCheckin.id ? updCi : c));
+              }
+            }
+
+            if (confirmedRefundAmount > 0 && finalBill.refundDue > 0) {
+              const refVoucher = {
+                id: `VCH-REF-${Date.now()}`,
+                hotelId,
+                date: todayIst,
+                voucherNumber: `REF-${Date.now().toString().slice(-6)}`,
+                type: 'Payment',
+                category: 'Guest Refund',
+                partyName: newInvoice.guestName,
+                amount: r2(finalBill.refundDue),
+                paymentMode: firstPayMethod,
+                narration: `Refund on invoice reissue ${alloc.invoiceNumber}`,
+                createdBy: caller.username || 'Admin',
+                createdAt: ctx.nowIso,
+              };
+              stateData.vouchers = [refVoucher, ...vouchersList];
+            }
+
+            const oldNums = oldSuperseded.map((i) => i.invoiceNumber).join(', ');
+            const auditEntry = {
+              id: deps.generateAuditId('AUD-ISS'),
+              hotelId,
+              timestamp: ctx.nowIso,
+              dateTime: ctx.nowIso,
+              action:
+                supersededSet.size > 0
+                  ? 'Invoice Superseded & Re-Issued'
+                  : isSeparate
+                  ? 'Split-Scope Separate Invoice Generated'
+                  : 'Official Invoice Generated',
+              performedBy: `${caller.username || caller.role || 'Admin'} (${caller.role || 'Admin'})`,
+              details: `Generated Invoice ${alloc.invoiceNumber} [${isPureFoodSeparate ? 'Separate Food Bill' : scope}, ${
+                finalBill.isGstInvoice ? `With GST ${finalBill.headlineGstRate}%` : 'No GST 0%'
+              }]${oldNums ? ` — Superseded ${oldNums}` : ''}.`,
+            };
+            stateData.auditLogs = [auditEntry, ...(Array.isArray(stateData.auditLogs) ? stateData.auditLogs : [])];
+
+            return {
+              result: {
+                status: 200,
+                body: {
+                  success: true,
+                  stateRevision: ctx.revision,
+                  invoice: newInvoice,
+                  created: [newInvoice],
+                  supersededIds: Array.from(supersededSet),
+                  supersededNumbers: oldNums,
+                  summary: `Generated Invoice ${alloc.invoiceNumber}${oldNums ? ` (Superseded ${oldNums})` : ''}`,
+                  invoices: (stateData.invoices as AnyRec[]).filter((i) => i && (i.hotelId || 'hotel-1') === hotelId),
+                  bookings: (stateData.bookings as AnyRec[]).filter((b) => b && (b.hotelId || 'hotel-1') === hotelId),
+                  checkins: (stateData.checkins as AnyRec[]).filter((c) => c && (c.hotelId || 'hotel-1') === hotelId),
+                  vouchers: (Array.isArray(stateData.vouchers) ? stateData.vouchers : []).filter((v: AnyRec) => v && (v.hotelId || 'hotel-1') === hotelId),
+                  auditLogs: (stateData.auditLogs as AnyRec[]).filter((a) => a && (a.hotelId || 'hotel-1') === hotelId),
+                },
+              },
+            };
+          }
+
+          // -----------------------------------------------------------------
+          // MODE 2: EditInvoiceModal Re-Issue ('edit_reissue': Room / Food / Split / Combined)
+          // -----------------------------------------------------------------
+          const clickedInv = hotelInvoices.find((i) => i && String(i.id) === targetInvoiceId) || null;
+          if (!clickedInv) {
+            return {
+              abortPersist: true,
+              result: { status: 404, body: { success: false, error: 'Target invoice not found.' } },
+            };
+          }
+
+          const guestName = String(payload.guestName ?? clickedInv.guestName ?? '').trim();
+          const guestMobile = String(payload.guestMobile ?? clickedInv.guestMobile ?? clickedInv.mobile ?? '').trim();
+          const checkInDate = String(payload.checkInDate ?? clickedInv.checkInDate ?? todayIst).slice(0, 10);
+          const checkOutDate = String(payload.checkOutDate ?? clickedInv.checkOutDate ?? todayIst).slice(0, 10);
+          if (!guestName) {
+            return { abortPersist: true, result: { status: 400, body: { success: false, error: 'Guest name is required.' } } };
+          }
+          if (!isValidIsoYmd(checkInDate) || !isValidIsoYmd(checkOutDate)) {
+            return { abortPersist: true, result: { status: 400, body: { success: false, error: 'Valid Check-In and Check-Out dates are required.' } } };
+          }
+          if (checkOutDate < checkInDate) {
+            return { abortPersist: true, result: { status: 400, body: { success: false, error: 'Check-Out date cannot be before Check-In date.' } } };
+          }
+
+          const scopeOfInv = (i: AnyRec | null | undefined): string => {
+            const raw = String(i?.invoiceScope || '').toLowerCase().trim();
+            if (raw === 'room_only' || raw === 'food_only') return raw;
+            if (raw === 'only other services' && n(i?.foodCharges) > 0 && n(i?.roomCharges) <= 0) return 'food_only';
+            if (raw === 'only booking' && i?.isFoodRoomSplitSettled === true) return 'room_only';
+            return raw;
+          };
+
+          const clickedScope = scopeOfInv(clickedInv);
+          const alreadySplit = clickedScope === 'room_only' || clickedScope === 'food_only';
+          const wantSplit = Boolean(payload.wantSplit);
+          const splitActive = payload.splitActive !== undefined ? Boolean(payload.splitActive) : alreadySplit || wantSplit;
+          const tab = String(
+            payload.tab || (alreadySplit ? (clickedScope === 'food_only' ? 'food' : 'room') : 'combined')
+          ) as 'room' | 'food' | 'combined';
+          const converting = !alreadySplit && wantSplit;
+          const issueRoom = splitActive ? tab !== 'food' || converting : true;
+          const issueFood = splitActive ? tab !== 'room' || converting : false;
+
+          const roomNoList: string[] = Array.isArray(payload.roomNumbers)
+            ? payload.roomNumbers.map((x: any) => String(x).trim()).filter(Boolean)
+            : String(payload.roomNumbers || clickedInv.roomNumber || '101')
+                .split(',')
+                .map((x) => x.trim())
+                .filter(Boolean);
+          const primaryRoom = roomNoList[0] || 'N/A';
+
+          const origInDate = String(clickedInv.checkInDate || '').slice(0, 10);
+          const origOutDate = String(clickedInv.checkOutDate || '').slice(0, 10);
+          const nights =
+            checkInDate === origInDate && checkOutDate === origOutDate && Number(clickedInv.nights) > 0
+              ? Number(clickedInv.nights)
+              : stayNights(checkInDate, checkOutDate);
+
+          const roomChargesAmt = Math.max(0, r2(payload.roomCharges ?? 0));
+          const extraBedAmt = Math.max(0, r2(payload.extraBedCharges ?? 0));
+          const extraPersonAmt = Math.max(0, r2(payload.extraPersonCharges ?? 0));
+          const earlyLateAmt = Math.max(0, r2(payload.earlyCheckInCharges ?? payload.earlyLateCharges ?? 0));
+          const lateOnlyAmt = Math.max(0, r2(payload.lateCheckOutCharges ?? 0));
+          const servicesAmt = Math.max(0, r2(payload.serviceCharges ?? 0));
+          const fineAmt = Math.max(0, r2(payload.fineCharges ?? 0));
+          const discountAmt = Math.max(0, r2(payload.discount ?? 0));
+
+          const roomCh: BillCharge[] = [];
+          const pushRm = (id: string, kind: BillCharge['kind'], description: string, amt: number, extra: Partial<BillCharge> = {}) => {
+            if (amt > 0) roomCh.push({ id, kind, description, amount: r2(amt), roomNumber: primaryRoom, ...extra });
+          };
+          pushRm('edit-room', 'room', 'Room Charges', roomChargesAmt, { nights, rate: r2(roomChargesAmt / Math.max(1, nights)) });
+          pushRm('edit-xbed', 'extra_bed', 'Extra Bed Charges', extraBedAmt);
+          pushRm('edit-xpax', 'extra_person', 'Extra Person Charges', extraPersonAmt);
+          pushRm('edit-early', 'early_checkin', 'Early Check-In / Late Check-Out Charges', earlyLateAmt);
+          pushRm('edit-late', 'late_checkout', 'Late Check-Out Charges', lateOnlyAmt);
+          pushRm('edit-svc', 'service', 'Water / Laundry / Other Services', servicesAmt);
+          pushRm('edit-fine', 'fine', 'Room Damage / Fine', fineAmt);
+
+          const rawFoodLines: AnyRec[] = Array.isArray(payload.foodLines) ? payload.foodLines : [];
+          const gstOn = payload.gstOn !== undefined ? Boolean(payload.gstOn) : !clickedInv.isWithoutGst;
+          const foodGstOn = payload.foodGstOn !== undefined ? Boolean(payload.foodGstOn) : gstOn;
+          const effectiveRoomRate = gstOn
+            ? baseSettings.roomGstRate > 0
+              ? baseSettings.roomGstRate
+              : n(clickedInv.gstRate) > 0
+              ? n(clickedInv.gstRate)
+              : 5
+            : 0;
+          const effectiveFoodRate = foodGstOn
+            ? baseSettings.foodGstRate > 0
+              ? baseSettings.foodGstRate
+              : 5
+            : 0;
+
+          const foodCh: BillCharge[] = rawFoodLines
+            .filter((l) => l && n(l.amount) > 0)
+            .map((l, i) => ({
+              id: `edit-food-${i}`,
+              kind: 'food' as const,
+              description: String(l.description || 'Restaurant & Food Charges').trim() || 'Restaurant & Food Charges',
+              amount: r2(l.amount),
+              date: String(l.date || checkOutDate || todayIst).slice(0, 10),
+              roomNumber: primaryRoom,
+              gstExempt: !foodGstOn,
+              explicitGstRate: foodGstOn ? effectiveFoodRate : 0,
+            }));
+
+          if (issueRoom && roomCh.length === 0 && !(!splitActive && foodCh.length > 0)) {
+            return {
+              abortPersist: true,
+              result: { status: 400, body: { success: false, error: 'Room Bill needs at least one charge greater than ₹0.' } },
+            };
+          }
+          if (issueFood && foodCh.length === 0) {
+            return {
+              abortPersist: true,
+              result: { status: 400, body: { success: false, error: 'Add at least one food line (amount above ₹0) to issue a Food Bill.' } },
+            };
+          }
+
+          const toPays = (rows: AnyRec[], tag: string): BillPayment[] =>
+            (Array.isArray(rows) ? rows : [])
+              .filter((r) => r && n(r.amount) > 0)
+              .map((r, i) => ({
+                id: String(r.id || `${tag}-${Date.now()}-${i}`),
+                amount: r2(r.amount),
+                method: normalizePayMode(r.method || r.paymentMethod),
+                date: String(r.date || todayIst).slice(0, 10),
+                reference: r.reference || r.referenceNo || undefined,
+                note:
+                  tag === 'food'
+                    ? 'Food Bill Settlement'
+                    : tag === 'room'
+                    ? 'Room Bill Settlement'
+                    : undefined,
+              }));
+
+          const roomPays = toPays(payload.roomPayments, splitActive ? 'room' : 'pay');
+          const foodPays = toPays(payload.foodPayments, 'food');
+          const settingsForBill = {
+            ...baseSettings,
+            roomGstRate: effectiveRoomRate,
+            foodGstRate: effectiveFoodRate,
+            roomRateIncludesGst: false,
+          };
+
+          const roomBill = calculateBill({ charges: roomCh, payments: roomPays, discount: discountAmt, gstEnabled: gstOn && effectiveRoomRate > 0, settings: settingsForBill });
+          const foodBill = calculateBill({ charges: foodCh, payments: foodPays, discount: 0, gstEnabled: foodGstOn && effectiveFoodRate > 0, settings: settingsForBill });
+          const taggedRoomForCombined = roomCh.map((c) => ({
+            ...c,
+            gstExempt: c.kind === 'fine' ? true : !gstOn,
+            explicitGstRate: c.kind === 'fine' ? 0 : gstOn ? effectiveRoomRate : 0,
+          }));
+          const combinedUnsplitBill = calculateBill({
+            charges: [...taggedRoomForCombined, ...foodCh],
+            payments: roomPays,
+            discount: discountAmt,
+            gstEnabled: (gstOn && effectiveRoomRate > 0) || (foodGstOn && effectiveFoodRate > 0),
+            settings: settingsForBill,
+          });
+
+          const sameStayActive = hotelInvoices.filter(
+            (i) =>
+              i &&
+              isActiveInvoice(i) &&
+              !String(i.id || '').startsWith('FOLIO-') &&
+              String(i.bookingId || '') === String(clickedInv.bookingId || '')
+          );
+          const matchedRoomInv = alreadySplit
+            ? clickedScope === 'room_only'
+              ? clickedInv
+              : sameStayActive.find((i) => scopeOfInv(i) === 'room_only') || null
+            : null;
+          const matchedFoodInv = alreadySplit
+            ? clickedScope === 'food_only'
+              ? clickedInv
+              : sameStayActive.find((i) => scopeOfInv(i) === 'food_only') || null
+            : null;
+
+          const supersedeIds = new Set<string>();
+          if (!splitActive || converting) supersedeIds.add(String(clickedInv.id));
+          else {
+            if (issueRoom && matchedRoomInv) supersedeIds.add(String(matchedRoomInv.id));
+            if (issueFood && matchedFoodInv) supersedeIds.add(String(matchedFoodInv.id));
+          }
+          const supersededInvList = hotelInvoices.filter((i) => supersedeIds.has(String(i.id)));
+          const oldNumbers = supersededInvList.map((i) => i.invoiceNumber).filter(Boolean);
+          const keepDate = String(clickedInv.dateCreated || todayIst).slice(0, 10);
+          const allocDate = isValidIsoYmd(keepDate) ? new Date(`${keepDate}T12:00:00+05:30`) : new Date();
+          const preserveInSnap = checkInDate === origInDate;
+          const preserveOutSnap = checkOutDate === origOutDate;
+          const commonExtra = {
+            isFinalInvoice: true,
+            bookingNo: clickedInv.bookingNo,
+            notes: String(payload.notes ?? clickedInv.notes ?? '').trim(),
+            revisedFromInvoiceNumber: oldNumbers.join(', ') || undefined,
+            revisedFromInvoiceId: clickedInv.id,
+            revisedAt: ctx.nowIso,
+            ...(preserveInSnap && clickedInv.arrivalTime ? { arrivalTime: clickedInv.arrivalTime } : {}),
+            ...(preserveOutSnap && (clickedInv.departureTime || clickedInv.checkOutTime)
+              ? {
+                  departureTime: clickedInv.departureTime || clickedInv.checkOutTime,
+                  checkOutTime: clickedInv.checkOutTime || clickedInv.departureTime,
+                }
+              : {}),
+            ...(preserveOutSnap && clickedInv.checkedOutDateTime
+              ? { checkedOutDateTime: clickedInv.checkedOutDateTime }
+              : {}),
+            ...(preserveOutSnap && clickedInv.plannedCheckOutDate
+              ? {
+                  plannedCheckOutDate: clickedInv.plannedCheckOutDate,
+                  isEarlyCheckOut: Boolean(clickedInv.isEarlyCheckOut ?? true),
+                }
+              : {}),
+          };
+
+          const created: AnyRec[] = [];
+          const runningExistingInvoices: AnyRec[] = [...hotelInvoices];
+          let roomId = '';
+
+          if (issueRoom) {
+            roomId = `INV-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+            const roomBillRef = splitActive ? roomBill : combinedUnsplitBill;
+            const roomLegal = resolveLegalInvoiceSeries({
+              gstEnabled: roomBillRef.isGstInvoice,
+              isWithoutGst: !roomBillRef.isGstInvoice,
+              taxableAmount: roomBillRef.taxableAmount,
+              totalTax: roomBillRef.totalTax,
+              hotelGstNumber: hotel?.gstNumber,
+              hotelIsGstEnabled: hotel?.isGstEnabled !== false && effectiveRoomRate > 0,
+              isExemptTransaction: roomBillRef.subtotal <= 0,
+            });
+            const roomAlloc = await deps.allocateInvoiceNumber(deps.db, {
+              hotelId,
+              series: roomLegal.series,
+              settings: numberingSettings,
+              existingInvoices: runningExistingInvoices as any,
+              invoiceId: roomId,
+              bookingId: clickedInv.bookingId || null,
+              allocatedBy: caller.username || caller.role || 'Admin',
+              date: allocDate,
+            });
+            const roomRecRaw = buildInvoiceRecord({
+              id: roomId,
+              invoiceNumber: roomAlloc.invoiceNumber,
+              hotelId,
+              bookingId: clickedInv.bookingId,
+              checkInId: clickedInv.checkInId,
+              guestName,
+              guestMobile,
+              guestAddress: clickedInv.guestAddress,
+              companyName: clickedInv.companyName,
+              guestGstNumber: clickedInv.guestGstNumber || clickedInv.gstNumber,
+              roomNumbers: roomNoList.length > 0 ? roomNoList : [primaryRoom],
+              checkInDate,
+              checkOutDate,
+              nights,
+              bill: roomBillRef,
+              paymentMethod: deriveMethodSummary(roomPays.length > 0 ? roomPays : [{ id: 'f', amount: 0, method: String(clickedInv.paymentMethod || 'Cash'), date: todayIst }]) || String(clickedInv.paymentMethod || 'Cash'),
+              isSeparateInvoice: splitActive ? false : Boolean(clickedInv.isSeparateInvoice),
+              parentInvoiceId: splitActive ? undefined : clickedInv.parentInvoiceId,
+              invoiceScope: ['Only Booking', 'Only Other Services', 'Booking + Other Services'].includes(String(clickedInv.invoiceScope))
+                ? (clickedInv.invoiceScope as any)
+                : 'Booking + Other Services',
+              dateCreated: keepDate,
+              invoiceStatus: 'Finalized',
+              extra: {
+                ...commonExtra,
+                financialYear: roomAlloc.financialYear,
+                invoiceSeries: roomAlloc.series,
+                ...(splitActive ? { isFoodRoomSplitSettled: true, invoiceScope: 'room_only' } : {}),
+              },
+            });
+            if (splitActive) (roomRecRaw as AnyRec).foodCharges = 0;
+            const roomRec = stampEntityVersion(roomRecRaw, null, ctx.nowIso, caller.username || 'Admin');
+            created.push(roomRec);
+            runningExistingInvoices.unshift(roomRec);
+          }
+
+          if (issueFood) {
+            const foodId = `INV-FOOD-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+            const foodLegal = resolveLegalInvoiceSeries({
+              gstEnabled: foodBill.isGstInvoice,
+              isWithoutGst: !foodBill.isGstInvoice,
+              taxableAmount: foodBill.taxableAmount,
+              totalTax: foodBill.totalTax,
+              hotelGstNumber: hotel?.gstNumber,
+              hotelIsGstEnabled: hotel?.isGstEnabled !== false && effectiveFoodRate > 0,
+              isExemptTransaction: foodBill.subtotal <= 0,
+            });
+            const foodAlloc = await deps.allocateInvoiceNumber(deps.db, {
+              hotelId,
+              series: foodLegal.series,
+              settings: numberingSettings,
+              existingInvoices: runningExistingInvoices as any,
+              invoiceId: foodId,
+              bookingId: clickedInv.bookingId || null,
+              suffix: '-F',
+              allocatedBy: caller.username || caller.role || 'Admin',
+              date: allocDate,
+            });
+            const foodRecRaw = buildInvoiceRecord({
+              id: foodId,
+              invoiceNumber: foodAlloc.invoiceNumber,
+              hotelId,
+              bookingId: clickedInv.bookingId,
+              checkInId: clickedInv.checkInId,
+              guestName,
+              guestMobile,
+              guestAddress: clickedInv.guestAddress,
+              companyName: clickedInv.companyName,
+              guestGstNumber: clickedInv.guestGstNumber || clickedInv.gstNumber,
+              roomNumbers: roomNoList.length > 0 ? roomNoList : [primaryRoom],
+              checkInDate,
+              checkOutDate,
+              nights,
+              bill: foodBill,
+              paymentMethod: deriveMethodSummary(foodPays) || String(clickedInv.paymentMethod || 'Cash'),
+              isSeparateInvoice: true,
+              parentInvoiceId: roomId || matchedRoomInv?.id,
+              invoiceScope: 'Only Other Services',
+              dateCreated: keepDate,
+              invoiceStatus: 'Finalized',
+              extra: {
+                ...commonExtra,
+                financialYear: foodAlloc.financialYear,
+                invoiceSeries: foodAlloc.series,
+                isFoodRoomSplitSettled: true,
+                isSeparateInvoice: true,
+                invoiceScope: 'food_only',
+              },
+            });
+            (foodRecRaw as AnyRec).roomCharges = 0;
+            const foodRec = stampEntityVersion(foodRecRaw, null, ctx.nowIso, caller.username || 'Admin');
+            created.push(foodRec);
+          }
+
+          const newPrimaryRef = created[0];
+          await markSupersededInRegistry(supersededInvList, newPrimaryRef);
+
+          stateData.invoices = deduplicateInvoicesByBooking([
+            ...(created as any),
+            ...invoicesList.map((inv) =>
+              supersedeIds.has(String(inv?.id))
+                ? {
+                    ...inv,
+                    isSuperseded: true,
+                    invoiceStatus: 'Superseded',
+                    supersededByInvoiceId: newPrimaryRef.id,
+                    supersededByInvoiceNumber: newPrimaryRef.invoiceNumber,
+                    supersededAt: ctx.nowIso,
+                  }
+                : inv
+            ),
+          ]);
+
+          // Keep matching Booking & Check-In synchronized with the reissued invoice totals & guest details
+          const stayKeySet = new Set(
+            [clickedInv.bookingId, clickedInv.checkInId].filter(Boolean).map(String)
+          );
+          const allActiveStayInvs = (stateData.invoices as AnyRec[]).filter(
+            (i) =>
+              i &&
+              (i.hotelId || 'hotel-1') === hotelId &&
+              isActiveInvoice(i) &&
+              !String(i.id || '').startsWith('FOLIO-') &&
+              (stayKeySet.has(String(i.bookingId || '')) || stayKeySet.has(String(i.checkInId || '')))
+          );
+          const aggGrand = r2(
+            allActiveStayInvs.reduce(
+              (s, inv) => s + r2(inv.totalAmount ?? inv.finalAmount ?? inv.grandTotal ?? 0),
+              0
+            )
+          );
+          const aggPaid = r2(
+            allActiveStayInvs.reduce((s, inv) => s + r2(inv.paidAmount ?? inv.amountPaid ?? 0), 0)
+          );
+          const aggDue = Math.max(0, r2(aggGrand - aggPaid));
+          const aggTax = r2(allActiveStayInvs.reduce((s, inv) => s + r2(inv.taxAmount ?? inv.gst ?? 0), 0));
+
+          const dbBooking = bookingsList.find((b) => b && (b.hotelId || 'hotel-1') === hotelId && stayKeySet.has(String(b.id))) || null;
+          if (dbBooking) {
+            const updBkg = stampEntityVersion(
+              {
+                ...dbBooking,
+                guestName,
+                mobile: guestMobile,
+                checkInDate,
+                checkOutDate,
+                nights,
+                discount: discountAmt,
+                discountAmount: discountAmt,
+                isWithoutGst: !created[0].isWithoutGst ? false : true,
+                gstInvoice: !created[0].isWithoutGst,
+                gstRate: created[0].gstRate,
+                taxAmount: aggTax,
+                gstAmount: aggTax,
+                totalPayable: aggGrand,
+                totalAmount: aggGrand,
+                amountPaid: aggPaid,
+                dueAmount: aggDue,
+                paymentStatus: aggDue <= 0 ? 'Paid' : aggPaid > 0 ? 'Partially Paid' : 'Unpaid',
+              },
+              dbBooking,
+              ctx.nowIso,
+              caller.username || 'Admin'
+            );
+            stateData.bookings = bookingsList.map((b) => (b && b.id === dbBooking.id ? updBkg : b));
+          }
+
+          const dbCheckin =
+            checkinsList.find(
+              (c) =>
+                c &&
+                (c.hotelId || 'hotel-1') === hotelId &&
+                (stayKeySet.has(String(c.id)) || stayKeySet.has(String(c.bookingId || '')))
+            ) || null;
+          if (dbCheckin) {
+            const updCi = stampEntityVersion(
+              {
+                ...dbCheckin,
+                guestName,
+                mobile: guestMobile,
+                checkInDate,
+                checkOutDate,
+                nights,
+                discount: discountAmt,
+                discountAmount: discountAmt,
+                isWithoutGst: created[0].isWithoutGst,
+                gstRate: created[0].gstRate,
+                gstAmount: aggTax,
+                totalAmount: aggGrand,
+                pendingAmount: aggDue,
+              },
+              dbCheckin,
+              ctx.nowIso,
+              caller.username || 'Admin'
+            );
+            stateData.checkins = checkinsList.map((c) => (c && c.id === dbCheckin.id ? updCi : c));
+          }
+
+          const grandAll = splitActive ? r2(roomBill.grandTotal + foodBill.grandTotal) : combinedUnsplitBill.grandTotal;
+          const paidAll = splitActive ? r2(roomBill.receipts + foodBill.receipts) : combinedUnsplitBill.receipts;
+          const dueAll = splitActive ? r2(roomBill.balance + foodBill.balance) : combinedUnsplitBill.balance;
+          const label = !splitActive
+            ? 'Combined Bill'
+            : converting
+            ? 'Split into Room Bill + Food Bill'
+            : tab === 'room'
+            ? 'Room Bill'
+            : tab === 'food'
+            ? 'Food Bill'
+            : 'Room + Food Bills';
+          const summary = `${label} edited for ${guestName} — ${oldNumbers.join(', ')} → ${created
+            .map((c) => c.invoiceNumber)
+            .join(' & ')} (Total ₹${grandAll.toFixed(2)}, Paid ₹${paidAll.toFixed(2)}, Due ₹${dueAll.toFixed(2)}).`;
+
+          const auditEntry = {
+            id: deps.generateAuditId('AUD-REI'),
+            hotelId,
+            timestamp: ctx.nowIso,
+            dateTime: ctx.nowIso,
+            action: 'Invoice Edited & Re-Issued (Authoritative)',
+            performedBy: `${caller.username || caller.role || 'Admin'} (${caller.role || 'Admin'})`,
+            details: summary,
+          };
+          stateData.auditLogs = [auditEntry, ...(Array.isArray(stateData.auditLogs) ? stateData.auditLogs : [])];
+
+          return {
+            result: {
+              status: 200,
+              body: {
+                success: true,
+                stateRevision: ctx.revision,
+                created,
+                supersededIds: Array.from(supersedeIds),
+                summary,
+                invoices: (stateData.invoices as AnyRec[]).filter((i) => i && (i.hotelId || 'hotel-1') === hotelId),
+                bookings: (stateData.bookings as AnyRec[]).filter((b) => b && (b.hotelId || 'hotel-1') === hotelId),
+                checkins: (stateData.checkins as AnyRec[]).filter((c) => c && (c.hotelId || 'hotel-1') === hotelId),
                 auditLogs: (stateData.auditLogs as AnyRec[]).filter((a) => a && (a.hotelId || 'hotel-1') === hotelId),
               },
             },

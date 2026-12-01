@@ -293,9 +293,14 @@ export function buildPosA4InvoiceHtml(
               </div>`
           )
           .join('')
-      : `<div class="pay-row">
+      : totals.amountPaid > 0
+      ? `<div class="pay-row">
            <span>${escHtml(order.paymentMethod || 'Cash')}</span>
-           <span class="mono bold">${fmtInr(totals.amountPaid || totals.grandTotal)}</span>
+           <span class="mono bold">${fmtInr(totals.amountPaid)}</span>
+         </div>`
+      : `<div class="pay-row">
+           <span>${escHtml(order.paymentMethod || 'Pending Settlement')}</span>
+           <span class="mono bold" style="color:#b91c1c;">${fmtInr(0)} (Due: ${fmtInr(totals.balanceDue)})</span>
          </div>`;
 
   const words = amountToIndianWords(totals.grandTotal);
@@ -1522,8 +1527,11 @@ export function buildPosA4InvoicePdfBytes(
         }))
       : [
           {
-            label: order.paymentMethod || 'Cash',
-            amt: fmtInrAscii(totals.amountPaid || totals.grandTotal),
+            label:
+              totals.amountPaid > 0
+                ? order.paymentMethod || 'Cash'
+                : `${order.paymentMethod || 'Payment Pending'} (Unpaid)`,
+            amt: fmtInrAscii(totals.amountPaid),
           },
         ];
   const payBoxH = 24 + payItems.length * 13 + 4;

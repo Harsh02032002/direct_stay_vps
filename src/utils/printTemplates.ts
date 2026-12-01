@@ -380,11 +380,21 @@ export function renderInvoiceHtml(d: InvoicePrintData): string {
             <td style="padding:6px 8px; text-align:right; font-weight:600; color:#666;">Rs. 0.00</td>
           </tr>`);
 
-  // Taxes breakdown label
-  const totalTaxRate = b.taxRows && b.taxRows.length > 0 ? b.taxRows.reduce((acc, r) => acc + Math.abs(Number(r.rate || 0)), 0) : Math.abs(Number(b.headlineGstRate || 0));
-  const taxBreakdownLabel = totalTaxRate > 0
-    ? `CGST ${(totalTaxRate / 2).toFixed(2)}%, SGST ${(totalTaxRate / 2).toFixed(2)}%`
-    : (isTax ? 'CGST 2.50%, SGST 2.50%' : 'Taxes Exempt');
+  // Taxes breakdown label (preserve multi-slab per-rate breakdown instead of summing slabs)
+  const positiveTaxRows = (b.taxRows || []).filter((r) => Math.abs(Number(r?.rate || 0)) > 0);
+  const taxBreakdownLabel =
+    positiveTaxRows.length > 1
+      ? positiveTaxRows
+          .map((r) => {
+            const rt = Math.abs(Number(r.rate || 0));
+            return `${rt}% (CGST ${(rt / 2).toFixed(2)}%, SGST ${(rt / 2).toFixed(2)}%)`;
+          })
+          .join(' + ')
+      : positiveTaxRows.length === 1
+      ? `CGST ${(Math.abs(Number(positiveTaxRows[0].rate)) / 2).toFixed(2)}%, SGST ${(Math.abs(Number(positiveTaxRows[0].rate)) / 2).toFixed(2)}%`
+      : Math.abs(Number(b.headlineGstRate || 0)) > 0
+      ? `CGST ${(Math.abs(Number(b.headlineGstRate)) / 2).toFixed(2)}%, SGST ${(Math.abs(Number(b.headlineGstRate)) / 2).toFixed(2)}%`
+      : (isTax ? 'CGST 2.50%, SGST 2.50%' : 'Taxes Exempt');
 
   const isSupersededInv = Boolean(!isCreditNote && d.isSuperseded);
   const balanceValue = isCreditNote ? 0 : (b.refundDue > 0 ? b.refundDue : b.balance);

@@ -127,6 +127,7 @@ import { showToast } from '../utils/toast';
 import {
   callAuthoritativeBillingApi,
   generateIdempotencyKey,
+  getClientKnownStateRevision,
   hasAuthSessionToken,
   publishAuthoritativeStatePatch,
 } from '../utils/billingApi';
@@ -2836,7 +2837,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
   };
 
   // Option A: Generate Official / Split-Scope Separate / Replacement Invoice without overlapping charges or phantom refunds
-  const handleCreateSeparateInvoiceInHub = (
+  const handleCreateSeparateInvoiceInHub = async (
     targetBkg: BookingRecord,
     scope: InvoiceScope,
     withGst: boolean,
@@ -2846,6 +2847,144 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
     void requestedGstRate;
     const todayStr = new Date().toISOString().slice(0, 10);
     const nowIso = new Date().toISOString();
+
+    if (hasAuthSessionToken()) {
+      try {
+        const authRes = await callAuthoritativeBillingApi(
+          '/api/billing/invoices/reissue',
+          {
+            action: 'scoped_reissue',
+            hotelId: selectedHotelId,
+            bookingId: targetBkg.id,
+            scope,
+            targetWithGst: withGst,
+            confirmedRefundAmount,
+          },
+          {
+            idempotencyKey: generateIdempotencyKey(`scp-${targetBkg.id}`),
+            expectedRevision: getClientKnownStateRevision(),
+          }
+        );
+
+        const srvInv = authRes?.invoice;
+        const supIds = new Set<string>(Array.isArray(authRes?.supersededIds) ? authRes.supersededIds : []);
+        const srvRec: InvoiceRecord | null = srvInv
+          ? {
+              id: srvInv.id,
+              invoiceNumber: srvInv.invoiceNumber,
+              bookingId: srvInv.bookingId || targetBkg.id,
+              bookingNo: srvInv.bookingNo || targetBkg.bookingNo,
+              gstRate: srvInv.gstRate ?? 0,
+              isWithoutGst: Boolean(srvInv.isWithoutGst),
+              isSeparateInvoice: Boolean(srvInv.isSeparateInvoice),
+              isFoodRoomSplitSettled: Boolean(srvInv.isFoodRoomSplitSettled),
+              parentInvoiceId: srvInv.parentInvoiceId,
+              invoiceStatus: 'Finalized',
+              isSuperseded: false,
+              invoiceScope: scope,
+              rawInvoiceScope: srvInv.invoiceScope || scope,
+              customerName: srvInv.guestName || targetBkg.customerName,
+              mobile: srvInv.guestMobile || targetBkg.mobile || '',
+              companyName: srvInv.companyName || targetBkg.companyName,
+              gstNumber: srvInv.guestGstNumber,
+              roomNumbers: Array.isArray(srvInv.roomNumbers) ? srvInv.roomNumbers : targetBkg.roomNumbers,
+              checkInDateTime: srvInv.checkInDate || targetBkg.checkInDate,
+              checkOutDateTime: srvInv.checkOutDate || targetBkg.checkOutDate,
+              bookedOnDateTime: targetBkg.bookedOn || targetBkg.checkInDate,
+              nights: Number(srvInv.nights || 1),
+              roomCharges: Number(srvInv.roomCharges || 0),
+              otherServicesCharges: Number(srvInv.otherCharges || 0),
+              foodCharges: Number(srvInv.foodCharges || 0),
+              waterCharges: Number(srvInv.waterCharges || 0),
+              laundryCharges: Number(srvInv.laundryCharges || 0),
+              serviceCharges: Number(srvInv.serviceCharges || 0),
+              extraBedCharges: Number(srvInv.extraBedCharges || 0),
+              extraPersonCharges: Number(srvInv.extraPersonCharges || 0),
+              earlyCheckInCharges: Number(srvInv.earlyCheckInCharges || 0),
+              lateCheckOutCharges: Number(srvInv.lateCheckOutCharges || 0),
+              fineCharges: Number(srvInv.fineCharges || 0),
+              otherCharges: Number(srvInv.otherCharges || 0),
+              subtotal: Number(srvInv.subtotal || 0),
+              discount: Number(srvInv.discount || 0),
+              taxableAmount: Number(srvInv.taxableAmount || 0),
+              cgst: Number(srvInv.cgst || 0),
+              sgst: Number(srvInv.sgst || 0),
+              totalTax: Number(srvInv.taxAmount ?? srvInv.gst ?? 0),
+              grandTotal: Number(srvInv.totalAmount ?? srvInv.finalAmount ?? 0),
+              amountPaid: Number(srvInv.paidAmount ?? srvInv.amountPaid ?? 0),
+              balanceDue: Number(srvInv.pendingAmount ?? 0),
+              refundDue: 0,
+              paymentStatus: (srvInv.paymentStatus as any) || 'Paid',
+              paymentMethod: (srvInv.paymentMethod as any) || 'UPI',
+              createdAt: srvInv.dateCreated || todayStr,
+              ledgerLines: srvInv.ledgerLines,
+              taxRows: srvInv.taxRows,
+              amountInWords: srvInv.amountInWords,
+              billEngine: 'v2',
+            }
+          : null;
+
+        if (srvRec) {
+          setInvoices((prev) => [
+            srvRec,
+            ...prev.map((inv) =>
+              supIds.has(inv.id)
+                ? {
+                    ...inv,
+                    invoiceStatus: 'Superseded' as const,
+                    isSuperseded: true,
+                    supersededByInvoiceId: srvRec.id,
+                    supersededByInvoiceNumber: srvRec.invoiceNumber,
+                    supersededAt: nowIso,
+                  }
+                : inv
+            ),
+          ]);
+        }
+
+        const matchedSrvBkg = Array.isArray(authRes?.bookings)
+          ? authRes.bookings.find((b: any) => b && b.id === targetBkg.id)
+          : null;
+        const nextModalBkg: BookingRecord = matchedSrvBkg
+          ? {
+              ...targetBkg,
+              gstInvoice: Boolean(matchedSrvBkg.gstInvoice ?? !srvInv?.isWithoutGst),
+              taxRate: Number(matchedSrvBkg.taxRate ?? matchedSrvBkg.gstRate ?? srvInv?.gstRate ?? targetBkg.taxRate),
+              taxAmount: Number(matchedSrvBkg.taxAmount ?? srvInv?.taxAmount ?? targetBkg.taxAmount),
+              totalPayable: Number(matchedSrvBkg.totalPayable ?? matchedSrvBkg.totalAmount ?? targetBkg.totalPayable),
+              amountPaid: Number(matchedSrvBkg.amountPaid ?? targetBkg.amountPaid),
+              dueAmount: Number(matchedSrvBkg.dueAmount ?? targetBkg.dueAmount),
+            }
+          : targetBkg;
+
+        setBookings((prev) => prev.map((b) => (b.id === nextModalBkg.id ? nextModalBkg : b)));
+
+        publishAuthoritativeStatePatch({
+          hotelId: selectedHotelId,
+          stateRevision: authRes.stateRevision,
+          invoices: authRes.invoices,
+          bookings: authRes.bookings,
+          checkins: authRes.checkins,
+          vouchers: authRes.vouchers,
+          auditLogs: authRes.auditLogs,
+        });
+
+        logAudit('Invoice Center', 'Official Invoice Re-Issued', authRes.summary || `Generated ${srvRec?.invoiceNumber}`, 'success');
+        if (srvRec) {
+          setInvoiceModalState({
+            booking: nextModalBkg,
+            scope,
+            invoiceRecord: srvRec,
+          });
+        }
+        return;
+      } catch (err: any) {
+        showToast(err?.message || 'Unable to generate invoice for the selected scope.', 'error');
+        logAudit('Invoice Center', 'Invoice Reissue Rejected', err?.message || `Failed to issue ${scope}`, 'warning');
+        return;
+      }
+    }
+
     const newInvId = `INV-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
     const { invoiceNumber: newInvNumber } = allocateInvoiceNumber(appInvoices, billSettings, new Date(), {
       series: withGst ? 'GST' : 'NON_GST',
@@ -7437,7 +7576,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           posOrders={appPosOrders as any[]}
           onClose={() => setEditInvoiceId(null)}
           onSave={(nextInvoices, summary) => {
-            if (onUpdateInvoices) onUpdateInvoices(nextInvoices as any);
+            if (!hasAuthSessionToken() && onUpdateInvoices) onUpdateInvoices(nextInvoices as any);
             logAudit('Invoice Center', 'Invoice Edited & Re-Issued', summary, 'info');
             setEditInvoiceId(null);
           }}

@@ -12,8 +12,14 @@ export interface HotelTaxSettings {
   invoiceTerms: string;
 }
 
-const STORAGE_KEY = 'pms_hotel_tax_settings_v1';
+const STORAGE_KEY_PREFIX = 'pms_hotel_tax_settings_v1';
+const LEGACY_STORAGE_KEY = 'pms_hotel_tax_settings_v1';
 const EVENT_NAME = 'pms-tax-settings-updated';
+
+const storageKeyForHotel = (hotelId?: string): string => {
+  const cleanId = String(hotelId || '').trim();
+  return cleanId ? `${STORAGE_KEY_PREFIX}:${cleanId}` : LEGACY_STORAGE_KEY;
+};
 
 export const DEFAULT_TAX_SETTINGS: HotelTaxSettings = {
   roomCgst: 2.5,
@@ -28,9 +34,10 @@ export const DEFAULT_TAX_SETTINGS: HotelTaxSettings = {
     '1. Standard Check-out time is 11:00 AM.\n2. Subject to local jurisdiction.\n3. Goods & Services Tax (CGST + SGST) applied as per Government GST Council norms.',
 };
 
-export function getHotelTaxSettings(): HotelTaxSettings {
+export function getHotelTaxSettings(hotelId = 'hotel-1'): HotelTaxSettings {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const scopedRaw = localStorage.getItem(storageKeyForHotel(hotelId));
+    const raw = scopedRaw ?? (hotelId === 'hotel-1' ? localStorage.getItem(LEGACY_STORAGE_KEY) : null);
     if (!raw) return DEFAULT_TAX_SETTINGS;
     const parsed = JSON.parse(raw);
     return {
@@ -51,7 +58,7 @@ export function getHotelTaxSettings(): HotelTaxSettings {
 
 export function saveHotelTaxSettings(next: Partial<HotelTaxSettings>, hotelId = 'hotel-1'): HotelTaxSettings {
   const merged: HotelTaxSettings = {
-    ...getHotelTaxSettings(),
+    ...getHotelTaxSettings(hotelId),
     ...next,
   };
   merged.roomCgst = Math.max(0, Number(merged.roomCgst) || 0);
@@ -60,8 +67,8 @@ export function saveHotelTaxSettings(next: Partial<HotelTaxSettings>, hotelId = 
   merged.fnbSgst = Math.max(0, Number(merged.fnbSgst) || 0);
 
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
-    window.dispatchEvent(new CustomEvent(EVENT_NAME, { detail: merged }));
+    localStorage.setItem(storageKeyForHotel(hotelId), JSON.stringify(merged));
+    window.dispatchEvent(new CustomEvent(EVENT_NAME, { detail: { hotelId, settings: merged } }));
   } catch {
     // ignore storage errors
   }
@@ -91,24 +98,25 @@ export function saveHotelTaxSettings(next: Partial<HotelTaxSettings>, hotelId = 
   return merged;
 }
 
-export function useHotelTaxSettings(): [
+export function useHotelTaxSettings(hotelId = 'hotel-1'): [
   HotelTaxSettings,
   (updates: Partial<HotelTaxSettings>) => void
 ] {
-  const [settings, setSettings] = useState<HotelTaxSettings>(() => getHotelTaxSettings());
+  const [settings, setSettings] = useState<HotelTaxSettings>(() => getHotelTaxSettings(hotelId));
 
   useEffect(() => {
-    const handler = () => setSettings(getHotelTaxSettings());
+    setSettings(getHotelTaxSettings(hotelId));
+    const handler = () => setSettings(getHotelTaxSettings(hotelId));
     window.addEventListener(EVENT_NAME, handler);
     window.addEventListener('storage', handler);
     return () => {
       window.removeEventListener(EVENT_NAME, handler);
       window.removeEventListener('storage', handler);
     };
-  }, []);
+  }, [hotelId]);
 
   const updateSettings = (updates: Partial<HotelTaxSettings>) => {
-    const updated = saveHotelTaxSettings(updates);
+    const updated = saveHotelTaxSettings(updates, hotelId);
     setSettings(updated);
   };
 

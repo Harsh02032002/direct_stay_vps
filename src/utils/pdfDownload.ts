@@ -1065,13 +1065,44 @@ export function invoiceRecordToPrintHtml(
     const foodPayStatus: BillResult['paymentStatus'] =
       foodGrandTotal > 0 && foodBalance <= 0 ? 'Paid' : foodReceipts > 0 ? 'Partially Paid' : 'Unpaid';
 
+    const foodSlabMap = new Map<number, number>();
+    if (foodGstPct > 0) {
+      foodLines.forEach((l) => {
+        const matched =
+          detailedFoodItems.find((d) => d.orderNo === l.orderNo && d.itemName === l.itemName) ||
+          detailedFoodItems.find((d) => d.orderNo === l.orderNo);
+        const lineRate =
+          hasMixedOrderGst && matched
+            ? matched.isWithoutGst === true
+              ? 0
+              : Number(matched.gstRate ?? foodGstPct)
+            : foodGstPct;
+        foodSlabMap.set(lineRate, r2((foodSlabMap.get(lineRate) || 0) + (Number(l.charges) || 0)));
+      });
+    }
+    const foodTaxRows =
+      foodGstPct > 0
+        ? hasMixedOrderGst
+          ? Array.from(foodSlabMap.entries())
+              .filter(([rt, base]) => rt > 0 && base > 0)
+              .map(([rt, base]) => {
+                const slabTax = r2((base * rt) / 100);
+                const slabCgst = r2(slabTax / 2);
+                const slabSgst = r2(slabTax - slabCgst);
+                return { rate: rt, taxable: base, cgst: slabCgst, sgst: slabSgst, tax: slabTax };
+              })
+          : [{ rate: foodGstPct, taxable: foodTaxable, cgst: foodCgst, sgst: foodSgst, tax: foodTax }]
+        : [];
+    const taxableFoodBase =
+      foodTaxRows.length > 0 ? r2(foodTaxRows.reduce((s, r) => s + r.taxable, 0)) : foodGstPct > 0 ? 0 : foodTaxable;
+
     bill = {
       ...bill,
-      isGstInvoice: foodGstPct > 0,
+      isGstInvoice: foodGstPct > 0 && foodTax > 0,
       headlineGstRate: foodGstPct,
       lines: foodLines,
       chargeLines: foodLines,
-      taxableAmount: foodTaxable,
+      taxableAmount: taxableFoodBase,
       subtotal: foodTaxable,
       netSubtotal: foodTaxable,
       discount: 0,
@@ -1086,10 +1117,7 @@ export function invoiceRecordToPrintHtml(
       paymentStatus: foodPayStatus,
       paymentItems: scopedFoodPayItems,
       paymentsByMode: summarizePaymentsByMode(scopedFoodPayItems),
-      taxRows:
-        foodGstPct > 0
-          ? [{ rate: foodGstPct, taxable: foodTaxable, cgst: foodCgst, sgst: foodSgst, tax: foodTax }]
-          : [],
+      taxRows: foodTaxRows,
     };
     docTitle = foodGstPct > 0 ? 'RESTAURANT & FOOD TAX INVOICE' : 'RESTAURANT & FOOD BILL OF SUPPLY';
   } else if (effectiveFilterKind === 'room_only') {

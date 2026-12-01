@@ -27,6 +27,13 @@ import { deduplicateInvoicesByBooking } from '../utils/invoiceConditions';
 import { showToast } from '../utils/toast';
 import { invoiceRecordToPrintHtml } from '../utils/pdfDownload';
 import { openPrintWindow } from '../utils/printDocument';
+import {
+  callAuthoritativeBillingApi,
+  generateIdempotencyKey,
+  getClientKnownStateRevision,
+  hasAuthSessionToken,
+  publishAuthoritativeStatePatch,
+} from '../utils/billingApi';
 import { X, Plus, Trash2, Check, Sparkles, CreditCard, Wallet, Receipt, Printer, UtensilsCrossed, User, Building2 } from 'lucide-react';
 
 interface EditCheckoutModalProps {
@@ -186,6 +193,7 @@ export default function EditCheckoutModal({
   >('Laundry');
   const [newChargeDesc, setNewChargeDesc] = useState<string>('');
   const [newChargeAmt, setNewChargeAmt] = useState<number | ''>('');
+  const [isSaving, setIsSaving] = useState<boolean>(false);
 
   // Hydrate initial payment rows without duplicates
   const [paymentRows, setPaymentRows] = useState<EditablePaymentRow[]>(() => {
@@ -366,7 +374,7 @@ export default function EditCheckoutModal({
     });
 
     return {
-      nights: stayNights(guest.checkInDate, editCheckOutDate),
+      nights: stayNights(editCheckInDate || guest.checkInDate, editCheckOutDate),
       charges: stayBill.folio.charges,
       roomNumbers:
         stayBill.folio.roomNumbers.length > 0 ? stayBill.folio.roomNumbers : [guest.roomNumber],
@@ -390,6 +398,7 @@ export default function EditCheckoutModal({
     posOrders,
     waterBottles,
     rooms,
+    editCheckInDate,
     editCheckOutDate,
     editRoomRate,
     editDiscount,
@@ -405,8 +414,10 @@ export default function EditCheckoutModal({
       return;
     }
     const mappedCat: ExtraCharge['category'] =
-      newChargeCategory === 'Water Bottle' || newChargeCategory === 'Extra Bed'
-        ? 'Other'
+      newChargeCategory === 'Water Bottle'
+        ? 'Water Bottle'
+        : newChargeCategory === 'Extra Bed'
+        ? 'Extra Bed'
         : newChargeCategory;
     const desc =
       newChargeDesc.trim() ||
@@ -429,8 +440,9 @@ export default function EditCheckoutModal({
     showToast(`Added ${desc} (₹${amt.toLocaleString('en-IN')})`, 'success');
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSaving) return;
     const validRows = paymentRows.filter((r) => (Number(r.amount) || 0) > 0);
     const totalPaidNow = r2(validRows.reduce((s, r) => s + (Number(r.amount) || 0), 0));
 
@@ -455,6 +467,63 @@ export default function EditCheckoutModal({
           ? `Advance Payment (${r.method})`
           : `Checkout Settlement (${r.method})`),
     }));
+
+    const targetHotelId = guest.hotelId || hotelSettings?.id || 'hotel-1';
+    if (hasAuthSessionToken()) {
+      setIsSaving(true);
+      try {
+        const authRes = await callAuthoritativeBillingApi(
+          `/api/billing/checkout/${encodeURIComponent(guest.id)}/revise`,
+          {
+            hotelId: targetHotelId,
+            stayId: guest.id,
+            checkinId: guest.id,
+            bookingId: matchedBooking?.id || (guest as any).bookingId || guest.id,
+            guestName: editGuestName.trim() || guest.guestName,
+            mobile: editGuestMobile.trim() || guest.mobile,
+            emailAddress: editGuestEmail.trim(),
+            companyName: editGuestCompanyName.trim(),
+            gstNumber: editGuestGstNumber.trim(),
+            address: editGuestAddress.trim(),
+            idType: editGuestIdType,
+            idNumber: editGuestIdNumber.trim(),
+            numberOfGuests: editGuestNumGuests,
+            checkInDate: editCheckInDate,
+            checkOutDate: editCheckOutDate,
+            roomRate: editRoomRate,
+            gstMode: editGstMode,
+            discount: r2(Math.max(0, Number(editDiscount) || 0)),
+            extraCharges: editExtraCharges,
+            payments: nextPayments,
+          },
+          {
+            idempotencyKey: generateIdempotencyKey(`rev-${guest.id}`),
+            expectedRevision: getClientKnownStateRevision(),
+          }
+        );
+
+        publishAuthoritativeStatePatch({
+          hotelId: targetHotelId,
+          stateRevision: authRes.stateRevision,
+          invoices: authRes.invoices,
+          checkins: authRes.checkins,
+          bookings: authRes.bookings,
+          auditLogs: authRes.auditLogs,
+        });
+
+        const srvInvNo = authRes?.invoice?.invoiceNumber ? ` (Invoice #${authRes.invoice.invoiceNumber})` : '';
+        showToast(
+          `Check-Out settlement saved & locked for ${editGuestName.trim() || guest.guestName} (Room ${guest.roomNumber})${srvInvNo}.`,
+          'success'
+        );
+        onClose();
+        return;
+      } catch (err: any) {
+        showToast(err?.message || 'Failed to save Check-Out revision on server.', 'error');
+        setIsSaving(false);
+        return;
+      }
+    }
 
     const advSum = r2(
       nextPayments
@@ -1264,31 +1333,28 @@ export default function EditCheckoutModal({
                 <button
                   type="button"
                   onClick={() => {
-                    const invToPrint = existingStayInv || {
-                      id: `INV-TEMP-${guest.id}`,
+                    const invToPrint = {
+                      ...(existingStayInv || {}),
+                      id: existingStayInv?.id || `INV-TEMP-${guest.id}`,
                       invoiceNumber: existingStayInv?.invoiceNumber || 'TEMP',
                       bookingId: guest.id,
                       hotelId: guest.hotelId,
                       roomNumber: guest.roomNumber,
-                      guestName: guest.guestName,
-                      checkInDate: guest.checkInDate,
+                      guestName: editGuestName.trim() || guest.guestName,
+                      checkInDate: editCheckInDate || guest.checkInDate,
                       checkOutDate: editCheckOutDate,
+                      nights: liveCalc.nights,
                       isWithoutGst: editGstMode === 'non_gst',
                       gstRate: editGstMode === 'non_gst' ? 0 : liveCalc.gstRate,
+                      discount: r2(Math.max(0, Number(editDiscount) || 0)),
                       subtotal: liveCalc.bill.subtotal,
+                      taxAmount: liveCalc.bill.totalTax,
                       totalAmount: liveCalc.grandTotal,
                       paidAmount: liveCalc.totalPaid,
                       pendingAmount: liveCalc.balanceDue,
+                      taxRows: liveCalc.bill.taxRows,
                       billEngine: 'v2',
-                      ledgerLines: liveCalc.charges.map(c => ({
-                        type: 'charge',
-                        sourceId: c.id,
-                        kind: c.kind,
-                        description: c.description,
-                        charges: c.amount,
-                        dateLabel: c.date,
-                        roomNumber: c.roomNumber,
-                      })),
+                      ledgerLines: liveCalc.bill.lines,
                     };
                     openPrintWindow(invoiceRecordToPrintHtml(invToPrint as any, hotelSettings, guest, matchedBooking, 'food_only'));
                   }}
@@ -1301,31 +1367,28 @@ export default function EditCheckoutModal({
               <button
                 type="button"
                 onClick={() => {
-                  const invToPrint = existingStayInv || {
-                    id: `INV-TEMP-${guest.id}`,
+                  const invToPrint = {
+                    ...(existingStayInv || {}),
+                    id: existingStayInv?.id || `INV-TEMP-${guest.id}`,
                     invoiceNumber: existingStayInv?.invoiceNumber || 'TEMP',
                     bookingId: guest.id,
                     hotelId: guest.hotelId,
                     roomNumber: guest.roomNumber,
-                    guestName: guest.guestName,
-                    checkInDate: guest.checkInDate,
+                    guestName: editGuestName.trim() || guest.guestName,
+                    checkInDate: editCheckInDate || guest.checkInDate,
                     checkOutDate: editCheckOutDate,
+                    nights: liveCalc.nights,
                     isWithoutGst: editGstMode === 'non_gst',
                     gstRate: editGstMode === 'non_gst' ? 0 : liveCalc.gstRate,
+                    discount: r2(Math.max(0, Number(editDiscount) || 0)),
                     subtotal: liveCalc.bill.subtotal,
+                    taxAmount: liveCalc.bill.totalTax,
                     totalAmount: liveCalc.grandTotal,
                     paidAmount: liveCalc.totalPaid,
                     pendingAmount: liveCalc.balanceDue,
+                    taxRows: liveCalc.bill.taxRows,
                     billEngine: 'v2',
-                    ledgerLines: liveCalc.charges.map(c => ({
-                      type: 'charge',
-                      sourceId: c.id,
-                      kind: c.kind,
-                      description: c.description,
-                      charges: c.amount,
-                      dateLabel: c.date,
-                      roomNumber: c.roomNumber,
-                    })),
+                    ledgerLines: liveCalc.bill.lines,
                   };
                   openPrintWindow(invoiceRecordToPrintHtml(invToPrint as any, hotelSettings, guest, matchedBooking, 'room_only'));
                 }}
@@ -1340,15 +1403,17 @@ export default function EditCheckoutModal({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer"
+                disabled={isSaving}
+                className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer disabled:opacity-60"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="px-5 py-2.5 rounded-xl bg-[#F6DE98] hover:bg-[#E8CE84] border-2 border-[#C49A3A] text-[#17120F] text-xs font-extrabold flex items-center gap-1.5 shadow-sm cursor-pointer"
+                disabled={isSaving}
+                className="px-5 py-2.5 rounded-xl bg-[#F6DE98] hover:bg-[#E8CE84] border-2 border-[#C49A3A] text-[#17120F] text-xs font-extrabold flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-60"
               >
-                <Check className="w-4 h-4 text-[#8B691E]" /> Save Edited Check-Out &amp; Sync Report
+                <Check className="w-4 h-4 text-[#8B691E]" /> {isSaving ? 'Saving Revision...' : 'Save Edited Check-Out & Sync Report'}
               </button>
             </div>
           </div>

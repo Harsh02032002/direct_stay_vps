@@ -60,7 +60,9 @@ import {
 import {
   executeAuthoritativeCheckIn,
   executeAuthoritativeCheckoutFinalize,
+  executeAuthoritativeCheckoutRevise,
   executeAuthoritativeDigitalMenuOrder,
+  executeAuthoritativeInvoiceReissue,
   executeAuthoritativePosOrder,
   executeAuthoritativePosSettle,
   executeAuthoritativePublicBooking,
@@ -6026,6 +6028,51 @@ async function startServer() {
       return handleStayOpsHttpError(res, err, "Failed to finalize checkout on server.");
     }
   });
+
+  // Phase 4: Authoritative Post-Checkout Revision Endpoint (fixes Edit Checkout refresh reset)
+  const handleCheckoutReviseRoute = async (req: any, res: any) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const out = await executeAuthoritativeCheckoutRevise(buildStayOpsDeps(db), {
+        hotelId: ctx.effectiveHotelId,
+        stayId: String(req.params?.stayId || req.body?.checkinId || req.body?.bookingId || ""),
+        caller: ctx.caller,
+        payload: req.body || {},
+        idempotencyKey: req.body?.idempotencyKey || (req.headers["x-idempotency-key"] as string | undefined),
+        expectedRevision: req.body?.expectedRevision,
+      });
+      return res.status(out.status).json(out.body);
+    } catch (err: any) {
+      return handleStayOpsHttpError(res, err, "Failed to revise checked-out invoice on server.");
+    }
+  };
+  app.post("/api/billing/checkout/:stayId/revise", handleCheckoutReviseRoute);
+  app.post("/api/billing/checkout/revise", handleCheckoutReviseRoute);
+
+  // Phase 4: Authoritative Invoice Edit / Split / Scoped Reissue Endpoint
+  const handleInvoiceReissueRoute = async (req: any, res: any) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const out = await executeAuthoritativeInvoiceReissue(buildStayOpsDeps(db), {
+        hotelId: ctx.effectiveHotelId,
+        invoiceId: String(req.params?.id || req.body?.invoiceId || ""),
+        stayId: String(req.body?.bookingId || req.body?.stayId || req.body?.checkinId || ""),
+        caller: ctx.caller,
+        payload: req.body || {},
+        idempotencyKey: req.body?.idempotencyKey || (req.headers["x-idempotency-key"] as string | undefined),
+        expectedRevision: req.body?.expectedRevision,
+      });
+      return res.status(out.status).json(out.body);
+    } catch (err: any) {
+      return handleStayOpsHttpError(res, err, "Failed to reissue invoice on server.");
+    }
+  };
+  app.post("/api/billing/invoices/:id/reissue", handleInvoiceReissueRoute);
+  app.post("/api/billing/invoices/reissue", handleInvoiceReissueRoute);
 
   // Phase 3: Authoritative POS Order Upsert & Room Folio Sync
   app.post("/api/pos/orders", async (req, res) => {

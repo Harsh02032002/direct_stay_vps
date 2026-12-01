@@ -13,6 +13,13 @@ import {
   extractDetailedFoodLinesForStay,
   isGenericFoodSummaryLine,
 } from '../../utils/pdfDownload';
+import {
+  callAuthoritativeBillingApi,
+  generateIdempotencyKey,
+  getClientKnownStateRevision,
+  hasAuthSessionToken,
+  publishAuthoritativeStatePatch,
+} from '../../utils/billingApi';
 
 /**
  * Edit Invoice (Admin Hub → Invoices & Billing)
@@ -523,6 +530,7 @@ export default function EditInvoiceModal({
   );
   const [foodPay, setFoodPay] = useState<PayRow[]>(() => (group?.isSplit ? rowsFromInvoice(group.foodInv, today) : []));
   const [error, setError] = useState<string>('');
+  const [isSaving, setIsSaving] = useState<boolean>(false);
 
   if (!clicked || !group) return null;
 
@@ -653,8 +661,95 @@ export default function EditInvoiceModal({
     setter((prev) => prev.filter((r) => r.id !== id));
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
+    if (isSaving) return;
     setError('');
+    if (!guestName.trim()) {
+      setError('Guest name is required.');
+      return;
+    }
+    if (!isIsoDate(checkInDate) || !isIsoDate(checkOutDate)) {
+      setError('Valid Check-In and Check-Out dates are required.');
+      return;
+    }
+    if (checkOutDate < checkInDate) {
+      setError('Check-Out date cannot be before Check-In date.');
+      return;
+    }
+    const converting = !group.isSplit && wantSplit;
+    const issueRoom = splitActive ? effTab !== 'food' || converting : true;
+    const issueFood = splitActive ? effTab !== 'room' || converting : false;
+    if (issueRoom && roomCh.length === 0 && !(splitActive === false && foodCh.length > 0)) {
+      setError('Room Bill needs at least one charge greater than ₹0.');
+      return;
+    }
+    if (issueFood && foodCh.length === 0) {
+      setError('Add at least one food line (amount above ₹0) to issue a Food Bill.');
+      return;
+    }
+
+    if (hasAuthSessionToken()) {
+      setIsSaving(true);
+      try {
+        const targetHotelId = String(clicked.hotelId || appBookings[0]?.hotelId || 'hotel-1');
+        const authRes = await callAuthoritativeBillingApi(
+          `/api/billing/invoices/${encodeURIComponent(clicked.id)}/reissue`,
+          {
+            action: 'edit_reissue',
+            hotelId: targetHotelId,
+            invoiceId: clicked.id,
+            guestName: guestName.trim(),
+            guestMobile: guestMobile.trim(),
+            roomNumbers: roomNoList,
+            checkInDate,
+            checkOutDate,
+            notes,
+            roomCharges: Math.max(0, num(roomCharges)),
+            extraBedCharges: Math.max(0, num(extraBed)),
+            extraPersonCharges: Math.max(0, num(extraPerson)),
+            earlyCheckInCharges: Math.max(0, num(earlyLate)),
+            serviceCharges: Math.max(0, num(services)),
+            fineCharges: Math.max(0, num(fine)),
+            discount: disc,
+            foodLines: foodLines
+              .filter((l) => num(l.amount) > 0)
+              .map((l) => ({
+                id: l.id,
+                description: l.description,
+                amount: num(l.amount),
+                date: l.date,
+              })),
+            gstOn,
+            foodGstOn,
+            splitActive,
+            wantSplit,
+            tab: effTab,
+            roomPayments: roomPay,
+            foodPayments: foodPay,
+          },
+          {
+            idempotencyKey: generateIdempotencyKey(`reissue-${clicked.id}`),
+            expectedRevision: getClientKnownStateRevision(),
+          }
+        );
+
+        publishAuthoritativeStatePatch({
+          hotelId: targetHotelId,
+          stateRevision: authRes.stateRevision,
+          invoices: authRes.invoices,
+          bookings: authRes.bookings,
+          checkins: authRes.checkins,
+          auditLogs: authRes.auditLogs,
+        });
+        onSave(authRes.invoices, authRes.summary);
+        return;
+      } catch (err: any) {
+        setError(err?.message || 'Failed to reissue invoice on server.');
+        setIsSaving(false);
+        return;
+      }
+    }
+
     const res = assembleReissue({
       clicked,
       invoices,
@@ -1025,16 +1120,18 @@ export default function EditInvoiceModal({
           <button
             type="button"
             onClick={onClose}
-            className="px-4 py-2.5 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-xl font-bold text-xs cursor-pointer"
+            disabled={isSaving}
+            className="px-4 py-2.5 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-xl font-bold text-xs cursor-pointer disabled:opacity-60"
           >
             Cancel
           </button>
           <button
             type="button"
+            disabled={isSaving}
             onClick={handleSave}
-            className="px-5 py-2.5 bg-[#15805D] hover:bg-[#11694B] text-white rounded-xl font-extrabold text-xs shadow-md cursor-pointer"
+            className="px-5 py-2.5 bg-[#15805D] hover:bg-[#11694B] text-white rounded-xl font-extrabold text-xs shadow-md cursor-pointer disabled:opacity-60"
           >
-            Save &amp; Re-Issue Invoice
+            {isSaving ? 'Saving & Re-Issuing...' : 'Save & Re-Issue Invoice'}
           </button>
         </div>
       </div>

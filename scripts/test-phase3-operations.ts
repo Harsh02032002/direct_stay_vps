@@ -599,6 +599,15 @@ async function main() {
         ? arr.filter((x) => !createdTestHotels.includes(String(x?.hotelId || x?.id || '')))
         : arr;
 
+    const testInvIds = (Array.isArray(d.invoices) ? d.invoices : [])
+      .filter((x: any) => createdTestHotels.includes(String(x?.hotelId || '')))
+      .map((x: any) => String(x.id))
+      .filter(Boolean);
+    const testBkgIds = (Array.isArray(d.bookings) ? d.bookings : [])
+      .filter((x: any) => createdTestHotels.includes(String(x?.hotelId || '')))
+      .map((x: any) => String(x.id))
+      .filter(Boolean);
+
     const cleanedData = {
       ...d,
       hotels: filterNotTest(d.hotels),
@@ -614,6 +623,8 @@ async function main() {
       auditLogs: Array.isArray(d.auditLogs)
         ? d.auditLogs.filter((a: any) => !createdTestHotels.includes(String(a?.hotelId || '')))
         : d.auditLogs,
+      explicitDeletedInvoiceIds: testInvIds,
+      explicitDeletedBookingIds: testBkgIds,
     };
     await httpJson('/api/db/sync', {
       method: 'POST',

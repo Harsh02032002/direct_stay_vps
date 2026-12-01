@@ -91,6 +91,8 @@ export function kindFromLabel(category?: string, sourceType?: string, serviceTyp
     /\biron(ing)?\b/.test(d)
   ) return 'laundry';
   if (c === 'damage' || sv.includes('damage') || sv.includes('fine') || d.includes('fine')) return 'fine';
+  if (c.includes('extra bed') || sv.includes('extra bed') || d.includes('extra bed')) return 'extra_bed';
+  if (c.includes('extra person') || sv.includes('extra person') || d.includes('extra person')) return 'extra_person';
   if (c.includes('late') || d.includes('late check')) return 'late_checkout';
   if (d.includes('early check')) return 'early_checkin';
   if (st.includes('service') || sv.includes('service') || c === 'other') return 'service';
