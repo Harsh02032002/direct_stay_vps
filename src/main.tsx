@@ -72,7 +72,7 @@ if (rootEl) {
                 gap: '10px',
               },
             },
-            'DirectStay load ho raha hai…'
+            'Loading DirectStay…'
           ),
         },
         React.createElement(App)

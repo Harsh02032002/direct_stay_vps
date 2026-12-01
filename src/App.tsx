@@ -5598,7 +5598,7 @@ export default function App() {
               {isInitialHydrating && (
                 <div className="flex items-center gap-3 rounded-xl border border-[#E8DEC8] bg-white px-4 py-2.5 text-sm text-[#6E5011] shadow-xs">
                   <span className="h-4 w-4 shrink-0 rounded-full border-2 border-[#C49A3A] border-t-transparent animate-spin" />
-                  <span>Hotel data load ho raha hai. Screen ready hai, numbers thodi der mein aa jayenge.</span>
+                  <span>Loading hotel data. The screen is ready and live figures will appear shortly.</span>
                 </div>
               )}
               {renderTabContent()}
