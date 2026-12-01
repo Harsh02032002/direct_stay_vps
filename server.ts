@@ -957,6 +957,20 @@ async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
+  // A reverse proxy that forwards /api onto an app that already mounts /api
+  // produces /api/api/... . Collapse that before routing so the real handlers match.
+  app.use((req, _res, next) => {
+    const collapse = (value: string) => value.replace(/^\/api\/api(?=\/|$)/, "/api");
+    if (typeof req.url === "string" && (req.url.startsWith("/api/api/") || req.url === "/api/api")) {
+      req.url = collapse(req.url);
+    }
+    const original = (req as any).originalUrl;
+    if (typeof original === "string" && (original.startsWith("/api/api/") || original === "/api/api")) {
+      (req as any).originalUrl = collapse(original);
+    }
+    next();
+  });
+
   // Redirect direct VPS IP:3005 browser navigation to canonical HTTPS domain
   app.use((req, res, next) => {
     const rawHost = String(req.headers.host || "").split(":")[0].trim();
@@ -1330,6 +1344,38 @@ async function startServer() {
   }
 
   const revokedSessionTokens = new Set<string>();
+
+  async function hydrateSessionFromMongo(token: string): Promise<boolean> {
+    if (!token || activeSessions.has(token) || revokedSessionTokens.has(token)) {
+      return activeSessions.has(token);
+    }
+    try {
+      const db = await getMongoDatabase();
+      const s = await db.collection("pms_sessions").findOne({ _id: token as any });
+      if (!s) return false;
+      const expiresAt = Number(s.expiresAt || 0);
+      if (!expiresAt || Date.now() > expiresAt) {
+        deleteSessionFromMongo(token).catch(() => {});
+        return false;
+      }
+      const restoredRole = String(s.role || "");
+      const restoredUser = String(s.username || "");
+      activeSessions.set(token, {
+        username: restoredUser,
+        role: restoredRole,
+        rawRole: s.rawRole ? String(s.rawRole) : restoredRole,
+        hotelId: String(s.hotelId || ""),
+        isSuperAdmin: Boolean(
+          s.isSuperAdmin || normalizeRole(restoredRole) === "SuperAdmin"
+        ),
+        issuedAt: Number(s.issuedAt || Date.now()),
+        expiresAt,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   // Strictly verify caller identity via server-side activeSessions (sessions are persisted in MongoDB and restored on server start)
   function resolveCallerIdentity(req: express.Request): {
@@ -2191,11 +2237,17 @@ async function startServer() {
     }
   }
 
-  // Request & Error Monitoring Middleware for /api routes
-  app.use("/api", (req, res, next) => {
+  // Request & Error Monitoring Middleware for /api routes.
+  // Also reload a persisted login if pm2 just restarted and memory is still empty.
+  app.use("/api", async (req, res, next) => {
+    const token = extractSessionToken(req);
+    if (token && !activeSessions.has(token)) {
+      await hydrateSessionFromMongo(token);
+    }
     const start = Date.now();
     res.on("finish", () => {
-      if (req.path === "/notifications/stream") return;
+      const loggedPath = String(req.originalUrl || req.url || req.path || "").split("?")[0];
+      if (loggedPath === "/api/notifications/stream") return;
       const durationMs = Date.now() - start;
       const caller = resolveCallerIdentity(req);
       const status = res.statusCode;
@@ -2208,12 +2260,12 @@ async function startServer() {
       recordSystemLog({
         level,
         method: req.method,
-        path: `/api${req.path}`,
+        path: loggedPath,
         statusCode: status,
         durationMs,
         role: caller.role || "anonymous",
         hotelId: caller.hotelId || "none",
-        message: `${req.method} /api${req.path} -> HTTP ${status} (${durationMs}ms)`,
+        message: `${req.method} ${loggedPath} -> HTTP ${status} (${durationMs}ms)`,
       });
     });
     next();
