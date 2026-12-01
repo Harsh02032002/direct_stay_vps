@@ -2217,22 +2217,13 @@ async function startServer() {
           responseData.auditLogs = responseData.auditLogs.slice(0, 250);
         }
         const slimResponseData = offloadDataUrisToMediaUrls(responseData);
-
-        const payloadStr = JSON.stringify({
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store");
+        return res.json({
           success: true,
           data: slimResponseData,
           updatedAt: doc.updatedAt,
         });
-        const acceptEncoding = String(req.headers["accept-encoding"] || "");
-        if (acceptEncoding.includes("gzip") && payloadStr.length > 1024) {
-          const compressed = zlib.gzipSync(Buffer.from(payloadStr, "utf8"), { level: 6 });
-          res.setHeader("Content-Type", "application/json; charset=utf-8");
-          res.setHeader("Content-Encoding", "gzip");
-          res.setHeader("Vary", "Accept-Encoding");
-          return res.send(compressed);
-        }
-        res.setHeader("Content-Type", "application/json; charset=utf-8");
-        return res.send(payloadStr);
       }
 
       return res.json({

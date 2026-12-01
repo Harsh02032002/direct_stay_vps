@@ -5569,24 +5569,14 @@ export default function App() {
         >
           {publicHotelBookingId !== null ? (
             renderPublicHotelBookingPage(true)
-          ) : isInitialHydrating ? (
-            <div className="max-w-7xl mx-auto py-10 space-y-5 animate-pulse">
-              <div className="h-28 rounded-2xl bg-white border border-luxury-brown-100 shadow-xs p-6 flex items-center justify-between">
-                <div className="space-y-3 w-2/3">
-                  <div className="h-3.5 w-36 bg-luxury-beige-200 rounded" />
-                  <div className="h-6 w-72 bg-luxury-beige-200 rounded" />
-                </div>
-                <div className="h-10 w-36 bg-luxury-gold-200/60 rounded-xl" />
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className="h-28 rounded-2xl bg-white border border-luxury-brown-100 shadow-xs" />
-                <div className="h-28 rounded-2xl bg-white border border-luxury-brown-100 shadow-xs" />
-                <div className="h-28 rounded-2xl bg-white border border-luxury-brown-100 shadow-xs" />
-              </div>
-              <div className="h-64 rounded-2xl bg-white border border-luxury-brown-100 shadow-xs" />
-            </div>
           ) : (
             <div className="max-w-7xl mx-auto space-y-5 sm:space-y-6">
+              {isInitialHydrating && (
+                <div className="flex items-center gap-3 rounded-xl border border-[#E8DEC8] bg-white px-4 py-2.5 text-sm text-[#6E5011] shadow-xs">
+                  <span className="h-4 w-4 shrink-0 rounded-full border-2 border-[#C49A3A] border-t-transparent animate-spin" />
+                  <span>Hotel data load ho raha hai. Screen ready hai, numbers thodi der mein aa jayenge.</span>
+                </div>
+              )}
               {renderTabContent()}
             </div>
           )}
