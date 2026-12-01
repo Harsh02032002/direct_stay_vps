@@ -6,7 +6,7 @@ import {
   getValidHybridSplits,
   formatHybridLabel,
 } from './HybridSplitPaymentBox';
-import { Booking, GuestCheckIn, Room, Staff, Invoice, HotelSettings, PaymentRecord, ExtraCharge, RoomUpgradeRecord, RoomStatus, DeletedItemRecord } from '../types';
+import { Booking, GuestCheckIn, Room, Staff, Invoice, HotelSettings, PaymentRecord, ExtraCharge, RoomUpgradeRecord, RoomStatus, DeletedItemRecord, PosOrder, WaterBottleRecord } from '../types';
 import { 
   FileText, UserCheck, UserX, User, Printer, Phone, Calendar, 
   ArrowRight, Eye, Sparkles, X, Search, Filter, Pencil, 
@@ -20,6 +20,15 @@ import { getLocalTodayDateStr, resolveActualCheckOutDate } from '../pms-integrat
 import { evaluateAndBuildInvoice, normalizeInvoiceConditions, deduplicateInvoicesByBooking } from '../utils/invoiceConditions';
 import { buildGuestGrcHtml, invoiceRecordToPrintHtml } from '../utils/pdfDownload';
 import { openPrintWindow } from '../utils/printDocument';
+import { calculateBill, normalizeBillSettings, r2 } from '../utils/billCalculator';
+import { buildStayBill, isActiveInvoice } from '../utils/stayBilling';
+import { getTodayIst } from '../utils/reportingDates';
+import {
+  callAuthoritativeBillingApi,
+  generateIdempotencyKey,
+  hasAuthSessionToken,
+  publishAuthoritativeStatePatch,
+} from '../utils/billingApi';
 import InvoiceConditionsModal from './InvoiceConditionsModal';
 import CalendarBookingView from './CalendarBookingView';
 
@@ -46,6 +55,8 @@ interface TodayBookingsViewProps {
   checkins: GuestCheckIn[];
   staff: Staff[];
   invoices?: Invoice[];
+  posOrders?: PosOrder[];
+  waterBottles?: WaterBottleRecord[];
   hotelSettings?: HotelSettings;
   onUpdateHotelSettings?: (settings: HotelSettings) => void;
   onCheckIn: (booking: Booking) => void;
@@ -64,6 +75,8 @@ export default function TodayBookingsView({
   checkins = [],
   staff = [],
   invoices = [],
+  posOrders = [],
+  waterBottles = [],
   hotelSettings,
   onUpdateHotelSettings,
   onCheckIn,
@@ -481,7 +494,7 @@ export default function TodayBookingsView({
   };
 
   // Perform Express Check-In and convert booking into active stay
-  const handleConfirmExpressCheckIn = () => {
+  const handleConfirmExpressCheckIn = async () => {
     if (!selectedCheckInBooking) return;
     if (!checkInForm.idNumber.trim()) {
       showToast('Government ID Proof Number is required to check in the guest.', 'warning');
@@ -490,29 +503,92 @@ export default function TodayBookingsView({
 
     const booking = selectedCheckInBooking;
     const room = rooms.find(r => r.number === booking.roomNumber);
-    const standardRate = room ? room.rate : 2500;
-    const stayNights = booking.nights;
-    const totalRoomAmount = standardRate * stayNights;
+    const stayNights = Math.max(1, Number(booking.nights) || 1);
+    const bookingSub = Number((booking as any).roomSubtotal ?? booking.bookingAmount ?? 0);
+    const standardRate = bookingSub > 0 ? r2(bookingSub / stayNights) : (room ? room.rate : 2500);
+    const totalRoomAmount = bookingSub > 0 ? r2(bookingSub) : r2(standardRate * stayNights);
 
-    // GST calculation: default to 5% GST for hotel stay
-    const gstPercent = 5;
-    const gstTax = Math.round((totalRoomAmount * gstPercent) / 100);
-    const finalAmount = totalRoomAmount + gstTax;
+    const isNcBkg = Boolean((booking as any).isNc);
+    const baseSettings = normalizeBillSettings(hotelSettings);
+    const resolvedGstRate = isNcBkg || (booking as any).isWithoutGst === true
+      ? 0
+      : booking.gstRate !== undefined && Number.isFinite(Number(booking.gstRate))
+      ? Number(booking.gstRate)
+      : hotelSettings?.isGstEnabled === false
+      ? 0
+      : baseSettings.roomGstRate;
+    const gstEnabled = resolvedGstRate > 0;
+    const inclGst = Boolean((booking as any).roomRateIncludesGst ?? hotelSettings?.roomRateIncludesGst);
+    const calcDiscount = Math.max(0, r2(Number((booking as any).discountAmount ?? (booking as any).discount ?? 0)));
+
+    const expressBill = calculateBill({
+      charges: isNcBkg
+        ? []
+        : [
+            {
+              id: `room-${booking.id}`,
+              kind: 'room',
+              description: 'Room Charges',
+              amount: totalRoomAmount,
+              rate: standardRate,
+              nights: stayNights,
+              roomNumber: booking.roomNumber,
+            },
+          ],
+      payments: [],
+      discount: isNcBkg ? 0 : calcDiscount,
+      gstEnabled,
+      settings: {
+        ...baseSettings,
+        roomGstRate: resolvedGstRate,
+        roomRateIncludesGst: inclGst,
+      },
+    });
+    const gstPercent = gstEnabled ? resolvedGstRate : 0;
+    const gstTax = expressBill.totalTax;
+    const finalAmount = expressBill.grandTotal;
 
     const initialPayments: PaymentRecord[] = [];
-    if (booking.advanceAmount > 0) {
+    const existingBkgPays: any[] = Array.isArray((booking as any).paymentHistory)
+      ? (booking as any).paymentHistory
+      : Array.isArray((booking as any).payments)
+      ? (booking as any).payments
+      : [];
+    if (existingBkgPays.length > 0 && !isNcBkg) {
+      existingBkgPays.forEach((p, idx) => {
+        const amt = r2(Number(p?.amount) || 0);
+        if (amt <= 0) return;
+        initialPayments.push({
+          id: p.id || `PAY-${booking.id}-adv-${idx + 1}`,
+          amount: amt,
+          paymentMethod: (p.paymentMethod || p.method || booking.paymentMethod || 'Cash') as any,
+          paymentType: 'Advance Deposit',
+          dateTime: p.dateTime || `${p.date || getTodayIst()}T12:00:00`,
+          notes: p.notes || 'Advance deposit carried forward during check-in',
+        });
+      });
+    } else if (!isNcBkg && Number(booking.advanceAmount) > 0) {
       initialPayments.push({
-        id: `PAY-${Date.now()}-adv`,
-        amount: booking.advanceAmount,
+        id: `PAY-${booking.id}-adv`,
+        amount: r2(booking.advanceAmount),
         paymentMethod: booking.paymentMethod,
         paymentType: 'Advance Deposit',
         dateTime: new Date().toISOString(),
         notes: 'Advance deposit during check-in'
       });
     }
+    const advTotalPaid = r2(initialPayments.reduce((s, p) => s + Number(p.amount || 0), 0));
+    const advCashPaid = r2(
+      initialPayments
+        .filter(p => String(p.paymentMethod || '').toLowerCase() === 'cash')
+        .reduce((s, p) => s + Number(p.amount || 0), 0)
+    );
+    const advOnlinePaid = r2(Math.max(0, advTotalPaid - advCashPaid));
 
     const newCheckIn: GuestCheckIn = {
       id: booking.id,
+      hotelId: booking.hotelId || hotelSettings?.id,
+      bookingId: booking.id,
       guestName: booking.guestName,
       mobile: booking.mobile,
       alternateMobile: booking.alternateMobile || undefined,
@@ -532,31 +608,82 @@ export default function TodayBookingsView({
       extraCharges: [],
       checkInDate: booking.checkInDate,
       checkOutDate: booking.checkOutDate,
+      nights: stayNights,
       numGuests: booking.adults + booking.children,
       roomNumber: booking.roomNumber,
-      roomRate: standardRate,
+      roomRate: isNcBkg ? 0 : standardRate,
+      discount: isNcBkg ? 0 : calcDiscount,
+      discountAmount: isNcBkg ? 0 : calcDiscount,
+      gstRate: gstPercent,
+      gstAmount: gstTax,
+      isWithoutGst: !gstEnabled || isNcBkg,
+      roomRateIncludesGst: inclGst,
+      ...(isNcBkg ? { isNc: true } : {}),
       totalAmount: finalAmount,
-      advanceAmount: booking.advanceAmount,
-      cashAmountPaid: booking.paymentMethod === 'Cash' ? booking.advanceAmount : 0,
-      onlineAmountPaid: booking.paymentMethod !== 'Cash' ? booking.advanceAmount : 0,
-      pendingAmount: Math.max(0, finalAmount - booking.advanceAmount),
+      advanceAmount: advTotalPaid,
+      cashAmountPaid: advCashPaid,
+      onlineAmountPaid: advOnlinePaid,
+      pendingAmount: Math.max(0, r2(finalAmount - advTotalPaid)),
       dateTime: new Date().toISOString(),
       secondaryGuests: [],
-      bookedRooms: [
-        {
-          roomNumber: booking.roomNumber,
-          category: booking.roomType,
-          rate: standardRate,
-          originalRate: standardRate,
-          discountAmountOfRoom: 0,
-          guestsCount: booking.adults + booking.children,
-          extraGuestsCount: 0,
-          extraPersonChargeApplied: 0,
-          totalRoomAmount: finalAmount
-        }
-      ],
+      bookedRooms: Array.isArray((booking as any).bookedRooms) && (booking as any).bookedRooms.length > 0
+        ? (booking as any).bookedRooms
+        : [
+            {
+              roomNumber: booking.roomNumber,
+              category: booking.roomType,
+              rate: isNcBkg ? 0 : standardRate,
+              originalRate: isNcBkg ? 0 : standardRate,
+              discountAmountOfRoom: 0,
+              guestsCount: booking.adults + booking.children,
+              extraGuestsCount: 0,
+              extraPersonChargeApplied: 0,
+              totalRoomAmount: finalAmount
+            }
+          ],
       checkedInBy: 'Reception Desk'
     };
+
+    if (hasAuthSessionToken()) {
+      try {
+        const authRes = await callAuthoritativeBillingApi(
+          '/api/billing/stays/checkin',
+          {
+            hotelId: booking.hotelId || hotelSettings?.id,
+            bookingId: booking.id,
+            checkin: newCheckIn,
+            checkInDate: booking.checkInDate,
+            checkOutDate: booking.checkOutDate,
+            roomRate: newCheckIn.roomRate,
+            discountType: 'flat',
+            discountValue: isNcBkg ? 0 : calcDiscount,
+            gstMode: !gstEnabled || isNcBkg ? 'non_gst' : inclGst ? 'including_gst' : 'gst_extra',
+            gstRate: gstPercent,
+          },
+          { idempotencyKey: generateIdempotencyKey(`express-ci-${booking.id}`) }
+        );
+        if (authRes?.rooms && onUpdateRooms) onUpdateRooms(authRes.rooms);
+        if (authRes?.bookings && onUpdateBookings) onUpdateBookings(authRes.bookings);
+        if (authRes?.checkins && onUpdateCheckins) onUpdateCheckins(authRes.checkins);
+        if (authRes?.invoices && onUpdateInvoices) onUpdateInvoices(authRes.invoices);
+        publishAuthoritativeStatePatch({
+          hotelId: booking.hotelId || hotelSettings?.id,
+          stateRevision: authRes.stateRevision,
+          rooms: authRes.rooms,
+          bookings: authRes.bookings,
+          checkins: authRes.checkins,
+          invoices: authRes.invoices,
+          auditLogs: authRes.auditLogs,
+        });
+        setIsCheckInModalOpen(false);
+        setSelectedCheckInBooking(null);
+        showToast(`${booking.guestName} checked in to Room ${booking.roomNumber}!`, 'success');
+        return;
+      } catch (err: any) {
+        showToast(err?.message || 'Check-In failed on server. Please retry.', 'error');
+        return;
+      }
+    }
 
     // Update Room status to Occupied
     if (onUpdateRooms) {
@@ -669,105 +796,83 @@ export default function TodayBookingsView({
     setIsCheckoutModalOpen(true);
   };
 
-  // Settle Checkout Financials live
+  // Settle Checkout Financials live via centralized buildStayBill + IST date helpers
   const getCheckoutFinancialSummary = (cProfile: GuestCheckIn) => {
-    const calcDays = (inDate: string, outDate: string) => {
-      const d1 = new Date(inDate);
-      const d2 = new Date(outDate);
-      const diff = Math.abs(d2.getTime() - d1.getTime());
-      const days = Math.ceil(diff / (1000 * 60 * 60 * 24));
-      return isNaN(days) || days <= 0 ? 1 : days;
+    const matchedBkg =
+      checkoutBooking ||
+      bookings.find(
+        b => b.id === cProfile.id || ((cProfile as any).bookingId && b.id === (cProfile as any).bookingId)
+      ) ||
+      null;
+    const baseSettings = normalizeBillSettings(hotelSettings);
+    const gstEnabled = checkoutGstRate > 0;
+    const inclGst = Boolean(
+      (cProfile as any).roomRateIncludesGst ?? (matchedBkg as any)?.roomRateIncludesGst ?? baseSettings.roomRateIncludesGst
+    );
+    const effectiveSettings = {
+      ...baseSettings,
+      roomGstRate: gstEnabled ? checkoutGstRate : 0,
+      foodGstRate: gstEnabled ? checkoutGstRate : 0,
+      roomRateIncludesGst: inclGst,
     };
 
-    const sysNow = new Date();
-    const sysTodayStr = sysNow.getFullYear() + '-' + String(sysNow.getMonth() + 1).padStart(2, '0') + '-' + String(sysNow.getDate()).padStart(2, '0');
-    const sysHour = sysNow.getHours();
+    const sysTodayStr = getTodayIst();
+    const { effectiveCheckOutDate } = resolveActualCheckOutDate({
+      checkInDate: cProfile.checkInDate || matchedBkg?.checkInDate,
+      plannedCheckOutDate: cProfile.checkOutDate || matchedBkg?.checkOutDate,
+      isOpenStay: (cProfile as any).isOpenStay || (matchedBkg as any)?.isOpenStay,
+      actualDateStr: sysTodayStr,
+    });
 
-    let targetOutDate = cProfile.checkOutDate || sysTodayStr;
-    if (sysTodayStr > targetOutDate) {
-      targetOutDate = sysTodayStr;
-    }
+    const { folio, bill } = buildStayBill({
+      booking: matchedBkg
+        ? { ...matchedBkg, checkOutDate: effectiveCheckOutDate }
+        : null,
+      checkin: { ...cProfile, checkOutDate: effectiveCheckOutDate },
+      posOrders,
+      waterBottles,
+      rooms,
+      settings: effectiveSettings,
+      gstEnabledOverride: gstEnabled,
+    });
 
-    let nights = calcDays(cProfile.checkInDate, targetOutDate);
-    let isLateCheckout = false;
-
-    // Late checkout past 12:00 PM adds a night
-    if (sysTodayStr >= targetOutDate && sysHour >= 12) {
-      nights += 1;
-      isLateCheckout = true;
-    }
-
-    if (isNaN(nights) || nights <= 0) {
-      nights = 1;
-    }
-
-    let bookingPrice = cProfile.roomRate * nights;
-    if (cProfile.isGroupCheckIn && cProfile.bookedRooms && cProfile.bookedRooms.length > 0) {
-      bookingPrice = cProfile.bookedRooms.reduce((sum, r) => sum + (r.rate * nights), 0);
-    }
-
-    let extraBedTotal = 0;
-    if (cProfile.isGroupCheckIn && cProfile.bookedRooms && cProfile.bookedRooms.length > 0) {
-      cProfile.bookedRooms.forEach(br => {
-        if (br.hasExtraBed) {
-          extraBedTotal += (br.extraBedCount || 1) * (br.extraBedRate || 500) * nights;
-        }
-      });
-    } else if (cProfile.hasExtraBed) {
-      extraBedTotal += (cProfile.extraBedCount || 1) * (cProfile.extraBedRate || 500) * nights;
-    }
-
-    const earlyCheckInCharge = Number(cProfile.earlyCheckInCharge || 0);
-    const extraCharges = (cProfile.extraCharges || [])
-      .filter(item => item.category === 'Extra' || item.category === 'Laundry' || item.category === 'Damage' || item.category === 'Late Checkout' || item.category === 'Upgrade')
-      .reduce((sum, item) => sum + item.amount, 0) + extraBedTotal + earlyCheckInCharge;
-    const foodCharges = (cProfile.extraCharges || [])
-      .filter(item => item.category === 'Food')
-      .reduce((sum, item) => sum + item.amount, 0);
-    const waterCharges = (cProfile.extraCharges || [])
-      .filter(item => item.category === 'Water Bottle')
-      .reduce((sum, item) => sum + item.amount, 0);
-    const otherCharges = (cProfile.extraCharges || [])
-      .filter(item => item.category === 'Other')
-      .reduce((sum, item) => sum + item.amount, 0);
-
-    const subtotal = bookingPrice + extraCharges + foodCharges + waterCharges + otherCharges;
-    const gstRate = checkoutGstRate;
-    const gst = gstRate > 0 ? parseFloat(((subtotal * gstRate) / 100).toFixed(2)) : 0;
-    const cgst = parseFloat((gst / 2).toFixed(2));
-    const sgst = parseFloat((gst - cgst).toFixed(2));
-    const grandTotal = parseFloat((subtotal + gst).toFixed(2));
-
-    const advancePaid = cProfile.advanceAmount || 0;
-    const additionalPayment = (cProfile.payments || [])
-      .filter(p => p.paymentType !== 'Advance Deposit')
-      .reduce((sum, p) => sum + p.amount, 0);
-
-    const totalPaid = advancePaid + additionalPayment;
-    const dueAmount = Math.max(0, parseFloat((grandTotal - totalPaid).toFixed(2)));
-    const depositBalance = cProfile.depositBalance || 0;
+    const bookingPrice = bill.legacy.roomCharges;
+    const extraCharges = r2(
+      bill.legacy.extraBedCharges +
+        bill.legacy.extraPersonCharges +
+        bill.legacy.earlyCheckInCharges +
+        bill.legacy.lateCheckOutCharges +
+        bill.legacy.laundryCharges +
+        bill.legacy.serviceCharges +
+        bill.legacy.fineCharges
+    );
+    const foodCharges = bill.legacy.foodCharges;
+    const waterCharges = bill.legacy.waterCharges;
+    const otherCharges = bill.legacy.otherCharges;
+    const advancePaid = r2(cProfile.advanceAmount || 0);
+    const additionalPayment = r2(Math.max(0, bill.receipts - advancePaid));
 
     return {
-      nights,
+      nights: folio.nights,
       bookingPrice,
       roomCharges: bookingPrice,
       extraCharges,
-      extrasTotal: extraCharges + foodCharges + waterCharges + otherCharges,
+      extrasTotal: r2(extraCharges + foodCharges + waterCharges + otherCharges),
       foodCharges,
       waterCharges,
       otherCharges,
-      subtotal,
-      gstRate,
-      cgst,
-      sgst,
-      gst,
-      grandTotal,
+      subtotal: bill.subtotal,
+      gstRate: gstEnabled ? checkoutGstRate : 0,
+      cgst: bill.cgst,
+      sgst: bill.sgst,
+      gst: bill.totalTax,
+      grandTotal: bill.grandTotal,
       advancePaid,
       additionalPayment,
-      totalPaid,
-      dueAmount,
-      depositBalance,
-      isLateCheckout
+      totalPaid: bill.receipts,
+      dueAmount: bill.balance,
+      depositBalance: cProfile.depositBalance || 0,
+      isLateCheckout: bill.legacy.lateCheckOutCharges > 0,
     };
   };
 
@@ -948,7 +1053,7 @@ export default function TodayBookingsView({
   };
 
   // Process stay checkout, updates, and tax invoice generation
-  const handleCompleteUnifiedCheckout = () => {
+  const handleCompleteUnifiedCheckout = async () => {
     if (!checkoutCheckIn || !checkoutBooking) return;
 
     if (checkoutCheckIn.checkedOutDateTime || String(checkoutBooking.status || '').toLowerCase() === 'checkedout') {
@@ -1035,8 +1140,93 @@ export default function TodayBookingsView({
       checkInDate: workingCheckIn.checkInDate || checkoutBooking.checkInDate,
       plannedCheckOutDate: workingCheckIn.checkOutDate || checkoutBooking.checkOutDate,
       isOpenStay: (workingCheckIn as any).isOpenStay || (checkoutBooking as any).isOpenStay,
-      actualDateStr: getLocalTodayDateStr(),
+      actualDateStr: getTodayIst(),
     });
+
+    if (hasAuthSessionToken()) {
+      const existingChargeIds = new Set((checkoutCheckIn.extraCharges || []).map(ec => ec.id));
+      const newExtraCharges = (workingCheckIn.extraCharges || []).filter(ec => !existingChargeIds.has(ec.id));
+      const existingPayIds = new Set((checkoutCheckIn.payments || []).map(p => p.id));
+      const newSettlementPays = finalPayments.filter(p => !existingPayIds.has(p.id));
+      try {
+        const authRes = await callAuthoritativeBillingApi(
+          '/api/billing/checkout/finalize',
+          {
+            hotelId: workingCheckIn.hotelId || checkoutBooking.hotelId || hotelSettings?.id,
+            bookingId: checkoutBooking.id,
+            checkinId: workingCheckIn.id,
+            checkOutDate: resolvedEarlyOutDate,
+            gstMode:
+              checkoutGstRate <= 0
+                ? 'non_gst'
+                : workingCheckIn.roomRateIncludesGst
+                ? 'including_gst'
+                : 'gst_extra',
+            overrideGstRate: checkoutGstRate,
+            additionalCharges: newExtraCharges.map(ec => ({
+              id: ec.id,
+              kind:
+                ec.category === 'Damage'
+                  ? 'fine'
+                  : ec.category === 'Food'
+                  ? 'food'
+                  : ec.category === 'Laundry'
+                  ? 'laundry'
+                  : ec.category === 'Water Bottle'
+                  ? 'water'
+                  : 'other',
+              description: ec.description,
+              amount: ec.amount,
+              roomNumber: workingCheckIn.roomNumber,
+            })),
+            additionalPayments: newSettlementPays.map(p => ({
+              id: p.id,
+              amount: Number(p.amount) || 0,
+              method: p.paymentMethod || 'Cash',
+              date: getTodayIst(),
+              note: p.notes || 'Checkout balance settlement',
+            })),
+          },
+          { idempotencyKey: generateIdempotencyKey(`today-co-${workingCheckIn.id}`) }
+        );
+        if (authRes?.rooms && onUpdateRooms) onUpdateRooms(authRes.rooms);
+        if (authRes?.bookings && onUpdateBookings) onUpdateBookings(authRes.bookings);
+        if (authRes?.checkins && onUpdateCheckins) onUpdateCheckins(authRes.checkins);
+        if (authRes?.invoices && onUpdateInvoices) onUpdateInvoices(authRes.invoices);
+        publishAuthoritativeStatePatch({
+          hotelId: workingCheckIn.hotelId || checkoutBooking.hotelId || hotelSettings?.id,
+          stateRevision: authRes.stateRevision,
+          rooms: authRes.rooms,
+          bookings: authRes.bookings,
+          checkins: authRes.checkins,
+          invoices: authRes.invoices,
+          vouchers: authRes.vouchers,
+          auditLogs: authRes.auditLogs,
+        });
+        const invNum = authRes?.invoice?.invoiceNumber || '';
+        showToast(
+          `Check-Out Complete for ${workingCheckIn.guestName} (Room ${workingCheckIn.roomNumber})! Opening Invoice ${invNum}...`,
+          'success'
+        );
+        setIsCheckoutModalOpen(false);
+        setCheckoutCheckIn(null);
+        setCheckoutBooking(null);
+        onCheckOut({
+          ...checkoutBooking,
+          id: workingCheckIn.id,
+          guestName: workingCheckIn.guestName,
+          mobile: workingCheckIn.mobile,
+          roomNumber: workingCheckIn.roomNumber,
+          isCheckedIn: false,
+          isCompleted: true,
+          status: 'CheckedOut' as any,
+        });
+        return;
+      } catch (err: any) {
+        showToast(err?.message || 'Checkout failed on server. Please retry.', 'error');
+        return;
+      }
+    }
 
     const finalizedCheckIn: GuestCheckIn = {
       ...workingCheckIn,
@@ -1094,9 +1284,11 @@ export default function TodayBookingsView({
     // Always pick up CGST + SGST rate automatically from Hotel Settings
     const existingInv = invoices.find(
       inv =>
-        inv.bookingId === finalizedCheckIn.id ||
-        inv.bookingId === checkoutBooking.id ||
-        (inv.roomNumber === finalizedCheckIn.roomNumber && inv.guestName === finalizedCheckIn.guestName)
+        isActiveInvoice(inv) &&
+        !inv.isSeparateInvoice &&
+        (inv.bookingId === finalizedCheckIn.id ||
+          inv.bookingId === checkoutBooking.id ||
+          (inv.roomNumber === finalizedCheckIn.roomNumber && inv.guestName === finalizedCheckIn.guestName))
     );
     const gstRate = checkoutGstRate;
     const activeConditions = normalizeInvoiceConditions(hotelSettings?.invoiceConditions, {
@@ -1160,7 +1352,7 @@ export default function TodayBookingsView({
       invoiceStatus: 'Finalized',
       paymentStatus: netPending <= 0 ? 'Paid' : summary.totalPaid > 0 ? 'Partially Paid' : 'Unpaid',
       isFinalInvoice: true,
-      dateCreated: new Date().toISOString().split('T')[0],
+      dateCreated: getTodayIst(),
       isPaid: netPending <= 0,
       gstRate
     };
@@ -1627,7 +1819,7 @@ export default function TodayBookingsView({
   const masterBookingsList = bookings.filter(b => {
     if (searchQuery.trim().length > 0) return true;
     if (dateFilterType === 'All') return true;
-    const bDate = b.checkInDate || b.date || '';
+    const bDate = b.checkInDate || (b as any).date || '';
     if (dateFilterType === 'Today') {
       return (
         bDate === liveTodayStr ||

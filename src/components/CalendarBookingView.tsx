@@ -13,10 +13,20 @@ import {
   RoomCategory,
   BookingSource,
   PaymentMethod,
+  PaymentRecord,
 } from '../types';
 import type { BookingRecord, RoomBlockRecord } from '../pms-integrated/types';
 import { showToast } from '../utils/toast';
 import { getTodayIst, parseDdmmyyyyToYmd } from '../utils/reportingDates';
+import { getPmsData } from '../utils/dummyData';
+import { r2 } from '../utils/billCalculator';
+import {
+  callAuthoritativeBillingApi,
+  generateIdempotencyKey,
+  hasAuthSessionToken,
+  publishAuthoritativeStatePatch,
+} from '../utils/billingApi';
+import type { HotelSettings } from '../types';
 import {
   Calendar,
   Layers,
@@ -53,6 +63,7 @@ export interface CalendarBookingViewProps {
   rooms: Room[];
   bookings: Booking[];
   checkins?: GuestCheckIn[];
+  hotelSettings?: HotelSettings;
   roomBlocks?: RoomBlockRecord[];
   hubBookings?: BookingRecord[];
   currentRole?: string;
@@ -199,6 +210,7 @@ export default function CalendarBookingView({
   rooms,
   bookings,
   checkins = [],
+  hotelSettings,
   roomBlocks = [],
   hubBookings = [],
   currentRole = 'Admin',
@@ -812,7 +824,7 @@ export default function CalendarBookingView({
   };
 
   // Create Booking from Stay Overview Modal
-  const handleSaveCalendarBooking = (e: React.FormEvent) => {
+  const handleSaveCalendarBooking = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!guestName.trim() || !guestMobile.trim()) {
       showToast('Guest full name and mobile number are required.', 'warning');
@@ -874,10 +886,18 @@ export default function CalendarBookingView({
 
     const mealExtra =
       mealPlanChoice === 'CP' ? 300 : mealPlanChoice === 'MAP' ? 700 : mealPlanChoice === 'AP' ? 1100 : 0;
-    const grossRoomAmt = (Number(targetRate) + mealExtra) * nights;
-    const netRoomAmt = Math.max(0, grossRoomAmt - Math.max(0, Number(discountAmount) || 0));
-    const gstRateVal = applyGstBooking ? 12 : 0;
-    const gstAmtVal = applyGstBooking ? Number(((netRoomAmt * gstRateVal) / 100).toFixed(2)) : 0;
+    const grossRoomAmt = r2((Number(targetRate) + mealExtra) * nights);
+    const calDiscount = Math.max(0, r2(Number(discountAmount) || 0));
+    const netRoomAmt = Math.max(0, r2(grossRoomAmt - calDiscount));
+    const activeCalHotel =
+      hotelSettings ||
+      (getPmsData()?.hotels || []).find((h: any) => h.id === rooms[0]?.hotelId) ||
+      (getPmsData()?.hotels || [])[0];
+    const configuredCalGst =
+      activeCalHotel?.isGstEnabled === false ? 0 : Number(activeCalHotel?.defaultGstRate ?? 5);
+    const gstRateVal = applyGstBooking ? (configuredCalGst > 0 ? configuredCalGst : 5) : 0;
+    const gstAmtVal = applyGstBooking ? r2((netRoomAmt * gstRateVal) / 100) : 0;
+    const calGrandTotal = r2(netRoomAmt + gstAmtVal);
 
     const existingIds = new Set(unifiedBookings.map((item) => String(item.id || '')));
     let seq = Math.max(1001, bookings.length + 1001);
@@ -889,13 +909,51 @@ export default function CalendarBookingView({
       bookingCustomerType === 'Corporate' && companyName.trim() ? `Company: ${companyName.trim()}` : '',
       bookingCustomerType === 'Corporate' && companyGst.trim() ? `GSTIN: ${companyGst.trim()}` : '',
       sourceBookingId.trim() ? `OTA/Ref ID: ${sourceBookingId.trim()}` : '',
-      discountAmount > 0 ? `Discount: ₹${discountAmount}` : '',
+      calDiscount > 0 ? `Discount: ₹${calDiscount}` : '',
       instantCheckInNow && createDirtyOverride && createDirtyReason.trim()
         ? `[ROOM OVERRIDE by ${loggedInUser}: ${createDirtyReason.trim()}]`
         : '',
     ]
       .filter(Boolean)
       .join(' • ');
+
+    const advAmt = Math.max(0, r2(Number(advancePaid) || 0));
+    const calSplits = isPayHybrid ? getValidHybridSplits(payHybridRows) : [];
+    const calPayments: PaymentRecord[] =
+      calSplits.length > 0
+        ? calSplits.map((sp, idx) => ({
+            id: `cal-pay-${Date.now()}-${idx}`,
+            date: checkInStr,
+            dateTime: `${checkInStr}T12:00:00`,
+            amount: r2(sp.amount),
+            paymentMethod: sp.method as any,
+            paymentType: 'Advance Deposit',
+            referenceNo: sp.reference,
+            notes: `Hybrid split advance payment (${sp.method})`,
+          }))
+        : advAmt > 0
+        ? [
+            {
+              id: `cal-pay-${Date.now()}`,
+              date: checkInStr,
+              dateTime: `${checkInStr}T12:00:00`,
+              amount: advAmt,
+              paymentMethod: payMethod as any,
+              paymentType: 'Advance Deposit',
+              notes: `Advance deposit (${payMethod})`,
+            },
+          ]
+        : [];
+    const calCashPaid = r2(
+      calPayments
+        .filter((p) => String(p.paymentMethod || '').toLowerCase() === 'cash')
+        .reduce((s, p) => s + Number(p.amount || 0), 0)
+    );
+    const calOnlinePaid = r2(
+      calPayments
+        .filter((p) => String(p.paymentMethod || '').toLowerCase() !== 'cash')
+        .reduce((s, p) => s + Number(p.amount || 0), 0)
+    );
 
     const checkNow = Boolean(instantCheckInNow && !isUnallocatedCreate && checkInStr <= todayStr);
     const newBooking: Booking = {
@@ -913,19 +971,26 @@ export default function CalendarBookingView({
       children: 0,
       roomNumber: isUnallocatedCreate ? '' : targetRoomNumber,
       roomType: targetRoomType,
-      advanceAmount: Math.max(0, Number(advancePaid) || 0),
+      advanceAmount: advAmt,
+      roomSubtotal: grossRoomAmt,
       bookingAmount: netRoomAmt,
       gstRate: gstRateVal,
       gstAmount: gstAmtVal,
-      paymentMethod: isPayHybrid ? (formatHybridLabel(payHybridRows) as any) : payMethod,
-      ...((isPayHybrid && getValidHybridSplits(payHybridRows).length > 0)
+      ...({
+        discountAmount: calDiscount,
+        isWithoutGst: gstRateVal <= 0,
+        gstInvoice: gstRateVal > 0,
+      } as any),
+      paymentMethod: calSplits.length > 0 ? (formatHybridLabel(payHybridRows) as any) : payMethod,
+      ...(calPayments.length > 0
         ? {
-            paymentHistory: getValidHybridSplits(payHybridRows).map((sp, idx) => ({
-              id: `cal-pay-${Date.now()}-${idx}`,
-              date: checkInStr,
-              amount: sp.amount,
-              paymentMethod: sp.method,
-              notes: 'Hybrid split advance payment',
+            payments: calPayments,
+            paymentHistory: calPayments.map((p) => ({
+              id: p.id,
+              date: p.date || checkInStr,
+              amount: p.amount,
+              paymentMethod: p.paymentMethod,
+              notes: p.notes,
             })),
           }
         : {}),
@@ -936,39 +1001,96 @@ export default function CalendarBookingView({
       notes: noteParts,
     };
 
-    onUpdateBookings([newBooking, ...bookings]);
-
     if (checkNow && targetRoomNumber) {
+      const effectiveRatePerNight = r2(Number(targetRate) + mealExtra);
+      const newChk: GuestCheckIn = {
+        id: newId,
+        hotelId: rooms[0]?.hotelId,
+        bookingId: newId,
+        guestName: newBooking.guestName,
+        mobile: newBooking.mobile,
+        emailAddress: '',
+        aadhaarNumber: '',
+        nationality: 'Indian',
+        address: newBooking.address,
+        city: '',
+        state: '',
+        roomNumber: targetRoomNumber,
+        roomRate: effectiveRatePerNight,
+        checkInDate: checkInStr,
+        checkOutDate: checkOutStr,
+        nights,
+        numGuests: newBooking.adults,
+        baseAmount: grossRoomAmt,
+        discount: calDiscount,
+        discountAmount: calDiscount,
+        advanceAmount: advAmt,
+        cashAmountPaid: calCashPaid,
+        onlineAmountPaid: calOnlinePaid,
+        payments: calPayments,
+        paymentMethod: newBooking.paymentMethod as any,
+        totalAmount: calGrandTotal,
+        pendingAmount: Math.max(0, r2(calGrandTotal - advAmt)),
+        gstRate: gstRateVal,
+        gstAmount: gstAmtVal,
+        isWithoutGst: gstRateVal <= 0,
+        dateTime: new Date().toISOString(),
+        status: 'Active',
+      };
+
+      if (hasAuthSessionToken()) {
+        try {
+          const authRes = await callAuthoritativeBillingApi(
+            '/api/billing/stays/checkin',
+            {
+              hotelId: rooms[0]?.hotelId,
+              bookingId: newId,
+              booking: newBooking,
+              checkin: newChk,
+              checkInDate: checkInStr,
+              checkOutDate: checkOutStr,
+              roomRate: effectiveRatePerNight,
+              discountType: 'flat',
+              discountValue: calDiscount,
+              gstMode: gstRateVal <= 0 ? 'non_gst' : 'gst_extra',
+              gstRate: gstRateVal,
+              generateCheckinInvoice: false,
+            },
+            { idempotencyKey: generateIdempotencyKey(`cal-ci-${newId}`) }
+          );
+          if (authRes?.bookings) onUpdateBookings(authRes.bookings);
+          if (authRes?.checkins && onUpdateCheckins) onUpdateCheckins(authRes.checkins);
+          if (authRes?.rooms) onUpdateRooms(authRes.rooms);
+          publishAuthoritativeStatePatch({
+            hotelId: rooms[0]?.hotelId,
+            stateRevision: authRes.stateRevision,
+            bookings: authRes.bookings,
+            checkins: authRes.checkins,
+            rooms: authRes.rooms,
+            invoices: authRes.invoices,
+            auditLogs: authRes.auditLogs,
+          });
+          if (createDirtyOverride && createDirtyReason.trim()) {
+            onAddAuditLog?.(
+              'Authorised Room Check-In Override',
+              `${loggedInUser} (${currentRole}) authorised check-in to Dirty/Blocked Room ${targetRoomNumber} for ${newBooking.guestName}. Reason: ${createDirtyReason.trim()}`
+            );
+          }
+          onAddAuditLog?.(
+            'New Calendar Booking + Check-In',
+            `${newBooking.guestName} (${newId}) -> Room ${targetRoomNumber}, ${checkInStr} to ${checkOutStr}.`
+          );
+          showToast(`${newBooking.guestName} checked in on Room ${targetRoomNumber}.`, 'success');
+          setIsBookModalOpen(false);
+          return;
+        } catch (err: any) {
+          showToast(err?.message || 'Check-in failed on server. Please retry.', 'error');
+          return;
+        }
+      }
+
+      onUpdateBookings([newBooking, ...bookings]);
       if (onUpdateCheckins) {
-        const newChk: GuestCheckIn = {
-          id: newId,
-          hotelId: rooms[0]?.hotelId,
-          bookingId: newId,
-          guestName: newBooking.guestName,
-          mobile: newBooking.mobile,
-          emailAddress: '',
-          aadhaarNumber: '',
-          nationality: 'Indian',
-          address: newBooking.address,
-          city: '',
-          state: '',
-          roomNumber: targetRoomNumber,
-          roomRate: Number(targetRate) || 0,
-          checkInDate: checkInStr,
-          checkOutDate: checkOutStr,
-          nights,
-          numGuests: newBooking.adults,
-          baseAmount: netRoomAmt,
-          advanceAmount: newBooking.advanceAmount,
-          cashAmountPaid: payMethod === 'Cash' ? newBooking.advanceAmount : 0,
-          onlineAmountPaid: payMethod !== 'Cash' ? newBooking.advanceAmount : 0,
-          totalAmount: netRoomAmt + gstAmtVal,
-          pendingAmount: Math.max(0, netRoomAmt + gstAmtVal - newBooking.advanceAmount),
-          gstRate: gstRateVal,
-          gstAmount: gstAmtVal,
-          dateTime: new Date().toISOString(),
-          status: 'Active',
-        };
         onUpdateCheckins([newChk, ...checkins]);
       }
       onUpdateRooms(
@@ -984,14 +1106,17 @@ export default function CalendarBookingView({
           `${loggedInUser} (${currentRole}) authorised check-in to Dirty/Blocked Room ${targetRoomNumber} for ${newBooking.guestName}. Reason: ${createDirtyReason.trim()}`
         );
       }
-    } else if (!isUnallocatedCreate && targetRoomNumber && checkInStr <= todayStr && checkOutStr > todayStr) {
-      onUpdateRooms(
-        rooms.map((r) =>
-          r.number === targetRoomNumber && r.status === 'Available'
-            ? { ...r, status: 'Reserved' }
-            : r
-        )
-      );
+    } else {
+      onUpdateBookings([newBooking, ...bookings]);
+      if (!isUnallocatedCreate && targetRoomNumber && checkInStr <= todayStr && checkOutStr > todayStr) {
+        onUpdateRooms(
+          rooms.map((r) =>
+            r.number === targetRoomNumber && r.status === 'Available'
+              ? { ...r, status: 'Reserved' }
+              : r
+          )
+        );
+      }
     }
 
     onAddAuditLog?.(
@@ -1348,7 +1473,7 @@ export default function CalendarBookingView({
   };
 
   // Check-In Action from Stay Overview Modal (with Dirty / Out-of-Order Guard + Authorised Override)
-  const handleCheckInFromModal = (useFullGrcDesk: boolean) => {
+  const handleCheckInFromModal = async (useFullGrcDesk: boolean) => {
     if (!activeBookingModal) return;
     const assignedRooms = extractBookingRooms(activeBookingModal);
     if (assignedRooms.length === 0) {
@@ -1398,57 +1523,152 @@ export default function CalendarBookingView({
       status: 'Checked In' as any,
       isCheckedIn: true,
     };
+
+    const nightsCount = Math.max(1, Number(activeBookingModal.nights) || 1);
+    const bkgSub = Number(activeBookingModal.roomSubtotal ?? activeBookingModal.bookingAmount ?? 0);
+    const resolvedRate =
+      bkgSub > 0
+        ? r2(bkgSub / nightsCount)
+        : rooms.find((r) => r.number === assignedRooms[0])?.rate || 0;
+    const calBkgPays: PaymentRecord[] = Array.isArray((activeBookingModal as any).payments) && (activeBookingModal as any).payments.length > 0
+      ? (activeBookingModal as any).payments
+      : Array.isArray((activeBookingModal as any).paymentHistory) && (activeBookingModal as any).paymentHistory.length > 0
+      ? (activeBookingModal as any).paymentHistory.map((p: any, idx: number) => ({
+          id: p.id || `PAY-${activeBookingModal.id}-adv-${idx + 1}`,
+          amount: r2(Number(p.amount) || 0),
+          paymentMethod: p.paymentMethod || p.method || activeBookingModal.paymentMethod || 'Cash',
+          paymentType: 'Advance Deposit',
+          dateTime: p.dateTime || `${p.date || activeBookingModal.checkInDate || todayStr}T12:00:00`,
+          notes: p.notes || 'Advance deposit',
+        }))
+      : Number(activeBookingModal.advanceAmount) > 0
+      ? [
+          {
+            id: `PAY-${activeBookingModal.id}-adv`,
+            amount: r2(Number(activeBookingModal.advanceAmount)),
+            paymentMethod: (activeBookingModal.paymentMethod || 'Cash') as any,
+            paymentType: 'Advance Deposit',
+            dateTime: `${activeBookingModal.checkInDate || todayStr}T12:00:00`,
+            notes: 'Advance deposit',
+          },
+        ]
+      : [];
+    const calAdvTotal = r2(
+      calBkgPays.length > 0
+        ? calBkgPays.reduce((s, p) => s + Number(p.amount || 0), 0)
+        : Number(activeBookingModal.advanceAmount) || 0
+    );
+    const calCashPaid = r2(
+      calBkgPays
+        .filter((p) => String(p.paymentMethod || '').toLowerCase() === 'cash')
+        .reduce((s, p) => s + Number(p.amount || 0), 0)
+    );
+    const calOnlinePaid = r2(Math.max(0, calAdvTotal - calCashPaid));
+    const totalWithTax =
+      Number((activeBookingModal as any).totalPayable) > 0
+        ? r2(Number((activeBookingModal as any).totalPayable))
+        : r2((Number(activeBookingModal.bookingAmount) || 0) + (Number(activeBookingModal.gstAmount) || 0));
+
+    const existsChk = checkins.some(
+      (c) => c.id === activeBookingModal.id || (c as any).bookingId === activeBookingModal.id
+    );
+    const newChk: GuestCheckIn = {
+      id: activeBookingModal.id,
+      hotelId: activeBookingModal.hotelId || rooms[0]?.hotelId,
+      bookingId: activeBookingModal.id,
+      guestName: activeBookingModal.guestName,
+      mobile: activeBookingModal.mobile,
+      emailAddress: activeBookingModal.email || '',
+      aadhaarNumber: activeBookingModal.aadhaarNumber || '',
+      nationality: 'Indian',
+      address: activeBookingModal.address || '',
+      city: '',
+      state: '',
+      roomNumber: assignedRooms.join(', '),
+      roomRate: resolvedRate,
+      bookedRooms: activeBookingModal.bookedRooms,
+      hasExtraBed: Boolean((activeBookingModal as any).hasExtraBed),
+      extraBedCount: (activeBookingModal as any).extraBedCount,
+      extraBedRate: (activeBookingModal as any).extraBedRate,
+      hasExtraPerson: Boolean((activeBookingModal as any).hasExtraPerson || Number((activeBookingModal as any).extraPersonChargeApplied || 0) > 0),
+      extraPersonChargeApplied: (activeBookingModal as any).extraPersonChargeApplied,
+      discount: Number((activeBookingModal as any).discountAmount ?? (activeBookingModal as any).discount ?? 0) || 0,
+      discountAmount: Number((activeBookingModal as any).discountAmount ?? (activeBookingModal as any).discount ?? 0) || 0,
+      checkInDate: activeBookingModal.checkInDate,
+      checkOutDate: activeBookingModal.checkOutDate,
+      nights: nightsCount,
+      numGuests: (activeBookingModal.adults || 2) + (activeBookingModal.children || 0),
+      baseAmount: Number(activeBookingModal.bookingAmount) || 0,
+      advanceAmount: calAdvTotal,
+      cashAmountPaid: calCashPaid,
+      onlineAmountPaid: calOnlinePaid,
+      payments: calBkgPays,
+      paymentMethod: activeBookingModal.paymentMethod,
+      totalAmount: totalWithTax,
+      pendingAmount: Math.max(0, r2(totalWithTax - calAdvTotal)),
+      gstRate: Number(activeBookingModal.gstRate) || 0,
+      gstAmount: Number(activeBookingModal.gstAmount) || 0,
+      isWithoutGst: Boolean((activeBookingModal as any).isWithoutGst),
+      roomRateIncludesGst: Boolean((activeBookingModal as any).roomRateIncludesGst),
+      ...((activeBookingModal as any).isNc ? { isNc: true } : {}),
+      dateTime: new Date().toISOString(),
+      status: 'Active',
+    };
+
+    if (hasAuthSessionToken()) {
+      try {
+        const authRes = await callAuthoritativeBillingApi(
+          '/api/billing/stays/checkin',
+          {
+            hotelId: activeBookingModal.hotelId || rooms[0]?.hotelId,
+            bookingId: activeBookingModal.id,
+            booking: updatedBkg,
+            checkin: newChk,
+            checkInDate: newChk.checkInDate,
+            checkOutDate: newChk.checkOutDate,
+            roomRate: newChk.roomRate,
+            discountType: 'flat',
+            discountValue: newChk.discountAmount || 0,
+            gstMode:
+              (newChk as any).isNc || newChk.isWithoutGst
+                ? 'non_gst'
+                : newChk.roomRateIncludesGst
+                ? 'including_gst'
+                : 'gst_extra',
+            gstRate: newChk.gstRate,
+            generateCheckinInvoice: false,
+          },
+          { idempotencyKey: generateIdempotencyKey(`cal-modal-ci-${activeBookingModal.id}`) }
+        );
+        if (authRes?.bookings) onUpdateBookings(authRes.bookings);
+        if (authRes?.checkins && onUpdateCheckins) onUpdateCheckins(authRes.checkins);
+        if (authRes?.rooms) onUpdateRooms(authRes.rooms);
+        publishAuthoritativeStatePatch({
+          hotelId: activeBookingModal.hotelId || rooms[0]?.hotelId,
+          stateRevision: authRes.stateRevision,
+          bookings: authRes.bookings,
+          checkins: authRes.checkins,
+          rooms: authRes.rooms,
+          invoices: authRes.invoices,
+          auditLogs: authRes.auditLogs,
+        });
+        onAddAuditLog?.(
+          'Guest Checked In via Stay Overview',
+          `Checked in ${activeBookingModal.guestName} into Room ${assignedRooms.join(', ')}.`
+        );
+        showToast(`Checked in ${activeBookingModal.guestName} to Room ${assignedRooms.join(', ')}!`, 'success');
+        setActiveBookingModal(null);
+        return;
+      } catch (err: any) {
+        showToast(err?.message || 'Check-in failed on server. Please retry.', 'error');
+        return;
+      }
+    }
+
     onUpdateBookings(bookings.map((b) => (b.id === activeBookingModal.id ? updatedBkg : b)));
 
-    if (onUpdateCheckins) {
-      const existsChk = checkins.some(
-        (c) => c.id === activeBookingModal.id || (c as any).bookingId === activeBookingModal.id
-      );
-      if (!existsChk) {
-        const newChk: GuestCheckIn = {
-          id: activeBookingModal.id,
-          hotelId: activeBookingModal.hotelId || rooms[0]?.hotelId,
-          bookingId: activeBookingModal.id,
-          guestName: activeBookingModal.guestName,
-          mobile: activeBookingModal.mobile,
-          emailAddress: activeBookingModal.email || '',
-          aadhaarNumber: activeBookingModal.aadhaarNumber || '',
-          nationality: 'Indian',
-          address: activeBookingModal.address || '',
-          city: '',
-          state: '',
-          roomNumber: assignedRooms.join(', '),
-          roomRate: rooms.find((r) => r.number === assignedRooms[0])?.rate || 0,
-          checkInDate: activeBookingModal.checkInDate,
-          checkOutDate: activeBookingModal.checkOutDate,
-          nights: activeBookingModal.nights || 1,
-          numGuests: activeBookingModal.adults || 2,
-          baseAmount: Number(activeBookingModal.bookingAmount) || 0,
-          advanceAmount: Number(activeBookingModal.advanceAmount) || 0,
-          cashAmountPaid:
-            (activeBookingModal.paymentMethod || 'Cash') === 'Cash'
-              ? Number(activeBookingModal.advanceAmount) || 0
-              : 0,
-          onlineAmountPaid:
-            (activeBookingModal.paymentMethod || 'Cash') !== 'Cash'
-              ? Number(activeBookingModal.advanceAmount) || 0
-              : 0,
-          totalAmount:
-            (Number(activeBookingModal.bookingAmount) || 0) +
-            (Number(activeBookingModal.gstAmount) || 0),
-          pendingAmount: Math.max(
-            0,
-            (Number(activeBookingModal.bookingAmount) || 0) +
-              (Number(activeBookingModal.gstAmount) || 0) -
-              (Number(activeBookingModal.advanceAmount) || 0)
-          ),
-          gstRate: activeBookingModal.gstRate || 0,
-          gstAmount: activeBookingModal.gstAmount || 0,
-          dateTime: new Date().toISOString(),
-          status: 'Active',
-        };
-        onUpdateCheckins([newChk, ...checkins]);
-      }
+    if (onUpdateCheckins && !existsChk) {
+      onUpdateCheckins([newChk, ...checkins]);
     }
 
     onUpdateRooms(

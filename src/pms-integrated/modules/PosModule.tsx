@@ -104,6 +104,7 @@ interface PosModuleProps {
   onDeletePosOrder?: (order: PosOrderRecord) => void;
   onAddMenuItem?: (item: PosMenuItem) => void;
   onUpdateMenuItem?: (item: PosMenuItem) => void;
+  onUpdateAllMenuItems?: (items: PosMenuItem[]) => void;
   onDeleteMenuItem?: (itemId: string) => void;
   inventoryItems?: InventoryItemRecord[];
   hotelSettings?: any;
@@ -354,6 +355,7 @@ export const PosModule: React.FC<PosModuleProps> = ({
   onDeletePosOrder,
   onAddMenuItem,
   onUpdateMenuItem,
+  onUpdateAllMenuItems,
   onDeleteMenuItem,
   inventoryItems = [],
   hotelSettings,
@@ -995,13 +997,10 @@ export const PosModule: React.FC<PosModuleProps> = ({
       ...cart.map((c) => ({ unitPrice: getEffectiveLineUnitPrice(c), qty: c.qty })),
       ...(extraPkg > 0 ? [{ unitPrice: extraPkg, qty: 1 }] : []),
     ],
-    discountEnabled: discountEnabled || itemLevelDiscountSum > 0,
+    itemLevelDiscount: itemLevelDiscountSum,
+    discountEnabled: Boolean(discountEnabled),
     discountType: discountEnabled ? discountType : 'fixed',
-    discountValue: discountEnabled
-      ? discountType === 'percent'
-        ? Number(discountValue) || 0
-        : (Number(discountValue) || 0) + itemLevelDiscountSum
-      : itemLevelDiscountSum,
+    discountValue: discountEnabled ? Number(discountValue) || 0 : 0,
     gstPct: effectiveGstPct,
     settlementEnabled,
     settlementFinal,
@@ -2952,16 +2951,22 @@ export const PosModule: React.FC<PosModuleProps> = ({
       showToast('Enter a non-zero percentage (e.g. 10 for +10% or -5 for -5%).', 'warning');
       return;
     }
-    if (!onUpdateMenuItem) return;
+    if (!onUpdateAllMenuItems && !onUpdateMenuItem) return;
     const targets = menuItems.filter((m) => catalogCatFilter === 'ALL' || m.category === catalogCatFilter);
+    const updatedMap = new Map<string, PosMenuItem>();
     targets.forEach((m) => {
       const nextPrice = Math.max(1, Math.round(m.price * (1 + pct / 100)));
       const nextVars = m.variants?.map((v) => ({
         ...v,
-        price: Math.max(1, Math.round(v.price * (1 + pct / 100))),
+        price: v.price > 0 ? Math.max(1, Math.round(v.price * (1 + pct / 100))) : 0,
       }));
-      onUpdateMenuItem({ ...m, price: nextPrice, variants: nextVars });
+      updatedMap.set(m.id, { ...m, price: nextPrice, variants: nextVars });
     });
+    if (onUpdateAllMenuItems) {
+      onUpdateAllMenuItems(menuItems.map((m) => updatedMap.get(m.id) || m));
+    } else if (onUpdateMenuItem) {
+      updatedMap.forEach((updated) => onUpdateMenuItem(updated));
+    }
     if (onAddAuditLog) {
       onAddAuditLog(
         'POS Bulk Price Update',

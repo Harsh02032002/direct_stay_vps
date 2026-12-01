@@ -17,6 +17,7 @@ import {
   Receipt
 } from 'lucide-react';
 import { showToast } from '../utils/toast';
+import { getTodayIst } from '../utils/reportingDates';
 
 export const FALLBACK_DIGITAL_MENU_ITEMS: PosItem[] = [
   {
@@ -145,6 +146,8 @@ interface DigitalMenuViewProps {
   hotelId: string;
   hotelName?: string;
   hotelPhone?: string;
+  isGstEnabled?: boolean;
+  foodGstRate?: number;
   items: PosItem[];
   rooms: Room[];
   checkins: GuestCheckIn[];
@@ -159,6 +162,8 @@ export default function DigitalMenuView({
   hotelId,
   hotelName = 'Grand Hotel Room Service',
   hotelPhone,
+  isGstEnabled,
+  foodGstRate,
   items = [],
   rooms = [],
   checkins = [],
@@ -171,6 +176,8 @@ export default function DigitalMenuView({
   const [remoteMenuItems, setRemoteMenuItems] = useState<PosItem[]>([]);
   const [remoteRooms, setRemoteRooms] = useState<Room[]>([]);
   const [remoteHotelName, setRemoteHotelName] = useState<string>('');
+  const [remoteGstEnabled, setRemoteGstEnabled] = useState<boolean | undefined>(undefined);
+  const [remoteFoodGstRate, setRemoteFoodGstRate] = useState<number | undefined>(undefined);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
 
@@ -207,6 +214,12 @@ export default function DigitalMenuView({
         }
         if (data.hotelName) {
           setRemoteHotelName(data.hotelName);
+        }
+        if (typeof data.isGstEnabled === 'boolean') {
+          setRemoteGstEnabled(data.isGstEnabled);
+        }
+        if (typeof data.foodGstRate === 'number' && Number.isFinite(data.foodGstRate)) {
+          setRemoteFoodGstRate(data.foodGstRate);
         }
       })
       .catch(() => {});
@@ -285,10 +298,26 @@ export default function DigitalMenuView({
       .filter(Boolean) as { item: PosItem; quantity: number; lineTotal: number }[];
   }, [cart, activeMenuItems]);
 
+  const effectiveGstEnabled =
+    isGstEnabled !== undefined ? isGstEnabled : remoteGstEnabled !== undefined ? remoteGstEnabled : true;
+  const effectiveDefaultFoodRate =
+    !effectiveGstEnabled
+      ? 0
+      : foodGstRate !== undefined && Number.isFinite(Number(foodGstRate))
+      ? Math.max(0, Number(foodGstRate))
+      : remoteFoodGstRate !== undefined && Number.isFinite(Number(remoteFoodGstRate))
+      ? Math.max(0, Number(remoteFoodGstRate))
+      : 5;
+
   const totalItemsCount = cartEntries.reduce((s, e) => s + e.quantity, 0);
   const cartSubtotal = cartEntries.reduce((s, e) => s + e.lineTotal, 0);
   const cartTax = parseFloat(
-    cartEntries.reduce((s, e) => s + (e.lineTotal * (e.item.taxRate ?? 5)) / 100, 0).toFixed(2)
+    cartEntries
+      .reduce((s, e) => {
+        const lineRate = !effectiveGstEnabled ? 0 : (e.item.taxRate ?? effectiveDefaultFoodRate);
+        return s + (e.lineTotal * lineRate) / 100;
+      }, 0)
+      .toFixed(2)
   );
   const cartGrandTotal = parseFloat((cartSubtotal + cartTax).toFixed(2));
 
@@ -326,7 +355,7 @@ export default function DigitalMenuView({
     const orderId = `order-qr-${Date.now()}`;
     const orderNumber = `QR-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
     const nowIso = new Date().toISOString();
-    const todayStr = nowIso.split('T')[0];
+    const todayStr = getTodayIst();
     const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
     const orderItems: PosOrderItem[] = cartEntries.map(entry => ({
@@ -334,7 +363,7 @@ export default function DigitalMenuView({
       itemName: entry.item.name,
       itemCode: entry.item.code || 'MENU',
       price: entry.item.price,
-      taxRate: entry.item.taxRate ?? 5,
+      taxRate: !effectiveGstEnabled ? 0 : (entry.item.taxRate ?? effectiveDefaultFoodRate),
       quantity: entry.quantity,
       total: entry.lineTotal
     }));
@@ -372,51 +401,78 @@ export default function DigitalMenuView({
     };
 
     try {
-      // 1. Send to backend public QR Order endpoint so KDS & Admin receive it immediately
-      await fetch('/api/public/digital-menu/order', {
+      // 1. Send to backend public QR Order endpoint (backend recomputes item prices & GST from DB)
+      let authoritativeOrder: PosOrder = newOrder;
+      let authoritativeCheckin: GuestCheckIn | null = null;
+      const resp = await fetch('/api/public/digital-menu/order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           hotelId: hotelId || 'hotel-1',
+          idempotencyKey: orderId,
           order: newOrder
         })
-      }).catch(() => {});
+      });
+      const resData = await resp.json().catch(() => null);
+      if (!resp.ok || resData?.success === false) {
+        showToast(resData?.error || 'Could not place order on server. Please try again.', 'error');
+        return;
+      }
+      if (resData?.order) {
+        authoritativeOrder = resData.order as PosOrder;
+      }
+      if (resData?.checkin) {
+        authoritativeCheckin = resData.checkin as GuestCheckIn;
+      }
 
-      // 2. Also update local state if in same browser session
+      // 2. Sync authoritative state back into parent session if mounted inside app
       if (onUpdateOrders) {
-        onUpdateOrders([newOrder, ...orders]);
+        const filteredOrders = orders.filter(o => o.id !== authoritativeOrder.id);
+        onUpdateOrders([authoritativeOrder, ...filteredOrders]);
       }
 
-      if (activeStay && onUpdateCheckins) {
-        const folioChargeId = `EC-POS-${orderId}`;
-        const itemsSummary = orderItems.map(i => `${i.itemName} x${i.quantity}`).join(', ');
-        const newCharge: ExtraCharge = {
-          id: folioChargeId,
-          category: 'Food',
-          sourceType: 'pos_order',
-          sourceId: orderId,
-          amount: cartGrandTotal,
-          date: todayStr,
-          description: `QR Menu Order #${orderNumber} (${itemsSummary})`,
-          dateTime: nowIso,
-          addedBy: 'Digital QR Menu'
-        };
-        const updatedCheckins = checkins.map(c => {
-          if (c.id !== activeStay.id) return c;
-          const prevCharges = Array.isArray(c.extraCharges) ? c.extraCharges : [];
-          return {
-            ...c,
-            extraCharges: [...prevCharges, newCharge],
-            pendingAmount: Math.max(0, Number(c.pendingAmount || 0) + cartGrandTotal)
+      if (onUpdateCheckins && (authoritativeCheckin || activeStay)) {
+        if (authoritativeCheckin) {
+          onUpdateCheckins(
+            checkins.map(c => (c.id === authoritativeCheckin!.id ? authoritativeCheckin! : c))
+          );
+        } else if (activeStay) {
+          const ordTotal = Number(authoritativeOrder.grandTotal || cartGrandTotal);
+          const folioChargeId = authoritativeOrder.folioChargeId || `EC-POS-${orderId}`;
+          const itemsSummary = (authoritativeOrder.items || orderItems)
+            .map(i => `${i.itemName} x${i.quantity}`)
+            .join(', ');
+          const newCharge: ExtraCharge = {
+            id: folioChargeId,
+            category: 'Food',
+            sourceType: 'pos_order',
+            sourceId: authoritativeOrder.id,
+            amount: ordTotal,
+            date: todayStr,
+            description: `QR Menu Order #${authoritativeOrder.orderNumber} (${itemsSummary})`,
+            dateTime: nowIso,
+            addedBy: 'Digital QR Menu'
           };
-        });
-        onUpdateCheckins(updatedCheckins);
+          const updatedCheckins = checkins.map(c => {
+            if (c.id !== activeStay.id) return c;
+            const prevCharges = Array.isArray(c.extraCharges) ? c.extraCharges : [];
+            if (prevCharges.some(ec => ec && ec.id === folioChargeId)) return c;
+            return {
+              ...c,
+              extraCharges: [...prevCharges, newCharge],
+              pendingAmount: Math.max(0, Number(c.pendingAmount || 0) + ordTotal)
+            };
+          });
+          onUpdateCheckins(updatedCheckins);
+        }
       }
 
-      setConfirmedOrder(newOrder);
+      setConfirmedOrder(authoritativeOrder);
       setCart({});
       setIsCheckoutOpen(false);
-      showToast(`Order #${orderNumber} placed for Room ${cleanRoom}!`, 'success');
+      showToast(`Order #${authoritativeOrder.orderNumber} placed for Room ${cleanRoom}!`, 'success');
+    } catch {
+      showToast('Network error placing order. Please try again.', 'error');
     } finally {
       setIsSubmitting(false);
     }

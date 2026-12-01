@@ -1,4 +1,5 @@
 import { HotelSettings } from '../types';
+import { r2 } from './billCalculator';
 
 export const getCurrentTimeStr = (): string => {
   const d = new Date();
@@ -65,9 +66,9 @@ export const calculateEarlyCheckIn = (
     let chargeAmount = 0;
     if (pricingType === 'hourly') {
       const hourlyRate = Math.max(0, Number(hotelSettings?.earlyCheckInHourlyRate) || 0);
-      chargeAmount = earlyHours * hourlyRate;
+      chargeAmount = r2(earlyHours * hourlyRate);
     } else {
-      chargeAmount = Math.max(0, Number(hotelSettings?.earlyCheckInFixedRate) || 0);
+      chargeAmount = r2(Math.max(0, Number(hotelSettings?.earlyCheckInFixedRate) || 0));
     }
 
     return {

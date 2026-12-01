@@ -1,0 +1,175 @@
+/**
+ * Client bridge for authoritative backend billing commands & state patches.
+ * Avoids redundant partial /api/db/sync overwrites after durable backend commits.
+ */
+import { savePmsData } from './dummyData';
+
+export interface AuthoritativeStatePatchEvent {
+  hotelId?: string;
+  stateRevision?: number;
+  bookings?: any[];
+  checkins?: any[];
+  invoices?: any[];
+  rooms?: any[];
+  posOrders?: any[];
+  vouchers?: any[];
+  waterBottles?: any[];
+  auditLogs?: any[];
+  notifications?: any[];
+  expenses?: any[];
+  pettyCash?: any[];
+  inventoryProducts?: any[];
+  inventoryStockMovements?: any[];
+}
+
+export const AUTHORITATIVE_STATE_PATCH_EVENT = 'pms-authoritative-state-patch';
+
+let clientKnownStateRevision = 0;
+
+export function getClientKnownStateRevision(): number {
+  return clientKnownStateRevision;
+}
+
+export function setClientKnownStateRevision(rev?: number | null): void {
+  if (typeof rev === 'number' && Number.isFinite(rev) && rev >= 0) {
+    clientKnownStateRevision = Math.max(clientKnownStateRevision, Math.floor(rev));
+  }
+}
+
+export function resetClientKnownStateRevision(): void {
+  clientKnownStateRevision = 0;
+}
+
+export function generateIdempotencyKey(prefix = 'IDEM'): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function hasAuthSessionToken(): boolean {
+  if (typeof window === 'undefined') return false;
+  return Boolean(
+    window.sessionStorage?.getItem('pms_auth_token') ||
+      window.localStorage?.getItem('pms_auth_token') ||
+      window.sessionStorage?.getItem('pms_session_token')
+  );
+}
+
+function getAuthHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (typeof window !== 'undefined') {
+    const token =
+      window.sessionStorage?.getItem('pms_auth_token') ||
+      window.localStorage?.getItem('pms_auth_token') ||
+      window.sessionStorage?.getItem('pms_session_token');
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+      headers['x-session-token'] = token;
+    }
+  }
+  return headers;
+}
+
+export class AuthoritativeApiError extends Error {
+  readonly status: number;
+  readonly payload: any;
+  constructor(message: string, status: number, payload?: any) {
+    super(message);
+    this.name = 'AuthoritativeApiError';
+    this.status = status;
+    this.payload = payload;
+  }
+}
+
+/** Dispatches server-persisted state into pmsMemoryCache (skipping /api/db/sync) & notifies App root. */
+export function publishAuthoritativeStatePatch(patch: AuthoritativeStatePatchEvent): void {
+  if (!patch) return;
+  if (patch.stateRevision !== undefined) {
+    setClientKnownStateRevision(patch.stateRevision);
+  }
+  const cachePatch: Record<string, any> = {};
+  const keys: Array<keyof AuthoritativeStatePatchEvent> = [
+    'bookings',
+    'checkins',
+    'invoices',
+    'rooms',
+    'posOrders',
+    'vouchers',
+    'waterBottles',
+    'auditLogs',
+    'notifications',
+    'expenses',
+    'pettyCash',
+    'inventoryProducts',
+    'inventoryStockMovements',
+  ];
+  keys.forEach((k) => {
+    if (Array.isArray(patch[k])) {
+      cachePatch[k] = patch[k];
+    }
+  });
+  if (Object.keys(cachePatch).length > 0) {
+    savePmsData(cachePatch, true);
+  }
+  if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(AUTHORITATIVE_STATE_PATCH_EVENT, { detail: patch }));
+  }
+}
+
+export function subscribeAuthoritativeStatePatch(
+  handler: (patch: AuthoritativeStatePatchEvent) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const listener = (ev: Event) => {
+    const ce = ev as CustomEvent<AuthoritativeStatePatchEvent>;
+    if (ce?.detail) handler(ce.detail);
+  };
+  window.addEventListener(AUTHORITATIVE_STATE_PATCH_EVENT, listener);
+  return () => window.removeEventListener(AUTHORITATIVE_STATE_PATCH_EVENT, listener);
+}
+
+/** Executes an authoritative backend billing/stay request with auth, idempotency, and durable error checking. */
+export async function callAuthoritativeBillingApi<T = any>(
+  endpoint: string,
+  body: Record<string, any>,
+  opts?: { idempotencyKey?: string; expectedRevision?: number | null }
+): Promise<T> {
+  if (typeof fetch !== 'function') {
+    throw new AuthoritativeApiError('Fetch unavailable in current environment.', 0);
+  }
+  const headers = getAuthHeaders();
+  const payload = {
+    ...body,
+    ...(opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}),
+    ...(opts?.expectedRevision !== undefined && opts.expectedRevision !== null
+      ? { expectedRevision: opts.expectedRevision }
+      : {}),
+  };
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(payload),
+  });
+
+  let data: any = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+
+  if (!res.ok || data?.success === false) {
+    throw new AuthoritativeApiError(
+      data?.error || data?.blockedReason || `Request failed (${res.status})`,
+      res.status,
+      data
+    );
+  }
+  if (data?.stateRevision !== undefined) {
+    setClientKnownStateRevision(Number(data.stateRevision));
+  }
+  return data as T;
+}

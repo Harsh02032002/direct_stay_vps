@@ -4,6 +4,8 @@ export type PosDiscountType = 'percent' | 'fixed';
 
 export interface PosBillInput {
   lines: { unitPrice: number; qty: number }[];
+  /** Item-level fixed discounts summed across cart lines (preserved even when % order discount is enabled). */
+  itemLevelDiscount?: number;
   discountEnabled: boolean;
   discountType: PosDiscountType;
   discountValue: number;
@@ -36,12 +38,14 @@ export interface PosBillResult {
 
 export function computePosBill(input: PosBillInput): PosBillResult {
   const subtotal = r2(input.lines.reduce((s, l) => s + (Number(l.unitPrice) || 0) * (Number(l.qty) || 0), 0));
-  const rawDisc = input.discountEnabled
+  const itemDisc = r2(Math.min(subtotal, Math.max(0, Number(input.itemLevelDiscount) || 0)));
+  const netAfterItemDisc = r2(Math.max(0, subtotal - itemDisc));
+  const rawOrderDisc = input.discountEnabled
     ? input.discountType === 'percent'
-      ? r2((subtotal * Math.min(100, Math.max(0, Number(input.discountValue) || 0))) / 100)
+      ? r2((netAfterItemDisc * Math.min(100, Math.max(0, Number(input.discountValue) || 0))) / 100)
       : Math.max(0, Number(input.discountValue) || 0)
     : 0;
-  const discountEntered = r2(Math.min(subtotal, rawDisc));
+  const discountEntered = r2(Math.min(subtotal, itemDisc + rawOrderDisc));
   const gst = Math.max(0, Number(input.gstPct) || 0);
   const taxableBefore = r2(Math.max(0, subtotal - discountEntered));
   const taxBefore = r2((taxableBefore * gst) / 100);

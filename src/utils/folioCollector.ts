@@ -75,7 +75,7 @@ const splitRooms = (v: unknown): string[] =>
     .map((s) => s.trim())
     .filter(Boolean);
 
-function kindFromLabel(category?: string, sourceType?: string, serviceType?: string, desc?: string): BillChargeKind {
+export function kindFromLabel(category?: string, sourceType?: string, serviceType?: string, desc?: string): BillChargeKind {
   const c = String(category || '').toLowerCase();
   const st = String(sourceType || '').toLowerCase();
   const sv = String(serviceType || '').toLowerCase();
@@ -160,7 +160,9 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
     let groupRoomLevelExtraBedSum = 0;
     let groupRoomLevelExtraPaxSum = 0;
     c.bookedRooms.forEach((br: AnyRec, i: number) => {
-      const rate = n(br.rate) || roomRateOf(String(br.roomNumber));
+      const hasExplicitRate =
+        br?.rate !== undefined && br?.rate !== null && br?.rate !== '' && Number.isFinite(Number(br.rate));
+      const rate = hasExplicitRate ? Math.max(0, n(br.rate)) : roomRateOf(String(br.roomNumber));
       push({ id: `room-${br.roomNumber || i}`, kind: 'room', description: 'Room Charges', amount: rate * nights, rate, nights, roomNumber: String(br.roomNumber || primaryRoom), sourceKey: `room:${br.roomNumber || i}` });
       if (br.hasExtraBed) {
         const cnt = Math.max(1, n(br.extraBedCount) || 1);
@@ -196,8 +198,16 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
         : 'Extra Person Charges';
       push({ id: `xpax-${c.id}`, kind: 'extra_person', description: desc, amount: n(c.extraPersonChargeApplied), roomNumber: primaryRoom, sourceKey: `xpax:${c.id}` });
     }
-  } else if (c && n(c.roomRate) > 0) {
-    const rate = n(c.roomRate);
+  } else if (
+    c &&
+    (n(c.roomRate) > 0 ||
+      (c.roomRate !== undefined &&
+        c.roomRate !== null &&
+        c.roomRate !== '' &&
+        Number(c.roomRate) === 0 &&
+        (!b || n(b.roomSubtotal ?? b.bookingAmount) <= 0)))
+  ) {
+    const rate = Math.max(0, n(c.roomRate));
     push({ id: `room-${primaryRoom}`, kind: 'room', description: 'Room Charges', amount: rate * nights, rate, nights, roomNumber: primaryRoom, sourceKey: `room:${primaryRoom}` });
   } else if (reqs.length > 0) {
     let base = 0;
@@ -235,7 +245,9 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
   } else if (b && Array.isArray(b.bookedRooms) && b.bookedRooms.length > 0) {
     let brExtraBedEmitted = 0;
     b.bookedRooms.forEach((br: AnyRec, i: number) => {
-      const rate = n(br.rate) || roomRateOf(String(br.roomNumber));
+      const hasExplicitRate =
+        br?.rate !== undefined && br?.rate !== null && br?.rate !== '' && Number.isFinite(Number(br.rate));
+      const rate = hasExplicitRate ? Math.max(0, n(br.rate)) : roomRateOf(String(br.roomNumber));
       push({ id: `room-${br.roomNumber || i}`, kind: 'room', description: 'Room Charges', amount: rate * nights, rate, nights, roomNumber: String(br.roomNumber || primaryRoom), sourceKey: `room:${br.roomNumber || i}` });
       if (br.hasExtraBed) {
         const cnt = Math.max(1, n(br.extraBedCount) || 1);
@@ -260,7 +272,12 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
       push({ id: `xpax-${b.id}`, kind: 'extra_person', description: epCnt > 0 && epRate > 0 ? `Extra Person (${epCnt} × ₹${epRate} × ${epNights}N)` : 'Extra Person Charges', amount: epAmt, roomNumber: primaryRoom, sourceKey: `xpax:${b.id}` });
     }
   } else if (b) {
-    const total = n(b.roomSubtotal ?? b.bookingAmount) || roomRateOf(primaryRoom) * nights;
+    const hasExplicitBookingTotal =
+      (b.roomSubtotal !== undefined && b.roomSubtotal !== null && b.roomSubtotal !== '' && Number.isFinite(Number(b.roomSubtotal))) ||
+      (b.bookingAmount !== undefined && b.bookingAmount !== null && b.bookingAmount !== '' && Number.isFinite(Number(b.bookingAmount)));
+    const total = hasExplicitBookingTotal
+      ? Math.max(0, n(b.roomSubtotal ?? b.bookingAmount))
+      : roomRateOf(primaryRoom) * nights;
     push({ id: `room-${primaryRoom}`, kind: 'room', description: 'Room Charges', amount: total, rate: r2(total / nights), nights, roomNumber: primaryRoom, sourceKey: `room:${primaryRoom}` });
   }
 
@@ -317,6 +334,13 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
   const early = isNcStayRec ? 0 : n(c?.earlyCheckInCharge ?? b?.earlyCheckInCharge);
   if (early > 0) {
     push({ id: `early-${c?.id || b?.id}`, kind: 'early_checkin', description: 'Early Check-In Charges', amount: early, roomNumber: primaryRoom, sourceKey: `early:${c?.id || b?.id}` });
+  }
+  const hasExplicitLateLine =
+    (Array.isArray(c?.extraCharges) && c!.extraCharges.some((ec: AnyRec) => kindFromLabel(ec?.category, ec?.sourceType, undefined, ec?.description) === 'late_checkout')) ||
+    (Array.isArray(b?.otherServices) && b!.otherServices.some((sv: AnyRec) => kindFromLabel(undefined, undefined, sv?.serviceType, sv?.description) === 'late_checkout'));
+  const late = isNcStayRec || hasExplicitLateLine ? 0 : n((c as AnyRec)?.lateCheckOutCharge ?? (b as AnyRec)?.lateCheckOutCharge);
+  if (late > 0) {
+    push({ id: `late-${c?.id || b?.id}`, kind: 'late_checkout', description: 'Late Check-Out Charges', amount: late, roomNumber: primaryRoom, sourceKey: `late:${c?.id || b?.id}` });
   }
 
   // ---------------------------------------------------------------- 2. FOLIO ITEMS
@@ -454,7 +478,7 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
     if (wb.recordType === 'service_allocation') {
       if (wb.isChargeable === false) return;
       const amt = n(wb.chargeAmount ?? wb.configuredAmount);
-      push({ id: String(wb.id), kind: 'service', description: String(wb.serviceName || 'Extra Service'), amount: amt, date: String(wb.date || '').slice(0, 10), roomNumber: String(wb.roomNumber || primaryRoom), sourceKey: `id:${wb.id}` });
+      push({ id: String(wb.id), kind: 'service', description: String(wb.serviceName || 'Extra Service'), amount: amt, date: String(wb.date || '').slice(0, 10), roomNumber: String(wb.roomNumber || primaryRoom), sourceKey: `service:${wb.id}` });
       return;
     }
     const qty = n(wb.quantity) || n(wb.extraChargeableCount);
@@ -512,11 +536,15 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
           : undefined
         : undefined;
     const ecEffectiveRate = ecExplicitRate ?? s.foodGstRate;
-    // POS folio lines carry GST-inclusive grand total unless explicitly marked GST-exempt
+    // POS folio lines carry GST-inclusive grand total unless explicitly pre-tax or marked GST-exempt
     const amount =
       kind === 'food' && !ecNoGst && ecEffectiveRate > 0
-        ? ec.taxAmount !== undefined && n(ec.taxAmount) >= 0
+        ? ec.preTaxAmount !== undefined
+          ? r2(Math.max(0, n(ec.preTaxAmount)))
+          : n(ec.taxAmount) > 0
           ? r2(Math.max(0, n(ec.amount) - n(ec.taxAmount)))
+          : ec.amountIncludesGst === false
+          ? n(ec.amount)
           : r2(n(ec.amount) / (1 + ecEffectiveRate / 100))
         : n(ec.amount);
     push({
@@ -613,14 +641,15 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
   );
 
   if (hubPayments.length > 0) {
-    const hubSum = r2(hubPayments.reduce((s, p) => s + n(p.amount), 0));
-    const hubHasAdvance = hubPayments.some(
+    const hubAdvPays = hubPayments.filter(
       (p) =>
         p?.paymentType === 'Advance Deposit' ||
         String(p?.id || '').toLowerCase().includes('adv') ||
         String(p?.id || '').toLowerCase().includes('checkin') ||
         String(p?.notes || '').toLowerCase().includes('advance')
     );
+    const hubAdvSum = r2(hubAdvPays.reduce((s, p) => s + n(p.amount), 0));
+    const hubHasAdvance = hubAdvPays.length > 0;
     hubPayments.forEach((p, i) =>
       addPay({
         id: String(p.id || `bp-${i}`),
@@ -631,11 +660,11 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
         note: p.notes,
       })
     );
-    // Include any check-in payments not already represented in booking.payments (deduped by ID / advance match)
+    // Include any check-in payments not already represented in booking.payments (deduped by ID / exact advance mirror)
     allCheckinPosPays.forEach((p: AnyRec, i: number) => {
       if (p.paymentType === 'Advance Deposit' && hubHasAdvance) {
-        // Avoid double-counting advance when booking.payments already carries it under a different synthetic ID
-        if (Math.abs(hubSum - n(p.amount)) < 1) return;
+        // Only suppress when mirrored Advance Deposit matches the advance sum in booking.payments (not unrelated equal settlements)
+        if (Math.abs(hubAdvSum - n(p.amount)) < 0.01) return;
       }
       addPay({
         id: String(p.id || `cp-${i}`),
@@ -670,7 +699,7 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
           String(p.id || '').toLowerCase().includes('checkin') ||
           String(p.notes || '').toLowerCase().includes('advance')
       );
-      if (!ciHasAdvOrCheckin && Math.abs(ciSum - bAdv) >= 1) {
+      if (!ciHasAdvOrCheckin && Math.abs(ciSum - bAdv) >= 0.01) {
         addPay({
           id: `adv-${b?.id || c?.id}`,
           amount: bAdv,
@@ -680,7 +709,10 @@ export function collectStayCharges(input: CollectStayInput): CollectStayResult {
         });
       }
     }
-    if (n(b?.refundAmount) > 0) {
+    const ciHasExplicitRefund = allCheckinPosPays.some(
+      (p) => n(p.amount) < 0 || String(p.paymentType || '').toLowerCase().includes('refund') || String(p.id || '').toLowerCase().startsWith('ref-')
+    );
+    if (n(b?.refundAmount) > 0 && !ciHasExplicitRefund) {
       addPay({ id: `ref-${b?.id}`, amount: -n(b?.refundAmount), method: String(b?.paymentMethod || 'Cash'), date: checkOutDate, note: 'Refund' });
     }
   } else {

@@ -19,6 +19,13 @@ import {
 } from '../utils/billCalculator';
 import { stayNights } from '../utils/folioCollector';
 import { getLocalTodayDateStr, resolveActualCheckOutDate } from '../pms-integrated/utils/formatters';
+import { getTodayIst } from '../utils/reportingDates';
+import {
+  callAuthoritativeBillingApi,
+  generateIdempotencyKey,
+  hasAuthSessionToken,
+  publishAuthoritativeStatePatch,
+} from '../utils/billingApi';
 import {
   allocateInvoiceNumber,
   buildInvoiceRecord,
@@ -842,7 +849,7 @@ export default function FrontDeskView({
     extraPendingFine = 0,
     ov: Record<string, string> = coOv
   ) => {
-    const effectiveOut = guest.checkOutDate || new Date().toISOString().split('T')[0];
+    const effectiveOut = guest.checkOutDate || getTodayIst();
     const nights = stayNights(guest.checkInDate, effectiveOut, (guest as any).nights);
     const baseSettings = normalizeBillSettings(hotelSettings);
 
@@ -891,7 +898,10 @@ export default function FrontDeskView({
       resolvedGstRate = ovGst ?? (Number(hotelSettings?.defaultGstRate ?? 5) || 5);
       isInclusiveRate = false;
     }
-    if (existingStayInv && !ovGstMode) {
+    const existingIsFinalized = Boolean(
+      existingStayInv && (existingStayInv.isFinalInvoice || existingStayInv.invoiceStatus === 'Finalized')
+    );
+    if (existingStayInv && (existingIsFinalized || !ovGstMode)) {
       const lockedNoGst =
         existingStayInv.isWithoutGst === true ||
         (existingStayInv.gstRate !== undefined && Number(existingStayInv.gstRate) <= 0) ||
@@ -1236,7 +1246,7 @@ export default function FrontDeskView({
     }
   };
 
-  const handleConfirmFinalCheckOut = () => {
+  const handleConfirmFinalCheckOut = async () => {
     if (!checkoutConfirmGuest) return;
     let workingGuest: GuestCheckIn = {
       ...checkoutConfirmGuest,
@@ -1259,7 +1269,7 @@ export default function FrontDeskView({
     }
 
     const nowIso = new Date().toISOString();
-    const todayStr = nowIso.split('T')[0];
+    const todayStr = getTodayIst();
     const checkoutPayId = `PAY-CO-${Date.now()}`;
 
     const coSplitLabel = (m: SplitMode): string =>
@@ -1485,6 +1495,145 @@ export default function FrontDeskView({
       checkedOutDateTime: nowIso,
       checkedOutBy: loggedInUser || currentRole || 'Front Desk'
     };
+
+    if (hasAuthSessionToken()) {
+      const matchedBkgId = bookings.find(b =>
+        b.id === finalizedGuest.id || ((finalizedGuest as any).bookingId && b.id === (finalizedGuest as any).bookingId)
+      )?.id || finalizedGuest.id;
+      const origExtraIds = new Set((checkoutConfirmGuest.extraCharges || []).map(ec => ec.id));
+      const newExtraCharges = (workingGuest.extraCharges || [])
+        .filter(ec => ec && !origExtraIds.has(ec.id))
+        .map(ec => ({
+          id: ec.id,
+          kind:
+            ec.category === 'Damage'
+              ? 'fine'
+              : ec.category === 'Food'
+              ? 'food'
+              : ec.category === 'Laundry'
+              ? 'laundry'
+              : ec.category === 'Water Bottle'
+              ? 'water'
+              : 'other',
+          description: ec.description,
+          amount: r2(ec.amount),
+          date: todayStr,
+          roomNumber: workingGuest.roomNumber,
+        }));
+      const origPayIds = new Set((workingGuest.payments || []).map(p => p.id));
+      const newCoPayments = nextPayments
+        .filter(p => p && !origPayIds.has(p.id))
+        .map(p => ({
+          id: p.id,
+          amount: r2(p.amount),
+          method: String(p.paymentMethod || 'Cash'),
+          date: todayStr,
+          reference: (p as any).referenceNo,
+          note: p.notes || 'Final Checkout Settlement',
+        }));
+
+      try {
+        const authRes = await callAuthoritativeBillingApi(
+          '/api/billing/checkout/finalize',
+          {
+            hotelId: finalizedGuest.hotelId || hotelSettings?.id || selectedHotelId,
+            bookingId: matchedBkgId,
+            checkinId: finalizedGuest.id,
+            checkin: coHybridPay && coSplitTarget === 'advance' ? { ...workingGuest } : undefined,
+            guestName: finalizedGuest.guestName,
+            guestMobile: finalizedGuest.mobile,
+            checkOutDate: resolvedEarlyOutDate,
+            gstMode: !calc.gstEnabled
+              ? 'non_gst'
+              : calc.settings.roomRateIncludesGst
+              ? 'including_gst'
+              : 'gst_extra',
+            overrideGstRate: calc.roomGstRate,
+            overrideFoodGstRate: calc.settings.foodGstRate,
+            discountOverride: calc.discountVal,
+            splitRoomAndFood: isSplitFoodCheckout,
+            ...(isSplitFoodCheckout
+              ? {
+                  splitRoomPayments: splitRoomPayEntries.map((e, idx) => ({
+                    id: `${checkoutPayId}-room-${idx + 1}`,
+                    amount: e.amount,
+                    method: e.method,
+                    date: todayStr,
+                    reference: e.ref,
+                    note: e.notes,
+                  })),
+                  splitFoodPayments: splitFoodPayEntries.map((e, idx) => ({
+                    id: `${checkoutPayId}-food-${idx + 1}`,
+                    amount: e.amount,
+                    method: e.method,
+                    date: todayStr,
+                    reference: e.ref,
+                    note: e.notes,
+                  })),
+                }
+              : {}),
+            exemptionReason: legalSeriesCheck.exemptionReason,
+            ...(coOvNum(coOv, 'room') !== undefined ? { overrideRoomCharges: calc.roomCharges } : {}),
+            ...(coOvNum(coOv, 'extraBed') !== undefined ? { overrideExtraBedCharges: calc.extraBedTotal } : {}),
+            ...(coOvNum(coOv, 'extraPerson') !== undefined ? { overrideExtraPersonCharges: calc.extraPersonTotal } : {}),
+            ...(coOvNum(coOv, 'food') !== undefined ? { overrideFoodCharges: calc.foodSum } : {}),
+            ...(coOvNum(coOv, 'water') !== undefined ? { overrideWaterOrLaundryCharges: calc.laundrySum } : {}),
+            ...(newExtraCharges.length > 0 ? { additionalCharges: newExtraCharges } : {}),
+            ...(newCoPayments.length > 0 ? { additionalPayments: newCoPayments } : {}),
+          },
+          { idempotencyKey: generateIdempotencyKey(`fd-co-${finalizedGuest.id}`) }
+        );
+
+        preCheckoutGuestSnapRef.current = null;
+        publishAuthoritativeStatePatch({
+          hotelId: finalizedGuest.hotelId || hotelSettings?.id || selectedHotelId,
+          stateRevision: authRes.stateRevision,
+          rooms: authRes.rooms,
+          bookings: authRes.bookings,
+          checkins: authRes.checkins,
+          invoices: authRes.invoices,
+          vouchers: authRes.vouchers,
+          auditLogs: authRes.auditLogs,
+        });
+        const srvInvNo = authRes?.invoice?.invoiceNumber || '';
+        const srvTotal = authRes?.bill?.grandTotal ?? calc.grandTotal;
+        showToast(
+          `Check-Out Complete for Room ${finalizedGuest.roomNumber} (${finalizedGuest.guestName})! Final Invoice ${srvInvNo} (₹${srvTotal}) ready.`,
+          'success'
+        );
+        const canonicalBooking = authRes?.booking || {};
+        const canonicalCheckin = authRes?.checkin || finalizedGuest;
+        setSelectedBookingForInvoice({
+          ...canonicalBooking,
+          id: canonicalCheckin.id,
+          guestName: canonicalCheckin.guestName,
+          mobile: canonicalCheckin.mobile,
+          email: canonicalBooking?.email || canonicalCheckin.emailAddress || '',
+          aadhaarNumber: canonicalCheckin.aadhaarNumber || '',
+          address: canonicalCheckin.address || '',
+          adults: canonicalCheckin.adults || 1,
+          children: canonicalCheckin.children || 0,
+          nights: authRes?.bill?.nights || calc.nights,
+          bookingAmount: srvTotal,
+          bookingSource: canonicalCheckin.bookingSource || 'Direct',
+          roomNumber: canonicalCheckin.roomNumber,
+          roomType: (canonicalCheckin.roomType || canonicalBooking?.roomType || 'Standard') as any,
+          checkInDate: canonicalCheckin.checkInDate,
+          checkOutDate: canonicalCheckin.checkOutDate,
+          advanceAmount: authRes?.bill?.receipts ?? totalPaidFinal,
+          paymentMethod: (resolvedSummaryMethod as any) || 'UPI',
+          isCheckedIn: false,
+          isCompleted: true,
+          status: 'CheckedOut' as any,
+        } as Booking);
+        setCheckoutConfirmGuest(null);
+        onSelectSubTab('billing');
+        return;
+      } catch (err: any) {
+        showToast(err?.message || 'Checkout finalization failed on server. Please retry.', 'error');
+        return;
+      }
+    }
 
     // NOTE: the checked-out guest record (with its 24-hour Undo snapshot) is saved further below,
     // once the final invoice has been resolved.

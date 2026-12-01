@@ -48,6 +48,24 @@ import {
   classifyExistingInvoiceSeries,
   resolveLegalInvoiceSeries,
 } from "./src/utils/invoiceNumbering";
+import { computeAuthoritativePreview } from "./src/server/billingEngine";
+import {
+  commitAuthoritativeStateMutation,
+  claimIdempotencyKey,
+  completeIdempotencyKey,
+  releaseIdempotencyKey,
+  StateConflictError,
+  IdempotencyConflictError,
+} from "./src/server/persistence";
+import {
+  executeAuthoritativeCheckIn,
+  executeAuthoritativeCheckoutFinalize,
+  executeAuthoritativeDigitalMenuOrder,
+  executeAuthoritativePosOrder,
+  executeAuthoritativePosSettle,
+  executeAuthoritativePublicBooking,
+  StayOperationDeps,
+} from "./src/server/stayOperations";
 
 dotenv.config();
 
@@ -64,6 +82,7 @@ const DIRECT_REPLICA_MONGODB_URI = process.env.DIRECT_REPLICA_MONGODB_URI || "";
 let activeMongoUri = process.env.MONGODB_URI || DEFAULT_MONGODB_URI;
 let mongoClient: MongoClient | null = null;
 let mongoDb: Db | null = null;
+let rawMongoDb: Db | null = null;
 
 // Authoritative write-through in-memory cache for pms_app_state (FULL_PMS_BACKUP)
 // Eliminates 4.7MB network round-trips on every read/write and coalesces Atlas writes safely in the background.
@@ -456,7 +475,8 @@ async function getMongoDatabase(customUri?: string): Promise<Db> {
     });
     await client.connect();
     const dbName = extractDbName(targetUri);
-    const db = wrapDbWithStateCache(client.db(dbName));
+    rawMongoDb = client.db(dbName);
+    const db = wrapDbWithStateCache(rawMongoDb);
 
     mongoClient = client;
     mongoDb = db;
@@ -471,7 +491,8 @@ async function getMongoDatabase(customUri?: string): Promise<Db> {
       });
       await fallbackClient.connect();
       const dbName = extractDbName(DIRECT_REPLICA_MONGODB_URI);
-      const db = wrapDbWithStateCache(fallbackClient.db(dbName));
+      rawMongoDb = fallbackClient.db(dbName);
+      const db = wrapDbWithStateCache(rawMongoDb);
       mongoClient = fallbackClient;
       mongoDb = db;
       activeMongoUri = DIRECT_REPLICA_MONGODB_URI;
@@ -634,8 +655,6 @@ async function syncCollectionDocs(
       return;
     }
 
-    await col.deleteMany({ _id: { $nin: validIds } });
-
     const ops = validItems.map((item) => ({
       replaceOne: {
         filter: { _id: item.id as any },
@@ -646,6 +665,8 @@ async function syncCollectionDocs(
     if (ops.length > 0) {
       await col.bulkWrite(ops, { ordered: false });
     }
+    // Delete removed records ONLY AFTER bulkWrite upserts succeed (prevents loss on write error)
+    await col.deleteMany({ _id: { $nin: validIds } });
   } catch (err) {
     console.warn(`Warning syncing collection ${collectionName}:`, err);
   }
@@ -1793,7 +1814,7 @@ async function startServer() {
         hotelsList.find(
           (h) => h && String(h.name || "").toLowerCase() === requestedHotelId.toLowerCase()
         ) ||
-        hotelsList[0];
+        null;
 
       if (!targetHotel) {
         return res.status(404).json({
@@ -1890,12 +1911,6 @@ async function startServer() {
           status: b.status,
           isCheckedIn: Boolean(b.isCheckedIn),
           isCompleted: Boolean(b.isCompleted),
-          guestName: b.guestName,
-          mobile: b.mobile,
-          bookingAmount: b.bookingAmount,
-          gstRate: b.gstRate,
-          gstAmount: b.gstAmount,
-          notes: b.notes,
         }));
 
       return res.json({
@@ -1914,11 +1929,11 @@ async function startServer() {
     }
   });
 
-  // Public Guest Direct Booking & Check-In Request Submission (Saves as Pending Approval for that specific hotel)
+  // Public Guest Direct Booking & Check-In Request Submission (Authoritative server quote & conflict check)
   app.post("/api/public/hotel-booking/:hotelId", async (req, res) => {
     try {
       const requestedHotelId = String(req.params.hotelId || "").trim();
-      const { booking } = req.body || {};
+      const { booking, idempotencyKey } = req.body || {};
       if (!booking || typeof booking !== "object") {
         return res.status(400).json({
           success: false,
@@ -1926,116 +1941,15 @@ async function startServer() {
         });
       }
 
-      const guestName = String(booking.guestName || "").trim();
-      const mobile = String(booking.mobile || "").trim();
-      const roomNumber = String(booking.roomNumber || "").trim();
-      const checkInDate = String(booking.checkInDate || "").trim();
-      const checkOutDate = String(booking.checkOutDate || "").trim();
-
-      if (!guestName || !mobile || !roomNumber || !checkInDate || !checkOutDate) {
-        return res.status(400).json({
-          success: false,
-          error: "Guest Name, Mobile, Room Number, Check-In and Check-Out dates are required.",
-        });
-      }
-
-      const publicIdCheck = validateBookingOrCheckinRecord(booking, null);
-      if (!publicIdCheck.valid) {
-        return res.status(400).json({
-          success: false,
-          error: publicIdCheck.error || "Invalid Guest ID proof or Corporate GSTIN.",
-        });
-      }
-
-      const result = await withStateWriteLock(async () => {
-        const db = await getMongoDatabase();
-        const stateCol = db.collection("pms_app_state");
-        const doc = await stateCol.findOne({ _id: "FULL_PMS_BACKUP" as any });
-        const rawData = doc && doc.data ? doc.data : {};
-        const hotelsList: any[] = Array.isArray(rawData.hotels) ? rawData.hotels : [];
-        const bookingsList: any[] = Array.isArray(rawData.bookings) ? rawData.bookings : [];
-        const notificationsList: any[] = Array.isArray(rawData.notifications)
-          ? rawData.notifications
-          : [];
-        const auditLogsList: any[] = Array.isArray(rawData.auditLogs) ? rawData.auditLogs : [];
-
-        const targetHotel =
-          hotelsList.find((h) => h && h.id === requestedHotelId) || hotelsList[0];
-        const effectiveHotelId = targetHotel ? targetHotel.id : requestedHotelId;
-
-        const newBookingRecord = {
-          ...booking,
-          id: String(booking.id || `WEB-BKG-${Date.now().toString().slice(-6)}`),
-          hotelId: effectiveHotelId,
-          guestName,
-          mobile,
-          roomNumber,
-          checkInDate,
-          checkOutDate,
-          bookingSource: "Website",
-          status: "Pending",
-          isCheckedIn: false,
-          bookingDate: booking.bookingDate || new Date().toLocaleString(),
-        };
-
-        const updatedBookings = [
-          ...bookingsList.filter((b) => b && b.id !== newBookingRecord.id),
-          newBookingRecord,
-        ];
-
-        const notifRecord = {
-          id: `NTF-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-          hotelId: effectiveHotelId,
-          recipientRole: "All",
-          title: `New Direct Booking (Needs Approval): ${guestName}`,
-          message: `Guest ${guestName} (${mobile}) requested Room ${roomNumber} (${checkInDate} → ${checkOutDate}). Approve in Front Desk → Advance Bookings.`,
-          type: "booking",
-          severity: "warning",
-          isRead: false,
-          createdAt: new Date().toISOString().replace("T", " ").slice(0, 16),
-          linkPath: "/admin/frontDesk/reservations",
-          entityId: newBookingRecord.id,
-          dedupeKey: `${effectiveHotelId}:booking:pending:${newBookingRecord.id}`,
-        };
-
-        const auditRecord = {
-          id: generateServerAuditId("AUD"),
-          hotelId: effectiveHotelId,
-          timestamp: new Date().toISOString(),
-          action: "Direct Guest Booking Submitted (Pending Approval)",
-          performedBy: `${guestName} (Guest Booking Link)`,
-          actorRole: "Guest",
-          details: `Guest ${guestName} (${mobile}) submitted Direct Booking #${newBookingRecord.id} for Room ${roomNumber} (${checkInDate} → ${checkOutDate}). Status: Pending Hotel Approval.`,
-        };
-
-        const nextData = {
-          ...rawData,
-          bookings: updatedBookings,
-          notifications: [notifRecord, ...notificationsList],
-          auditLogs: [auditRecord, ...auditLogsList],
-        };
-
-        await stateCol.updateOne(
-          { _id: "FULL_PMS_BACKUP" as any },
-          { $set: { data: nextData, updatedAt: new Date().toISOString() } },
-          { upsert: true }
-        );
-
-        scheduleDomainCollectionSync(
-          db,
-          nextData,
-          new Set(["bookings", "notifications", "auditLogs"])
-        );
-
-        return { booking: newBookingRecord, notification: notifRecord };
+      const db = await getMongoDatabase();
+      const result = await executeAuthoritativePublicBooking(buildStayOpsDeps(db), {
+        requestedHotelId,
+        booking,
+        idempotencyKey: idempotencyKey || (req.headers["x-idempotency-key"] as string | undefined),
       });
-
-      return res.json({
-        success: true,
-        data: result.booking,
-      });
+      return res.status(result.status).json(result.body);
     } catch (err: any) {
-      return res.status(500).json({
+      return res.status(err instanceof IdempotencyConflictError ? 409 : 500).json({
         success: false,
         error: err?.message || "Failed to submit guest booking request",
       });
@@ -5963,6 +5877,232 @@ async function startServer() {
     }
   });
 
+  // Authoritative Non-Mutating Billing Preview Endpoint (Phase 2)
+  app.post("/api/billing/preview", async (req, res) => {
+    const caller = resolveCallerIdentity(req);
+    if (!caller.authenticated) {
+      return res.status(401).json({
+        success: false,
+        error: "Unauthorized: Active authenticated session required for billing preview.",
+      });
+    }
+
+    const body = req.body || {};
+    const requestedHotelId = String(
+      body.hotelId || req.headers["x-target-hotel-id"] || ""
+    ).trim();
+    if (
+      caller.role !== "SuperAdmin" &&
+      requestedHotelId &&
+      caller.hotelId &&
+      requestedHotelId !== caller.hotelId
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: "Forbidden: Cross-hotel billing preview denied.",
+      });
+    }
+
+    const effectiveHotelId =
+      caller.role === "SuperAdmin"
+        ? requestedHotelId || caller.hotelId || "hotel-1"
+        : caller.hotelId || requestedHotelId || "hotel-1";
+
+    try {
+      const db = await getMongoDatabase();
+      const doc = await db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any });
+      const stateData = doc && doc.data ? doc.data : {};
+
+      const preview = computeAuthoritativePreview({
+        stateData,
+        hotelId: effectiveHotelId,
+        payload: body,
+      });
+
+      return res.json({
+        success: true,
+        ...preview,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to compute authoritative billing preview.",
+      });
+    }
+  });
+
+  function buildStayOpsDeps(db: Db): StayOperationDeps {
+    return {
+      db,
+      rawDb: rawMongoDb,
+      mongoClient,
+      isSandbox: IS_LOCAL_READONLY_SANDBOX,
+      withLock: withStateWriteLock,
+      syncMemState: (data, updatedAt) => {
+        memStateDoc = {
+          _id: "FULL_PMS_BACKUP",
+          data: { ...data },
+          updatedAt,
+        };
+      },
+      syncDomains: (data, keys) => syncAllDomainCollections(db, data, keys),
+      allocateGrc: allocateAtomicGrcFromDb,
+      allocateInvoiceNumber: allocateAtomicInvoiceNumberFromDb,
+      generateAuditId: generateServerAuditId,
+    };
+  }
+
+  function resolveAuthorizedHotelRequest(req: any, res: any): {
+    caller: ReturnType<typeof resolveCallerIdentity>;
+    effectiveHotelId: string;
+  } | null {
+    const caller = resolveCallerIdentity(req);
+    if (!caller.authenticated) {
+      res.status(401).json({ success: false, error: "Unauthorized: Active authenticated session required." });
+      return null;
+    }
+    const body = req.body || {};
+    const requestedHotelId = String(body.hotelId || req.query?.hotelId || req.headers["x-target-hotel-id"] || "").trim();
+    if (caller.role !== "SuperAdmin" && requestedHotelId && caller.hotelId && requestedHotelId !== caller.hotelId) {
+      res.status(403).json({ success: false, error: "Forbidden: Cross-hotel operation denied." });
+      return null;
+    }
+    const effectiveHotelId =
+      caller.role === "SuperAdmin"
+        ? requestedHotelId || caller.hotelId || "hotel-1"
+        : caller.hotelId || requestedHotelId || "hotel-1";
+    return { caller, effectiveHotelId };
+  }
+
+  const handleStayOpsHttpError = (res: any, err: any, fallbackMsg: string) => {
+    if (err instanceof StateConflictError) {
+      return res.status(409).json({
+        success: false,
+        conflict: true,
+        latestRevision: err.latestRevision,
+        error: err.message,
+      });
+    }
+    if (err instanceof IdempotencyConflictError) {
+      return res.status(409).json({ success: false, duplicate: true, error: err.message });
+    }
+    return res.status(500).json({ success: false, error: err?.message || fallbackMsg });
+  };
+
+  // Phase 3: Authoritative Check-In Endpoint
+  app.post("/api/billing/stays/checkin", async (req, res) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const out = await executeAuthoritativeCheckIn(buildStayOpsDeps(db), {
+        hotelId: ctx.effectiveHotelId,
+        caller: ctx.caller,
+        payload: req.body || {},
+        idempotencyKey: req.body?.idempotencyKey || (req.headers["x-idempotency-key"] as string | undefined),
+        expectedRevision: req.body?.expectedRevision,
+      });
+      return res.status(out.status).json(out.body);
+    } catch (err: any) {
+      return handleStayOpsHttpError(res, err, "Failed to process check-in on server.");
+    }
+  });
+
+  // Phase 3: Authoritative Checkout Finalization Endpoint
+  app.post("/api/billing/checkout/finalize", async (req, res) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const out = await executeAuthoritativeCheckoutFinalize(buildStayOpsDeps(db), {
+        hotelId: ctx.effectiveHotelId,
+        caller: ctx.caller,
+        payload: req.body || {},
+        idempotencyKey: req.body?.idempotencyKey || (req.headers["x-idempotency-key"] as string | undefined),
+        expectedRevision: req.body?.expectedRevision,
+      });
+      return res.status(out.status).json(out.body);
+    } catch (err: any) {
+      return handleStayOpsHttpError(res, err, "Failed to finalize checkout on server.");
+    }
+  });
+
+  // Phase 3: Authoritative POS Order Upsert & Room Folio Sync
+  app.post("/api/pos/orders", async (req, res) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const out = await executeAuthoritativePosOrder(buildStayOpsDeps(db), {
+        hotelId: ctx.effectiveHotelId,
+        caller: ctx.caller,
+        payload: req.body || {},
+        idempotencyKey: req.body?.idempotencyKey || (req.headers["x-idempotency-key"] as string | undefined),
+        expectedRevision: req.body?.expectedRevision,
+      });
+      return res.status(out.status).json(out.body);
+    } catch (err: any) {
+      return handleStayOpsHttpError(res, err, "Failed to save POS order on server.");
+    }
+  });
+
+  // Phase 3: Authoritative Single-Order / Table FIFO POS Settlement
+  app.post("/api/pos/orders/:id/settle", async (req, res) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const out = await executeAuthoritativePosSettle(buildStayOpsDeps(db), {
+        hotelId: ctx.effectiveHotelId,
+        caller: ctx.caller,
+        orderIds: [String(req.params.id || "")].filter(Boolean),
+        payments: Array.isArray(req.body?.payments) ? req.body.payments : [],
+        idempotencyKey: req.body?.idempotencyKey || (req.headers["x-idempotency-key"] as string | undefined),
+        expectedRevision: req.body?.expectedRevision,
+      });
+      return res.status(out.status).json(out.body);
+    } catch (err: any) {
+      return handleStayOpsHttpError(res, err, "Failed to settle POS order on server.");
+    }
+  });
+
+  app.post("/api/pos/tables/:tableId/settle", async (req, res) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const bodyOrderIds = Array.isArray(req.body?.orderIds) ? req.body.orderIds.map(String) : [];
+      let targetIds = bodyOrderIds;
+      if (targetIds.length === 0) {
+        const doc = await db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any });
+        const allOrders: any[] = Array.isArray(doc?.data?.posOrders) ? doc.data.posOrders : [];
+        const tblKey = String(req.params.tableId || "").trim().toLowerCase();
+        targetIds = allOrders
+          .filter(
+            (o) =>
+              o &&
+              (o.hotelId || "hotel-1") === ctx.effectiveHotelId &&
+              String(o.tableNumber || "").trim().toLowerCase() === tblKey &&
+              o.paymentStatus !== "Paid" &&
+              String(o.status || "").toLowerCase() !== "cancelled"
+          )
+          .reverse()
+          .map((o) => String(o.id));
+      }
+      const out = await executeAuthoritativePosSettle(buildStayOpsDeps(db), {
+        hotelId: ctx.effectiveHotelId,
+        caller: ctx.caller,
+        orderIds: targetIds,
+        payments: Array.isArray(req.body?.payments) ? req.body.payments : [],
+        idempotencyKey: req.body?.idempotencyKey || (req.headers["x-idempotency-key"] as string | undefined),
+        expectedRevision: req.body?.expectedRevision,
+      });
+      return res.status(out.status).json(out.body);
+    } catch (err: any) {
+      return handleStayOpsHttpError(res, err, "Failed to settle table orders on server.");
+    }
+  });
+
   // Sliding-window Rate Limiter for Authentication Endpoints
   const authRateLimitMap = new Map<string, number[]>();
   function isRateLimited(key: string, maxRequests = 40, windowMs = 60_000): boolean {
@@ -8721,33 +8861,13 @@ async function startServer() {
     caller?: ReturnType<typeof resolveCallerIdentity>;
     effectiveHotelId?: string;
   } {
-    let caller = resolveCallerIdentity(req);
+    const caller = resolveCallerIdentity(req);
     if (!caller.authenticated || !caller.role) {
-      const fallbackRole = String(
-        req.headers["x-user-role"] || req.body?.role || req.query?.role || ""
-      ).trim();
-      const fallbackHotelId = String(
-        req.headers["x-hotel-id"] || req.body?.hotelId || req.query?.hotelId || ""
-      ).trim();
-      const fallbackUser = String(
-        req.headers["x-user-name"] || req.body?.username || fallbackRole || "Front Desk Staff"
-      ).trim();
-      if (fallbackRole && fallbackHotelId) {
-        caller = {
-          authenticated: true,
-          fromSession: false,
-          role: normalizeRole(fallbackRole),
-          rawRole: fallbackRole,
-          hotelId: fallbackHotelId,
-          username: fallbackUser,
-        };
-      } else {
-        return {
-          ok: false,
-          status: 401,
-          error: "Unauthorized: Valid hotel staff authentication is required.",
-        };
-      }
+      return {
+        ok: false,
+        status: 401,
+        error: "Unauthorized: Valid hotel staff authentication is required.",
+      };
     }
 
     const rawLower = String(caller.rawRole || caller.role || "").trim().toLowerCase();
@@ -8884,131 +9004,165 @@ async function startServer() {
     }
 
     const roundedAmount = parseFloat(parsedAmount.toFixed(2));
-    const reqKey = requestId ? `${auth.effectiveHotelId}:${String(requestId).trim()}` : "";
-    if (reqKey && processedServiceCreateRequestIds.has(reqKey)) {
-      return res.status(409).json({
-        success: false,
-        duplicate: true,
-        error: "Duplicate request: This service creation request has already been processed.",
-      });
-    }
+    const cleanReqId = requestId ? String(requestId).trim() : "";
+    const reqKey = cleanReqId ? `${auth.effectiveHotelId}:${cleanReqId}` : "";
+    let idemRecordId: string | null = null;
 
     try {
       const db = await getMongoDatabase();
-      const doc = await db
-        .collection("pms_app_state")
-        .findOne({ _id: "FULL_PMS_BACKUP" as any });
-      const currentState = doc && doc.data ? doc.data : {};
-      const existingRecords: any[] = Array.isArray(currentState.waterBottles)
-        ? currentState.waterBottles
-        : [];
-
-      if (
-        requestId &&
-        existingRecords.some(
-          (r) =>
-            r &&
-            r.recordType === "service_catalog" &&
-            (r.hotelId || "hotel-1") === auth.effectiveHotelId &&
-            r.requestId === String(requestId).trim()
-        )
-      ) {
-        return res.status(409).json({
-          success: false,
-          duplicate: true,
-          error: "Duplicate request: This service has already been saved.",
-        });
-      }
-
-      if (reqKey) {
-        processedServiceCreateRequestIds.add(reqKey);
-      }
-
-      const nowIso = new Date().toISOString();
-      const todayStr = nowIso.split("T")[0];
-      const nowDisplay = nowIso.replace("T", " ").substring(0, 16);
-      const serviceId = `SRV-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-
-      const catalogRecord = {
-        id: serviceId,
-        serviceId,
-        requestId: requestId ? String(requestId).trim() : serviceId,
-        hotelId: auth.effectiveHotelId,
-        recordType: "service_catalog" as const,
-        serviceName: trimmedName,
-        configuredAmount: roundedAmount,
-        chargeAmount: roundedAmount,
-        isChargeable: true,
-        roomNumber: "CATALOG",
-        quantity: 0,
-        date: todayStr,
-        dateTime: nowDisplay,
-        deliveredBy: auth.caller.username || "Front Desk Staff",
-      };
-
-      const updatedWaterBottles = [catalogRecord, ...existingRecords];
-      currentState.waterBottles = updatedWaterBottles;
-
-      const srvAuditActor = formatAuthoritativeActor({
-        authenticated: true,
-        fromSession: true,
-        username: auth.caller.username || auth.caller.role,
-        role: auth.caller.role,
-        rawRole: auth.caller.role,
-      });
-      const srvAuditEntry = {
-        id: generateServerAuditId("AUD-SRV"),
-        hotelId: auth.effectiveHotelId,
-        action: "Guest Service Added",
-        performedBy: srvAuditActor.performedBy,
-        actorId: srvAuditActor.actorId,
-        actorUsername: srvAuditActor.actorUsername,
-        actorRole: srvAuditActor.actorRole,
-        entityType: "service_catalog",
-        entityId: serviceId,
-        outcome: "success" as const,
-        requestId: catalogRecord.requestId,
-        dateTime: nowIso,
-        persistedAt: nowIso,
-        details: `Added saved guest service "${trimmedName}" with amount ₹${roundedAmount}`,
-      };
-      const existingAuditLogsForSrv: any[] = Array.isArray(currentState.auditLogs)
-        ? currentState.auditLogs
-        : [];
-      currentState.auditLogs = [srvAuditEntry, ...existingAuditLogsForSrv];
-
-      await db.collection("pms_app_state").replaceOne(
-        { _id: "FULL_PMS_BACKUP" as any },
-        {
-          _id: "FULL_PMS_BACKUP" as any,
-          data: currentState,
-          updatedAt: nowIso,
-        },
-        { upsert: true }
-      );
-      await Promise.all([
-        syncCollectionDocs(db, "water_bottles", updatedWaterBottles),
-        syncAuditLogsAppendOnly(db, [srvAuditEntry]),
-      ]);
-
-      return res.status(201).json({
-        success: true,
-        service: {
-          id: serviceId,
+      if (cleanReqId) {
+        const claim = await claimIdempotencyKey({
+          db,
+          rawDb: rawMongoDb,
           hotelId: auth.effectiveHotelId,
-          name: trimmedName,
-          amount: roundedAmount,
-          createdAt: nowDisplay,
-          createdBy: catalogRecord.deliveredBy,
-        },
-        catalogRecord,
-        auditLog: srvAuditEntry,
+          scope: "guest_service_create",
+          key: cleanReqId,
+          isSandbox: IS_LOCAL_READONLY_SANDBOX,
+        });
+        if (claim?.action === "replay") {
+          return res.status(409).json({
+            success: false,
+            duplicate: true,
+            error: "Duplicate request: This service creation request has already been processed.",
+          });
+        }
+        idemRecordId = claim?.recordId || null;
+      }
+
+      const routeRes = await withStateWriteLock(async () => {
+        const doc = await db
+          .collection("pms_app_state")
+          .findOne({ _id: "FULL_PMS_BACKUP" as any });
+        const currentState = doc && doc.data ? { ...doc.data } : {};
+        const existingRecords: any[] = Array.isArray(currentState.waterBottles)
+          ? currentState.waterBottles
+          : [];
+
+        if (
+          cleanReqId &&
+          existingRecords.some(
+            (r) =>
+              r &&
+              r.recordType === "service_catalog" &&
+              (r.hotelId || "hotel-1") === auth.effectiveHotelId &&
+              r.requestId === cleanReqId
+          )
+        ) {
+          return {
+            status: 409,
+            body: {
+              success: false,
+              duplicate: true,
+              error: "Duplicate request: This service has already been saved.",
+            },
+          };
+        }
+
+        const nowIso = new Date().toISOString();
+        const todayStr = nowIso.split("T")[0];
+        const nowDisplay = nowIso.replace("T", " ").substring(0, 16);
+        const serviceId = `SRV-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+        const catalogRecord = {
+          id: serviceId,
+          serviceId,
+          requestId: cleanReqId || serviceId,
+          hotelId: auth.effectiveHotelId,
+          recordType: "service_catalog" as const,
+          serviceName: trimmedName,
+          configuredAmount: roundedAmount,
+          chargeAmount: roundedAmount,
+          isChargeable: true,
+          roomNumber: "CATALOG",
+          quantity: 0,
+          date: todayStr,
+          dateTime: nowDisplay,
+          deliveredBy: auth.caller.username || "Front Desk Staff",
+        };
+
+        const updatedWaterBottles = [catalogRecord, ...existingRecords];
+        currentState.waterBottles = updatedWaterBottles;
+
+        const srvAuditActor = formatAuthoritativeActor({
+          authenticated: true,
+          fromSession: true,
+          username: auth.caller.username || auth.caller.role,
+          role: auth.caller.role,
+          rawRole: auth.caller.role,
+        });
+        const srvAuditEntry = {
+          id: generateServerAuditId("AUD-SRV"),
+          hotelId: auth.effectiveHotelId,
+          action: "Guest Service Added",
+          performedBy: srvAuditActor.performedBy,
+          actorId: srvAuditActor.actorId,
+          actorUsername: srvAuditActor.actorUsername,
+          actorRole: srvAuditActor.actorRole,
+          entityType: "service_catalog",
+          entityId: serviceId,
+          outcome: "success" as const,
+          requestId: catalogRecord.requestId,
+          dateTime: nowIso,
+          persistedAt: nowIso,
+          details: `Added saved guest service "${trimmedName}" with amount ₹${roundedAmount}`,
+        };
+        const existingAuditLogsForSrv: any[] = Array.isArray(currentState.auditLogs)
+          ? currentState.auditLogs
+          : [];
+        currentState.auditLogs = [srvAuditEntry, ...existingAuditLogsForSrv];
+        currentState._stateRevision = Number(currentState._stateRevision || 0) + 1;
+
+        if (!IS_LOCAL_READONLY_SANDBOX && rawMongoDb) {
+          await rawMongoDb.collection("pms_app_state").replaceOne(
+            { _id: "FULL_PMS_BACKUP" as any },
+            { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
+            { upsert: true }
+          );
+          memStateDoc = { _id: "FULL_PMS_BACKUP", data: currentState, updatedAt: nowIso };
+        } else {
+          await db.collection("pms_app_state").replaceOne(
+            { _id: "FULL_PMS_BACKUP" as any },
+            { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
+            { upsert: true }
+          );
+        }
+        await Promise.all([
+          syncCollectionDocs(db, "water_bottles", updatedWaterBottles),
+          syncAuditLogsAppendOnly(db, [srvAuditEntry]),
+        ]);
+
+        return {
+          status: 201,
+          body: {
+            success: true,
+            stateRevision: currentState._stateRevision,
+            service: {
+              id: serviceId,
+              hotelId: auth.effectiveHotelId,
+              name: trimmedName,
+              amount: roundedAmount,
+              createdAt: nowDisplay,
+              createdBy: catalogRecord.deliveredBy,
+            },
+            catalogRecord,
+            auditLog: srvAuditEntry,
+          },
+        };
       });
+
+      if (idemRecordId) {
+        await completeIdempotencyKey({ db, rawDb: rawMongoDb, recordId: idemRecordId, response: routeRes.body, isSandbox: IS_LOCAL_READONLY_SANDBOX });
+      }
+      return res.status(routeRes.status).json(routeRes.body);
     } catch (err: any) {
       if (reqKey) processedServiceCreateRequestIds.delete(reqKey);
-      return res.status(500).json({
+      if (idemRecordId) {
+        const db = await getMongoDatabase().catch(() => null);
+        if (db) await releaseIdempotencyKey({ db, rawDb: rawMongoDb, recordId: idemRecordId, isSandbox: IS_LOCAL_READONLY_SANDBOX });
+      }
+      return res.status(err instanceof IdempotencyConflictError ? 409 : 500).json({
         success: false,
-        error: "Failed to save guest service",
+        error: err?.message || "Failed to save guest service",
       });
     }
   });
@@ -9043,24 +9197,34 @@ async function startServer() {
     const dedupeKey = cleanRequestId
       ? `${auth.effectiveHotelId}:${cleanRequestId}`
       : "";
-    if (dedupeKey && processedServiceAllocationRequestIds.has(dedupeKey)) {
-      return res.status(409).json({
-        success: false,
-        duplicate: true,
-        error: "Duplicate click prevented: This service allocation has already been processed.",
-      });
-    }
-
-    if (dedupeKey) {
-      processedServiceAllocationRequestIds.add(dedupeKey);
-    }
+    let allocIdemRecordId: string | null = null;
 
     try {
       const db = await getMongoDatabase();
-      const doc = await db
-        .collection("pms_app_state")
-        .findOne({ _id: "FULL_PMS_BACKUP" as any });
-      const currentState = doc && doc.data ? doc.data : {};
+      if (cleanRequestId) {
+        const claim = await claimIdempotencyKey({
+          db,
+          rawDb: rawMongoDb,
+          hotelId: auth.effectiveHotelId,
+          scope: "guest_service_allocate",
+          key: cleanRequestId,
+          isSandbox: IS_LOCAL_READONLY_SANDBOX,
+        });
+        if (claim?.action === "replay") {
+          return res.status(409).json({
+            success: false,
+            duplicate: true,
+            error: "Duplicate click prevented: This service allocation has already been processed.",
+          });
+        }
+        allocIdemRecordId = claim?.recordId || null;
+      }
+
+      const routeRes = await withStateWriteLock(async () => {
+        const doc = await db
+          .collection("pms_app_state")
+          .findOne({ _id: "FULL_PMS_BACKUP" as any });
+        const currentState = doc && doc.data ? { ...doc.data } : {};
 
       const existingRooms: any[] = Array.isArray(currentState.rooms)
         ? currentState.rooms
@@ -9278,35 +9442,58 @@ async function startServer() {
 
       currentState.checkins = updatedCheckins;
       currentState.waterBottles = updatedWaterBottles;
+      currentState._stateRevision = Number(currentState._stateRevision || 0) + 1;
 
-      await db.collection("pms_app_state").replaceOne(
-        { _id: "FULL_PMS_BACKUP" as any },
-        {
-          _id: "FULL_PMS_BACKUP" as any,
-          data: currentState,
-          updatedAt: nowIso,
-        },
-        { upsert: true }
-      );
+      if (!IS_LOCAL_READONLY_SANDBOX && rawMongoDb) {
+        await rawMongoDb.collection("pms_app_state").replaceOne(
+          { _id: "FULL_PMS_BACKUP" as any },
+          { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
+          { upsert: true }
+        );
+        memStateDoc = { _id: "FULL_PMS_BACKUP", data: currentState, updatedAt: nowIso };
+      } else {
+        await db.collection("pms_app_state").replaceOne(
+          { _id: "FULL_PMS_BACKUP" as any },
+          { _id: "FULL_PMS_BACKUP" as any, data: currentState, updatedAt: nowIso },
+          { upsert: true }
+        );
+      }
       await Promise.all([
         syncCollectionDocs(db, "checkins", updatedCheckins),
         syncCollectionDocs(db, "water_bottles", updatedWaterBottles),
         syncAuditLogsAppendOnly(db, [allocAuditEntry]),
       ]);
 
-      return res.status(200).json({
-        success: true,
-        allocation: allocationRecord,
-        extraCharge: extraChargeEntry,
-        updatedCheckIn: updatedStayRecord,
-        logRecord,
-        auditLog: allocAuditEntry,
+      return {
+        status: 200,
+        body: {
+          success: true,
+          stateRevision: currentState._stateRevision,
+          allocation: allocationRecord,
+          extraCharge: extraChargeEntry,
+          updatedCheckIn: updatedStayRecord,
+          logRecord,
+          auditLog: allocAuditEntry,
+        },
+      };
       });
+
+      if (allocIdemRecordId) {
+        await completeIdempotencyKey({ db, rawDb: rawMongoDb, recordId: allocIdemRecordId, response: (routeRes as any).body ?? routeRes, isSandbox: IS_LOCAL_READONLY_SANDBOX });
+      }
+      if ("status" in (routeRes as any) && "body" in (routeRes as any)) {
+        return res.status((routeRes as any).status).json((routeRes as any).body);
+      }
+      return routeRes;
     } catch (err: any) {
       if (dedupeKey) processedServiceAllocationRequestIds.delete(dedupeKey);
-      return res.status(500).json({
+      if (allocIdemRecordId) {
+        const db = await getMongoDatabase().catch(() => null);
+        if (db) await releaseIdempotencyKey({ db, rawDb: rawMongoDb, recordId: allocIdemRecordId, isSandbox: IS_LOCAL_READONLY_SANDBOX });
+      }
+      return res.status(err instanceof IdempotencyConflictError ? 409 : 500).json({
         success: false,
-        error: "Failed to allocate guest service to room",
+        error: err?.message || "Failed to allocate guest service to room",
       });
     }
   });
@@ -9348,6 +9535,8 @@ async function startServer() {
         success: true,
         hotelId: targetHotelId,
         hotelName,
+        isGstEnabled: matchedHotel?.isGstEnabled !== false,
+        foodGstRate: matchedHotel?.isGstEnabled === false ? 0 : Number(matchedHotel?.foodGstRate ?? matchedHotel?.defaultGstRate ?? 5),
         items,
         rooms,
       });
@@ -9360,107 +9549,23 @@ async function startServer() {
   });
 
   app.post("/api/public/digital-menu/order", async (req, res) => {
-    const { hotelId, order } = req.body || {};
-    const targetHotelId = String(hotelId || order?.hotelId || "hotel-1").trim();
-    if (!order || !order.roomNumber || !Array.isArray(order.items) || order.items.length === 0) {
-      return res.status(400).json({
-        success: false,
-        error: "Room number and order items are required.",
-      });
+    const { hotelId, order, idempotencyKey } = req.body || {};
+    const targetHotelId = String(hotelId || order?.hotelId || "").trim();
+    if (!targetHotelId) {
+      return res.status(400).json({ success: false, error: "Hotel ID is required." });
     }
-
     try {
       const db = await getMongoDatabase();
-      const doc = await db
-        .collection("pms_app_state")
-        .findOne({ _id: "FULL_PMS_BACKUP" as any });
-      const currentState = doc && doc.data ? doc.data : {};
-      const existingOrders: any[] = Array.isArray(currentState.posOrders)
-        ? currentState.posOrders
-        : [];
-      const existingCheckins: any[] = Array.isArray(currentState.checkins)
-        ? currentState.checkins
-        : [];
-
-      const nowIso = new Date().toISOString();
-      const todayStr = nowIso.split("T")[0];
-      const cleanRoom = String(order.roomNumber).trim();
-
-      const activeStay = existingCheckins.find(
-        (c) =>
-          c &&
-          (c.hotelId || "hotel-1") === targetHotelId &&
-          !c.checkedOutDateTime &&
-          (String(c.roomNumber).trim().toLowerCase() === cleanRoom.toLowerCase() ||
-            (Array.isArray(c.bookedRooms) &&
-              c.bookedRooms.some(
-                (br: any) =>
-                  String(br?.roomNumber).trim().toLowerCase() === cleanRoom.toLowerCase()
-              )))
-      );
-
-      const enrichedOrder = {
-        ...order,
-        hotelId: targetHotelId,
-        checkinId: activeStay?.id || order.checkinId,
-        checkInId: activeStay?.id || order.checkInId,
-        folioChargeId: activeStay ? `EC-POS-${order.id}` : order.folioChargeId,
-      };
-
-      const updatedOrders = [
-        enrichedOrder,
-        ...existingOrders.filter((o) => o && o.id !== enrichedOrder.id),
-      ];
-      currentState.posOrders = updatedOrders;
-
-      if (activeStay) {
-        const folioChargeId = `EC-POS-${enrichedOrder.id}`;
-        const itemsSummary = enrichedOrder.items
-          .map((i: any) => `${i.itemName} x${i.quantity}`)
-          .join(", ");
-        const extraChargeEntry = {
-          id: folioChargeId,
-          category: "Food",
-          sourceType: "pos_order",
-          sourceId: enrichedOrder.id,
-          amount: Number(enrichedOrder.grandTotal || 0),
-          date: todayStr,
-          description: `QR Menu Order #${enrichedOrder.orderNumber} (${itemsSummary})`,
-          dateTime: nowIso,
-          addedBy: "Digital QR Menu",
-        };
-        currentState.checkins = existingCheckins.map((c) => {
-          if (!c || c.id !== activeStay.id) return c;
-          const prevExtras = Array.isArray(c.extraCharges) ? c.extraCharges : [];
-          return {
-            ...c,
-            extraCharges: [...prevExtras, extraChargeEntry],
-            pendingAmount: Math.max(
-              0,
-              Number(c.pendingAmount || 0) + Number(enrichedOrder.grandTotal || 0)
-            ),
-          };
-        });
-      }
-
-      await db.collection("pms_app_state").replaceOne(
-        { _id: "FULL_PMS_BACKUP" as any },
-        {
-          _id: "FULL_PMS_BACKUP" as any,
-          data: currentState,
-          updatedAt: nowIso,
-        },
-        { upsert: true }
-      );
-
-      return res.json({
-        success: true,
-        order: enrichedOrder,
+      const out = await executeAuthoritativeDigitalMenuOrder(buildStayOpsDeps(db), {
+        targetHotelId,
+        order,
+        idempotencyKey: idempotencyKey || (req.headers["x-idempotency-key"] as string | undefined),
       });
+      return res.status(out.status).json(out.body);
     } catch (err: any) {
-      return res.status(500).json({
+      return res.status(err instanceof IdempotencyConflictError ? 409 : 500).json({
         success: false,
-        error: "Failed to save digital menu order",
+        error: err?.message || "Failed to save digital menu order",
       });
     }
   });

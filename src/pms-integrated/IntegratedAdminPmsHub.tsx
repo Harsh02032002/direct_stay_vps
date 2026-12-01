@@ -124,6 +124,12 @@ import { extractDetailedFoodLinesForStay } from '../utils/pdfDownload';
 import { renderGrcHtml } from '../utils/printTemplates';
 import { openPrintWindow } from '../utils/printDocument';
 import { showToast } from '../utils/toast';
+import {
+  callAuthoritativeBillingApi,
+  generateIdempotencyKey,
+  hasAuthSessionToken,
+  publishAuthoritativeStatePatch,
+} from '../utils/billingApi';
 
 import type {
   Room,
@@ -3265,7 +3271,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
   };
 
   // 3. Complete Guest Checkout (Single Bill Calculator + buildInvoiceRecord + allocateInvoiceNumber — fixes C1 & H8!)
-  const handleCompleteCheckoutClearance = (payload: {
+  const handleCompleteCheckoutClearance = async (payload: {
     bookingId: string;
     addedServices: BookingRecord['otherServices'];
     updatedDiscount: number;
@@ -3494,6 +3500,213 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       newPaymentItems[0]?.paymentMethod ||
       updatedBooking.payments[0]?.paymentMethod ||
       'UPI';
+
+    const clearanceVouchers: FinanceVoucherRecord[] = newPaymentItems.map((np) => ({
+      id: `VCH-${np.id}`,
+      voucherNo: `RV-${Date.now().toString().slice(-5)}`,
+      type: 'Receipt Voucher',
+      date: np.date,
+      partyName: `${updatedBooking.customerName} (Booking ${updatedBooking.bookingNo})`,
+      category: 'Checkout Final Bill Settlement',
+      amount: np.amount,
+      paymentMethod: np.paymentMethod,
+      referenceNo: np.transactionId,
+      narration: np.notes || 'Checkout clearance payment',
+      preparedBy: loggedInUser || 'Reception Desk',
+      sourceType: 'booking_payment',
+      sourceId: updatedBooking.id,
+    }));
+    const clearanceDbVouchers: FinanceVoucher[] = clearanceVouchers.map((nv) => ({
+      id: nv.id,
+      hotelId: selectedHotelId,
+      voucherNumber: nv.voucherNo,
+      voucherType: 'Receipt',
+      date: nv.date,
+      amount: nv.amount,
+      paymentMode: (nv.paymentMethod as any) || 'Cash',
+      partyName: nv.partyName,
+      category: nv.category,
+      referenceNumber: nv.referenceNo,
+      description: nv.narration,
+      createdBy: nv.preparedBy,
+      ...({ sourceType: 'booking_payment', sourceId: updatedBooking.id } as any),
+    }));
+
+    if (hasAuthSessionToken()) {
+      try {
+        const authRes = await callAuthoritativeBillingApi(
+          '/api/billing/checkout/finalize',
+          {
+            hotelId: selectedHotelId,
+            bookingId: targetBkg.id,
+            checkinId: linkedCheckin?.id || targetBkg.id,
+            checkOutDate: effectiveCheckOutDate,
+            gstMode: !effectiveGstEnabled
+              ? 'non_gst'
+              : payload.roomRateIncludesGst ?? billSettings.roomRateIncludesGst
+              ? 'including_gst'
+              : 'gst_extra',
+            overrideGstRate: effectiveGstEnabled ? Number(payload.updatedGstRate ?? billSettings.roomGstRate) : 0,
+            discountOverride: payload.updatedDiscount,
+            addedServices: trulyNewServices,
+            additionalCharges,
+            additionalPayments,
+            vouchers: clearanceDbVouchers,
+            splitRoomAndFood: Boolean(payload.isFoodRoomSplitSettled),
+          },
+          { idempotencyKey: generateIdempotencyKey(`hub-co-${targetBkg.id}`) }
+        );
+
+        const srvInv = authRes?.invoice;
+        const srvBill = authRes?.bill || bill;
+        const srvInvNo = srvInv?.invoiceNumber || resolvedInvNumber;
+        const srvInvRec: InvoiceRecord = {
+          id: srvInv?.id || resolvedInvId,
+          invoiceNumber: srvInvNo,
+          bookingId: updatedBooking.id,
+          bookingNo: updatedBooking.bookingNo,
+          gstRate: srvBill.headlineGstRate ?? bill.headlineGstRate,
+          isWithoutGst: srvInv?.isWithoutGst ?? !srvBill.isGstInvoice,
+          isSeparateInvoice: false,
+          isFoodRoomSplitSettled: Boolean(payload.isFoodRoomSplitSettled),
+          invoiceScope:
+            updatedOtherServicesTotal > 0 ? 'Booking + Other Services' : 'Only Booking',
+          customerName: updatedBooking.customerName,
+          mobile: updatedBooking.mobile || '',
+          companyName: updatedBooking.companyName,
+          gstNumber: srvBill.isGstInvoice ? updatedBooking.companyGst : undefined,
+          nationality: updatedBooking.nationality,
+          comingFrom: updatedBooking.comingFrom,
+          goingTo: updatedBooking.goingTo,
+          tourNo: updatedBooking.tourNo || updatedBooking.voucherNumber,
+          roomNumbers: safeRoomNums,
+          checkInDateTime: updatedBooking.checkInDate,
+          checkOutDateTime: effectiveCheckOutDate,
+          bookedOnDateTime: updatedBooking.bookedOn || updatedBooking.checkInDate,
+          nights: folio.nights,
+          roomCharges: srvBill.legacy?.roomCharges ?? roomSubtotal,
+          otherServicesCharges: updatedOtherServicesTotal,
+          foodCharges: srvBill.legacy?.foodCharges ?? bill.legacy.foodCharges,
+          waterCharges: srvBill.legacy?.waterCharges ?? bill.legacy.waterCharges,
+          laundryCharges: srvBill.legacy?.laundryCharges ?? bill.legacy.laundryCharges,
+          serviceCharges: srvBill.legacy?.serviceCharges ?? bill.legacy.serviceCharges,
+          extraBedCharges: srvBill.legacy?.extraBedCharges ?? bill.legacy.extraBedCharges,
+          extraPersonCharges: srvBill.legacy?.extraPersonCharges ?? bill.legacy.extraPersonCharges,
+          earlyCheckInCharges: srvBill.legacy?.earlyCheckInCharges ?? bill.legacy.earlyCheckInCharges,
+          lateCheckOutCharges: srvBill.legacy?.lateCheckOutCharges ?? bill.legacy.lateCheckOutCharges,
+          fineCharges: srvBill.legacy?.fineCharges ?? bill.legacy.fineCharges,
+          otherCharges: r2((srvBill.legacy?.otherCharges ?? 0) + (srvBill.legacy?.fineCharges ?? 0)),
+          subtotal: srvBill.subtotal,
+          discount: srvBill.discount,
+          taxableAmount: srvBill.taxableAmount,
+          cgst: srvBill.cgst,
+          sgst: srvBill.sgst,
+          totalTax: srvBill.totalTax,
+          grandTotal: srvBill.grandTotal,
+          amountPaid: srvBill.receipts,
+          balanceDue: srvBill.balance,
+          refundDue: srvBill.refundDue,
+          paymentStatus: srvBill.paymentStatus,
+          paymentMethod: effectivePayMethod,
+          invoiceStatus: 'Finalized',
+          isSuperseded: false,
+          createdAt: srvInv?.dateCreated || existingPrimaryInv?.createdAt || todayStr,
+          ledgerLines: srvBill.lines,
+          taxRows: srvBill.taxRows,
+          amountInWords: srvBill.amountInWords,
+          billEngine: 'v2',
+        };
+
+        const canonicalBkg: BookingRecord = {
+          ...updatedBooking,
+          discountAmount: srvBill.discount,
+          taxRate: srvBill.headlineGstRate ?? updatedBooking.taxRate,
+          taxAmount: srvBill.totalTax,
+          totalPayable: srvBill.grandTotal,
+          amountPaid: srvBill.receipts,
+          dueAmount: srvBill.balance,
+          gstInvoice: srvBill.isGstInvoice,
+        };
+
+        setBookings((prev) => prev.map((b) => (b.id === canonicalBkg.id ? canonicalBkg : b)));
+        if (selectedBookingForDrawer?.id === canonicalBkg.id) {
+          setSelectedBookingForDrawer(canonicalBkg);
+        }
+        setInvoices((prev) =>
+          existingPrimaryInv
+            ? prev.map((inv) => (inv.id === existingPrimaryInv.id || inv.id === srvInvRec.id ? srvInvRec : inv))
+            : [srvInvRec, ...prev]
+        );
+        if (clearanceVouchers.length > 0) {
+          setVouchers((prev) => [...clearanceVouchers, ...prev]);
+        }
+
+        const shouldAutoDirtySrv = hotelSettings?.autoMarkDirtyOnCheckout !== false;
+        setRooms((prev) =>
+          prev.map((rm) =>
+            safeRoomNums.includes(rm.number)
+              ? {
+                  ...rm,
+                  status: (shouldAutoDirtySrv ? 'Dirty' : 'Available') as RoomAsset['status'],
+                  cleaningStatus: (shouldAutoDirtySrv ? 'Dirty' : 'Clean') as RoomAsset['cleaningStatus'],
+                  currentBookingId: undefined,
+                  currentGuestName: undefined,
+                }
+              : rm
+          )
+        );
+
+        publishAuthoritativeStatePatch({
+          hotelId: selectedHotelId,
+          stateRevision: authRes.stateRevision,
+          bookings: authRes.bookings,
+          checkins: authRes.checkins,
+          invoices: authRes.invoices,
+          rooms: authRes.rooms,
+          vouchers: authRes.vouchers,
+          auditLogs: authRes.auditLogs,
+        });
+
+        if (shouldAutoDirtySrv) {
+          const newAutoTasks: HousekeepingTask[] = safeRoomNums.map((rn) => {
+            const rmObj = rooms.find((r) => r.number === rn);
+            return {
+              id: `HK-${Date.now()}-${rn}`,
+              roomId: rmObj?.id || `rm-${rn}`,
+              roomName: rmObj?.name || `Room ${rn}`,
+              roomNumber: rn,
+              category: rmObj?.category || 'Standard',
+              floor: rmObj?.floor || '1st Floor',
+              priority: 'High',
+              notes: `Post-Checkout Turnaround Cleaning & Inspection for Booking ${canonicalBkg.bookingNo} (${canonicalBkg.customerName})`,
+              description: `Post-Checkout Turnaround Cleaning & Inspection for Booking ${canonicalBkg.bookingNo} (${canonicalBkg.customerName})`,
+              taskType: 'Cleaning',
+              assignedTo: rmObj?.assignedStaff || 'Unassigned',
+              timing: `${todayStr} ${nowTimeStr}`,
+              status: 'Pending',
+              checklist: ['Strip & replace bedsheets', 'Sanitize bathroom & floor', 'Inspect mini-bar & restock water bottles'],
+              autoCreatedFromBookingId: canonicalBkg.id,
+            };
+          });
+          setTasks((prev) => [...newAutoTasks, ...prev]);
+        }
+
+        setCheckoutClearanceBooking(null);
+        setSelectedBookingForDrawer(null);
+        setActiveTab('invoice');
+        setInvoiceSubTab('all');
+        setInvoiceModalState({
+          booking: canonicalBkg,
+          scope: 'Booking + Other Services',
+          invoiceRecord: srvInvRec,
+        });
+        showToast(`Check-out complete! Invoice ${srvInvNo} finalized on server.`, 'success');
+        return;
+      } catch (err: any) {
+        showToast(err?.message || 'Checkout failed on server. Please retry.', 'error');
+        return;
+      }
+    }
 
     const newInvoiceRecord: InvoiceRecord = {
       id: resolvedInvId,
@@ -4556,6 +4769,54 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           : o;
       })
     );
+    if (hasAuthSessionToken() && updates.length > 0) {
+      const firstId = updates[0].id;
+      const newPaysToSend: Array<{ method: string; amount: number; reference?: string; notes?: string }> = [];
+      const seenPayIds = new Set<string>();
+      updates.forEach((u) => {
+        const prevOrd = posOrders.find((p) => p.id === u.id);
+        const prevLen = Array.isArray(prevOrd?.payments) ? prevOrd!.payments.length : 0;
+        const added = (u.payments || []).slice(prevLen);
+        added.forEach((p: any) => {
+          const pid = String(p?.id || '');
+          if (pid && seenPayIds.has(pid)) return;
+          if (pid) seenPayIds.add(pid);
+          const amt = Number(p?.amount) || 0;
+          if (amt > 0) {
+            newPaysToSend.push({
+              method: String(p.method || p.paymentMethod || 'Cash'),
+              amount: amt,
+              reference: p.reference,
+              notes: p.notes,
+            });
+          }
+        });
+      });
+      if (newPaysToSend.length > 0) {
+        callAuthoritativeBillingApi(
+          `/api/pos/orders/${encodeURIComponent(firstId)}/settle`,
+          {
+            hotelId: selectedHotelId,
+            orderIds: updates.map((u) => u.id),
+            payments: newPaysToSend,
+          },
+          { idempotencyKey: generateIdempotencyKey(`pos-settle-${firstId}`) }
+        )
+          .then((authRes) => {
+            publishAuthoritativeStatePatch({
+              hotelId: selectedHotelId,
+              stateRevision: authRes.stateRevision,
+              posOrders: authRes.posOrders,
+              auditLogs: authRes.auditLogs,
+            });
+          })
+          .catch((err: any) => {
+            showToast(err?.message || 'Failed to persist POS settlement on server.', 'error');
+          });
+        return;
+      }
+    }
+
     if (onUpdatePosOrders) {
       onUpdatePosOrders(
         appPosOrders.map((po) => {
@@ -4908,6 +5169,33 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         createdAt: enrichedOrder.dateTime || resolvedOrderDate,
       } as any),
     };
+
+    if (hasAuthSessionToken()) {
+      callAuthoritativeBillingApi(
+        '/api/pos/orders',
+        {
+          hotelId: selectedHotelId,
+          order: dbOrder,
+          applyGst: !enrichedOrder.isWithoutGst,
+          postToBookingId: effectiveBookingId,
+        },
+        { idempotencyKey: generateIdempotencyKey(`pos-create-${dbOrder.id}`) }
+      )
+        .then((authRes) => {
+          publishAuthoritativeStatePatch({
+            hotelId: selectedHotelId,
+            stateRevision: authRes.stateRevision,
+            posOrders: authRes.posOrders,
+            bookings: authRes.bookings,
+            checkins: authRes.checkins,
+            auditLogs: authRes.auditLogs,
+          });
+        })
+        .catch((err: any) => {
+          showToast(err?.message || 'Failed to save POS order to server.', 'error');
+        });
+      return;
+    }
 
     if (onUpdatePosOrders) {
       onUpdatePosOrders([dbOrder, ...appPosOrders]);
@@ -6013,6 +6301,30 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
                 kitchenStation: item.kitchenStation,
               };
               onUpdatePosItems(appPosItems.map((pi) => (pi.id === item.id ? dbItem : pi)));
+            }
+          }}
+          onUpdateAllMenuItems={(items) => {
+            setPosMenu(items);
+            if (onUpdatePosItems) {
+              const updatedById = new Map(
+                items.map((item) => [
+                  item.id,
+                  {
+                    ...(item as any),
+                    id: item.id,
+                    hotelId: selectedHotelId,
+                    code: item.code,
+                    name: item.name,
+                    category: item.category,
+                    price: item.price,
+                    taxRate: item.taxRate,
+                    isVeg: Boolean(item.isVeg),
+                    available: item.available !== false,
+                    kitchenStation: item.kitchenStation,
+                  } as PosItem,
+                ])
+              );
+              onUpdatePosItems(appPosItems.map((pi) => updatedById.get(pi.id) || pi));
             }
           }}
           onDeleteMenuItem={(itemId) => {

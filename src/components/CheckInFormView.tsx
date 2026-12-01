@@ -30,6 +30,12 @@ import { collectStayCharges } from '../utils/folioCollector';
 import { defaultGrcTerms, renderGrcHtml } from '../utils/printTemplates';
 import { openPrintWindow } from '../utils/printDocument';
 import { getPmsData } from '../utils/dummyData';
+import {
+  callAuthoritativeBillingApi,
+  generateIdempotencyKey,
+  hasAuthSessionToken,
+  publishAuthoritativeStatePatch,
+} from '../utils/billingApi';
 import { sendCheckInWelcomeEmail } from '../utils/pmsEmailDispatcher';
 import { isValidEmailAddress } from '../utils/bookingEmailService';
 import {
@@ -428,30 +434,12 @@ export default function CheckInFormView({
   const serviceAmountOf = (s: WaterBottleRecord) => Math.max(0, Number(s.configuredAmount ?? s.chargeAmount ?? 0));
   const [folioFilter, setFolioFilter] = useState<'active' | 'checkedout' | 'all'>('active');
   const [folioDatePreset, setFolioDatePreset] = useState<'today' | 'yesterday' | 'this_week' | 'this_month' | 'all' | 'custom'>('today');
-  const [folioFromDate, setFolioFromDate] = useState<string>(() => {
-    try {
-      return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
-    } catch {
-      return new Date().toISOString().slice(0, 10);
-    }
-  });
-  const [folioToDate, setFolioToDate] = useState<string>(() => {
-    try {
-      return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
-    } catch {
-      return new Date().toISOString().slice(0, 10);
-    }
-  });
+  const [folioFromDate, setFolioFromDate] = useState<string>(() => getTodayDateStr());
+  const [folioToDate, setFolioToDate] = useState<string>(() => getTodayDateStr());
 
   const applyFolioDatePreset = (preset: 'today' | 'yesterday' | 'this_week' | 'this_month' | 'all') => {
     setFolioDatePreset(preset);
-    let today = '';
-    try {
-      today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
-    } catch {
-      today = new Date().toISOString().slice(0, 10);
-    }
-    const now = new Date();
+    const today = getTodayDateStr();
     if (preset === 'all') {
       setFolioFromDate('');
       setFolioToDate('');
@@ -459,11 +447,11 @@ export default function CheckInFormView({
       setFolioFromDate(today);
       setFolioToDate(today);
     } else if (preset === 'yesterday') {
-      const y = new Date(now.getTime() - 86400000).toISOString().slice(0, 10);
+      const y = addDaysYmd(today, -1);
       setFolioFromDate(y);
       setFolioToDate(y);
     } else if (preset === 'this_week') {
-      const w = new Date(now.getTime() - 6 * 86400000).toISOString().slice(0, 10);
+      const w = addDaysYmd(today, -6);
       setFolioFromDate(w);
       setFolioToDate(today);
     } else if (preset === 'this_month') {
@@ -545,12 +533,8 @@ export default function CheckInFormView({
   // 3. ID Details state
   const [idType, setIdType] = useState('Aadhaar');
   const [idNumber, setIdNumber] = useState('');
-  const [cformFromDate, setCformFromDate] = useState(() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 30);
-    return d.toISOString().substring(0, 10);
-  });
-  const [cformToDate, setCformToDate] = useState(() => new Date().toISOString().substring(0, 10));
+  const [cformFromDate, setCformFromDate] = useState(() => addDaysYmd(getTodayDateStr(), -30));
+  const [cformToDate, setCformToDate] = useState(() => getTodayDateStr());
 
   // 4. Additional Guests state (unlimited)
   const [secondaryGuests, setSecondaryGuests] = useState<SecondaryGuest[]>([]);
@@ -4363,6 +4347,280 @@ export default function CheckInFormView({
       }
       return r;
     });
+    const isBrandNewCheckIn = !checkins.some(c => c.id === newCheckIn.id);
+    const waterBottleRecordsToSave: WaterBottleRecord[] = [];
+    const waterInvMovementsToSave: InventoryStockMovement[] = [];
+    if (!editingCheckIn && totalRequestedWaterBottles > 0 && waterBottleInventoryProduct) {
+      const prevStock = Number(waterBottleInventoryProduct.currentStock) || 0;
+      const newStock = Math.max(0, prevStock - totalRequestedWaterBottles);
+      const noteParts: string[] = [];
+      if (complimentaryWaterBottles > 0) noteParts.push(`${complimentaryWaterBottles} Complimentary`);
+      if (chargeableWaterBottles > 0) noteParts.push(`${chargeableWaterBottles} Chargeable @ ₹${effectiveChargeableWaterRate}`);
+      waterInvMovementsToSave.push({
+        id: `MOV-WB-CI-${Date.now()}`,
+        productId: waterBottleInventoryProduct.id,
+        productName: waterBottleInventoryProduct.name,
+        type: 'OUT' as const,
+        quantity: totalRequestedWaterBottles,
+        previousStock: prevStock,
+        newStock,
+        date: checkInDate,
+        time: new Date().toLocaleTimeString(),
+        referenceType: 'Housekeeping' as any,
+        referenceId: newCheckIn.id,
+        notes: `Water Bottles (${noteParts.join(' + ')}) issued at Check-In for Room ${primaryRoom} (${guestName})`,
+        performedBy: autoDetectedCheckedInBy,
+        hotelId: activeHotelId,
+      } as unknown as InventoryStockMovement);
+      if (complimentaryWaterBottles > 0) {
+        waterBottleRecordsToSave.push({
+          id: `WB-COMP-${Date.now()}`,
+          hotelId: activeHotelId,
+          roomNumber: primaryRoom,
+          guestName,
+          checkInId: newCheckIn.id,
+          checkinId: newCheckIn.id,
+          bookingId: effectiveBooking?.id,
+          quantity: complimentaryWaterBottles,
+          type: 'Complimentary',
+          isChargeable: false,
+          unitPrice: 0,
+          totalAmount: 0,
+          chargeAmount: 0,
+          date: checkInDate,
+          dateTime: `${checkInDate} ${arrivalTime}`,
+          deliveredBy: autoDetectedCheckedInBy,
+        } as WaterBottleRecord);
+      }
+      if (chargeableWaterBottles > 0) {
+        waterBottleRecordsToSave.push({
+          id: chgWaterRecordId || `WB-CHG-${Date.now() + 1}`,
+          hotelId: activeHotelId,
+          roomNumber: primaryRoom,
+          guestName,
+          checkInId: newCheckIn.id,
+          checkinId: newCheckIn.id,
+          bookingId: effectiveBooking?.id,
+          quantity: chargeableWaterBottles,
+          extraChargeableCount: chargeableWaterBottles,
+          type: 'Chargeable',
+          isChargeable: true,
+          unitPrice: effectiveChargeableWaterRate,
+          ratePerBottle: effectiveChargeableWaterRate,
+          totalAmount: chargeableWaterTotal,
+          chargeAmount: chargeableWaterTotal,
+          date: checkInDate,
+          dateTime: `${checkInDate} ${arrivalTime}`,
+          deliveredBy: autoDetectedCheckedInBy,
+        } as WaterBottleRecord);
+      }
+    }
+
+    const existingPrimaryInvForStayPre = (invoices || []).find(
+      i => !i.isSeparateInvoice && (i.bookingId === newCheckIn.id || i.checkInId === newCheckIn.id)
+    );
+    const existingInvIsNoGstPre = existingPrimaryInvForStayPre
+      ? existingPrimaryInvForStayPre.isWithoutGst === true ||
+        (existingPrimaryInvForStayPre.gstRate !== undefined && Number(existingPrimaryInvForStayPre.gstRate) <= 0) ||
+        (existingPrimaryInvForStayPre.gstRate === undefined && Number(existingPrimaryInvForStayPre.gst || 0) <= 0)
+      : false;
+    const requestedCheckInNoGstPre = checkInGstMode === 'non_gst' || gstPercent <= 0;
+    const mustCreateSeparateInvAtCheckInPre =
+      Boolean(existingPrimaryInvForStayPre) && !editingCheckIn && existingInvIsNoGstPre !== requestedCheckInNoGstPre;
+    const existingPrimaryIsFinalizedPre = Boolean(
+      existingPrimaryInvForStayPre &&
+        (existingPrimaryInvForStayPre.isFinalInvoice === true ||
+          existingPrimaryInvForStayPre.invoiceStatus === 'Finalized')
+    );
+
+    let authoritativeCheckInResult: GuestCheckIn = newCheckIn;
+
+    if (hasAuthSessionToken()) {
+      const serverBookingPayload: Booking = effectiveBooking
+        ? {
+            ...effectiveBooking,
+            hotelId: effectiveBooking.hotelId || activeHotelId,
+            isCheckedIn: true,
+            isCompleted: false,
+            status: effectiveBooking.status === 'Cancelled' ? effectiveBooking.status : ('Confirmed' as const),
+            guestName,
+            dob: dob || effectiveBooking.dob,
+            mobile,
+            email: emailAddress || effectiveBooking.email,
+            emailAddress: emailAddress || effectiveBooking.emailAddress,
+            aadhaarNumber: idType === 'Aadhaar' ? idNumber : (effectiveBooking.aadhaarNumber || ''),
+            passportNumber: idType === 'Passport' ? idNumber : (effectiveBooking.passportNumber || ''),
+            address: composeFullAddress(address, city, state) || effectiveBooking.address,
+            nationality: nationality || effectiveBooking.nationality,
+            mealPlan,
+            checkInDate,
+            checkOutDate,
+            nights: isSameDayStay ? 1 : stayNights,
+            adults: Number(adults) || 1,
+            children: Number(children) || 0,
+            roomNumber: checkInMode === 'group' ? groupRooms.map(gr => gr.roomNumber).join(', ') : primaryRoom,
+            roomType: (roomType || effectiveBooking.roomType) as any,
+            bookedRooms: finalBookedRooms,
+            roomSubtotal: effectiveRoomChargesTotal,
+            bookingAmount: effectiveRoomChargesTotal,
+            discount: isNcStay ? 0 : ((discountEnabled || manualDiscount > 0 || settlementEnabled) ? totalEffectiveDiscount : 0),
+            discountAmount: isNcStay ? 0 : ((discountEnabled || manualDiscount > 0 || settlementEnabled) ? totalEffectiveDiscount : 0),
+            gstRate: isNcStay || checkInGstMode === 'non_gst' ? 0 : gstPercent,
+            gstAmount: isNcStay ? 0 : gstTax,
+            isWithoutGst: isNcStay || checkInGstMode === 'non_gst',
+            gstInvoice: !isNcStay && checkInGstMode !== 'non_gst',
+            roomRateIncludesGst: !isNcStay && checkInGstMode === 'including_gst',
+            ...(isNcStay ? { isNc: true } : { isNc: false }),
+            companyName: companyName || undefined,
+            gstNumber: gstNumber || undefined,
+            checkedInBy: autoDetectedCheckedInBy,
+            checkInTimestamp: resolvedCheckInTimestamp,
+          }
+        : {
+            id: newCheckIn.id,
+            hotelId: activeHotelId,
+            guestName,
+            dob: dob || undefined,
+            mobile,
+            email: emailAddress || 'direct.walkin@grandpavilion.in',
+            emailAddress: emailAddress || undefined,
+            aadhaarNumber: idType === 'Aadhaar' ? idNumber : '',
+            passportNumber: idType === 'Passport' ? idNumber : '',
+            address: composeFullAddress(address, city, state),
+            nationality,
+            mealPlan,
+            voucherNumber: voucherNumber || undefined,
+            travelAgentId: selectedAgentId || undefined,
+            travelAgentName: resolvedAgentLabel,
+            checkInDate,
+            checkOutDate,
+            nights: stayNights,
+            adults: Number(adults) || 1,
+            children: Number(children) || 0,
+            roomNumber: checkInMode === 'group' ? groupRooms.map(gr => gr.roomNumber).join(', ') : primaryRoom,
+            roomType: roomType as any,
+            bookedRooms: finalBookedRooms,
+            isGroupCheckIn: checkInMode === 'group' || bookingCategory === 'group',
+            ...({
+              bookingCategory,
+              bookingType: bookingCategoryToDisplayType(bookingCategory),
+              eventVenueName: bookingCategory === 'event' && eventVenueName.trim() ? eventVenueName.trim() : undefined,
+            } as any),
+            bookingDate: walkInBookingDate || getTodayDateStr(),
+            roomSubtotal: effectiveRoomChargesTotal,
+            bookingAmount: effectiveRoomChargesTotal,
+            discount: isNcStay ? 0 : ((discountEnabled || manualDiscount > 0 || settlementEnabled) ? totalEffectiveDiscount : 0),
+            discountAmount: isNcStay ? 0 : ((discountEnabled || manualDiscount > 0 || settlementEnabled) ? totalEffectiveDiscount : 0),
+            gstRate: isNcStay || checkInGstMode === 'non_gst' ? 0 : gstPercent,
+            gstAmount: isNcStay ? 0 : gstTax,
+            isWithoutGst: isNcStay || checkInGstMode === 'non_gst',
+            gstInvoice: !isNcStay && checkInGstMode !== 'non_gst',
+            roomRateIncludesGst: !isNcStay && checkInGstMode === 'including_gst',
+            ...(isNcStay ? { isNc: true } : { isNc: false }),
+            advanceAmount: isNcStay ? 0 : (advanceAmount + effectiveDeskReceivedNow),
+            paymentMethod: (isNcStay ? 'Cash' : (isHybridCheckInPay && activeCheckInSplits.length > 0 ? activeCheckInSplits[0].method : paymentMethod)) as PaymentMethod,
+            bookingSource: resolvedWalkInSource,
+            status: 'Confirmed',
+            paymentStatus:
+              isNcStay || effectivePendingBalance <= 0
+                ? 'Fully Paid'
+                : advanceAmount + effectiveDeskReceivedNow > 0
+                ? 'Partially Paid'
+                : 'Unpaid',
+            isCheckedIn: true,
+            companyName: companyName || undefined,
+            gstNumber: gstNumber || undefined,
+            checkedInBy: autoDetectedCheckedInBy,
+            checkInTimestamp: resolvedCheckInTimestamp,
+          };
+
+      const targetNegotiated = Number(settlementTargetInput);
+      try {
+        const authRes = await callAuthoritativeBillingApi(
+          '/api/billing/stays/checkin',
+          {
+            hotelId: activeHotelId,
+            bookingId: serverBookingPayload.id,
+            booking: serverBookingPayload,
+            checkin: newCheckIn,
+            checkInDate,
+            checkOutDate,
+            roomRate: newCheckIn.roomRate,
+            gstMode:
+              isNcStay || checkInGstMode === 'non_gst'
+                ? 'non_gst'
+                : checkInGstMode === 'including_gst'
+                ? 'including_gst'
+                : 'gst_extra',
+            gstRate: isNcStay || checkInGstMode === 'non_gst' ? 0 : gstPercent,
+            discountType: 'flat',
+            discountValue: isNcStay
+              ? 0
+              : discountEnabled || manualDiscount > 0 || settlementEnabled
+              ? totalEffectiveDiscount
+              : 0,
+            ...(settlementEnabled && Number.isFinite(targetNegotiated) && targetNegotiated > 0
+              ? { negotiatedTargetGrandTotal: targetNegotiated }
+              : {}),
+            ...(waterBottleInventoryProduct && totalRequestedWaterBottles > 0 && !editingCheckIn
+              ? {
+                  waterProductId: waterBottleInventoryProduct.id,
+                  waterDeductQty: totalRequestedWaterBottles,
+                  waterBottleRecords: waterBottleRecordsToSave,
+                  inventoryMovements: waterInvMovementsToSave,
+                }
+              : {}),
+            generateCheckinInvoice:
+              !isNcStay && (!existingPrimaryIsFinalizedPre || mustCreateSeparateInvAtCheckInPre),
+          },
+          { idempotencyKey: generateIdempotencyKey(`checkin-${newCheckIn.id}-${editingCheckIn ? 'edit' : 'new'}`) }
+        );
+        authoritativeCheckInResult = (authRes?.checkin as GuestCheckIn) || newCheckIn;
+        publishAuthoritativeStatePatch({
+          hotelId: activeHotelId,
+          stateRevision: authRes.stateRevision,
+          checkins: authRes.checkins,
+          bookings: authRes.bookings,
+          rooms: authRes.rooms,
+          invoices: authRes.invoices,
+          waterBottles: authRes.waterBottles,
+          inventoryProducts: authRes.inventoryProducts,
+          inventoryStockMovements: authRes.inventoryStockMovements,
+          auditLogs: authRes.auditLogs,
+        });
+      } catch (err: any) {
+        showToast(err?.message || 'Could not complete Check-In on server. Please retry.', 'error');
+        return;
+      }
+
+      if (isBrandNewCheckIn && isValidEmailAddress((authoritativeCheckInResult as any).email)) {
+        void sendCheckInWelcomeEmail({
+          hotelId: hotelSettings?.id,
+          bookingId: authoritativeCheckInResult.id,
+          hotelName: hotelSettings?.name || 'DirectStay Hotel',
+          hotelPhone: hotelSettings?.phoneNumber || (hotelSettings as any)?.phone || '',
+          hotelAddress: hotelSettings?.address || '',
+          guestName: authoritativeCheckInResult.guestName,
+          roomNumber: authoritativeCheckInResult.roomNumber,
+          roomType: authoritativeCheckInResult.roomType,
+          checkInDate: authoritativeCheckInResult.checkInDate,
+          checkOutDate: authoritativeCheckInResult.checkOutDate,
+          checkOutTime: String((hotelSettings as any)?.checkOutTime || '11:00 AM'),
+          wifiName: String((hotelSettings as any)?.wifiName || ''),
+          wifiPassword: String((hotelSettings as any)?.wifiPassword || ''),
+          recipientEmail: String((authoritativeCheckInResult as any).email),
+        });
+      }
+      if (!editingCheckIn && totalRequestedWaterBottles > 0 && waterBottleInventoryProduct) {
+        const remStock = Math.max(0, (Number(waterBottleInventoryProduct.currentStock) || 0) - totalRequestedWaterBottles);
+        const minAlert = Number((waterBottleInventoryProduct as any).minStockAlert ?? 5) || 5;
+        if (remStock === 0) {
+          showToast('Check-In completed! Note: Water Bottle stock in Inventory is now 0.', 'warning');
+        } else if (remStock <= minAlert) {
+          showToast(`Low Stock Alert: Only ${remStock} water bottle(s) remaining in Inventory.`, 'warning');
+        }
+      }
+    } else {
     onUpdateRooms(updatedRooms);
 
     // Update existing reservation or create mirrored walk-in booking record (never duplicate an existing reservation)
@@ -4563,7 +4821,6 @@ export default function CheckInFormView({
     }
 
     // Save check-in (replace if same ID existed, otherwise append)
-    const isBrandNewCheckIn = !checkins.some(c => c.id === newCheckIn.id);
     const updatedCheckinsList = [
       ...checkins.filter(c => c.id !== newCheckIn.id),
       newCheckIn
@@ -4786,6 +5043,7 @@ export default function CheckInFormView({
         ? `Updated stay details for ${guestName} (${newCheckIn.id}) in Room ${allocatedRoomNumbers.join(', ')} [By ${autoDetectedCheckedInBy}].`
         : `Guest ${guestName} (${newCheckIn.id}) checked in to Room ${allocatedRoomNumbers.join(', ')} for ${stayNights} night(s) [By ${autoDetectedCheckedInBy} at ${resolvedCheckInTimestamp}].`
     );
+    }
 
     if (editingCheckIn) {
       showToast(`Stay & Walk-In details updated for ${guestName} (Room ${primaryRoom}).`, 'success');
@@ -4796,20 +5054,20 @@ export default function CheckInFormView({
     }
 
     // Set printable card active & inline confirmation after backend check
-    setActivePrintDocument(newCheckIn);
+    setActivePrintDocument(authoritativeCheckInResult);
     setInlineBookingSuccess({
-      id: newCheckIn.id,
+      id: authoritativeCheckInResult.id,
       actionLabel: editingCheckIn
         ? 'Stay Updated'
         : effectiveBooking
         ? 'Reservation Check-In Completed'
         : 'Guest Checked In',
-      guestName: newCheckIn.guestName,
-      roomsLabel: newCheckIn.roomNumber,
-      checkInDate: newCheckIn.checkInDate,
-      checkOutDate: newCheckIn.checkOutDate,
-      totalAmount: newCheckIn.totalAmount || finalAmount,
-      paidAmount: Number(newCheckIn.advanceAmount || 0) + Number(newCheckIn.cashAmountPaid || 0) + Number(newCheckIn.onlineAmountPaid || 0),
+      guestName: authoritativeCheckInResult.guestName,
+      roomsLabel: authoritativeCheckInResult.roomNumber,
+      checkInDate: authoritativeCheckInResult.checkInDate,
+      checkOutDate: authoritativeCheckInResult.checkOutDate,
+      totalAmount: authoritativeCheckInResult.totalAmount || finalAmount,
+      paidAmount: Number(authoritativeCheckInResult.advanceAmount || 0) + Number(authoritativeCheckInResult.cashAmountPaid || 0) + Number(authoritativeCheckInResult.onlineAmountPaid || 0),
       status: 'Checked-In',
       bookingCategory,
     });

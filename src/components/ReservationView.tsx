@@ -873,7 +873,7 @@ export default function ReservationView({
   const multiRoomsNightlySum = multiRoomSelections.reduce((sum, mr) => {
     const rmRate = Number(mr.rate) || 0;
     const exBed = mr.hasExtraBed ? (Math.max(1, Number(mr.extraBedCount) || 1) * (Number(mr.extraBedRate) || 0)) : 0;
-    const exPax = (Number(mr.extraGuestsCount) || 0) * (Number(mr.extraBedRate) || activeExtraPersonRate);
+    const exPax = (Number(mr.extraGuestsCount) || 0) * (Number((mr as any).extraPersonRate) || activeExtraPersonRate);
     return sum + rmRate + exBed + exPax;
   }, 0);
   const totalRoomPrice = isMultiRoomMode && multiRoomSelections.length > 0
@@ -1772,7 +1772,16 @@ export default function ReservationView({
         transactionId: transactionId.trim() || undefined,
         notes: notes.trim() || editingBooking.notes,
         bookingAmount: bookingPrice,
-        extraPersonChargeApplied: singleModeExtraPaxPerNight * Math.max(1, nightsCount),
+        roomSubtotal: !resolvedBookedRooms
+          ? Math.max(0, Math.round(roomPrice * Math.max(1, nightsCount) * 100) / 100)
+          : undefined,
+        discountAmount:
+          !resolvedBookedRooms && discount > 0
+            ? Math.max(0, Math.round(discount * 100) / 100)
+            : editingBooking.discountAmount,
+        extraPersonChargeApplied: !resolvedBookedRooms
+          ? singleModeExtraPaxPerNight * Math.max(1, nightsCount)
+          : 0,
         gstRate: bookingGstMode === 'non_gst' ? 0 : bookingGstRate,
         gstAmount: calculatedBookingGst,
         isWithoutGst: bookingGstMode === 'non_gst' || bookingGstRate <= 0,
@@ -1982,7 +1991,15 @@ export default function ReservationView({
         notes: notes.trim() || 'Advance Booking',
         isCheckedIn: false,
         bookingAmount: bookingPrice,
-        extraPersonChargeApplied: singleModeExtraPaxPerNight * Math.max(1, nightsCount),
+        roomSubtotal: !resolvedBookedRooms
+          ? Math.max(0, Math.round(roomPrice * Math.max(1, nightsCount) * 100) / 100)
+          : undefined,
+        ...(!resolvedBookedRooms && discount > 0
+          ? { discountAmount: Math.max(0, Math.round(discount * 100) / 100) }
+          : {}),
+        extraPersonChargeApplied: !resolvedBookedRooms
+          ? singleModeExtraPaxPerNight * Math.max(1, nightsCount)
+          : 0,
         gstRate: bookingGstMode === 'non_gst' ? 0 : bookingGstRate,
         gstAmount: calculatedBookingGst,
         isWithoutGst: bookingGstMode === 'non_gst' || bookingGstRate <= 0,

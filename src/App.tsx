@@ -77,6 +77,7 @@ import {
   findMatchingSeoRedirect,
 } from './utils/seoManager';
 import { Sparkles, Calendar, Shield, RefreshCw, Cloud, Database, CheckCircle2, ChevronRight, AlertTriangle, ArrowLeft, Home, Bell, CheckCheck, Clock, ExternalLink, XCircle, Info, X } from 'lucide-react';
+import { subscribeAuthoritativeStatePatch } from './utils/billingApi';
 
 
 type SuperAdminSubTabType = 'dashboard' | 'hotels' | 'packages' | 'users' | 'leads' | 'website' | 'blogs' | 'pages';
@@ -1371,6 +1372,58 @@ export default function App() {
       window.removeEventListener('focus', handleCrossTabSync);
     };
   }, []);
+
+  // Merge authoritative backend billing patches into App root state without triggering redundant /api/db/sync
+  useEffect(() => {
+    const mergeHotelScoped = <T extends { hotelId?: string }>(
+      prev: T[],
+      incoming: T[] | undefined,
+      hotelId: string
+    ): T[] | null => {
+      if (!Array.isArray(incoming)) return null;
+      const others = prev.filter(item => (item?.hotelId || 'hotel-1') !== hotelId);
+      const stamped = incoming.map(item => ({ ...item, hotelId: item?.hotelId || hotelId }));
+      return [...others, ...stamped];
+    };
+
+    return subscribeAuthoritativeStatePatch(patch => {
+      const targetHotelId = patch.hotelId || selectedHotelId || 'hotel-1';
+      const cachePatch: Record<string, any> = {};
+      const applyCollection = <T extends { hotelId?: string }>(
+        incoming: T[] | undefined,
+        setter: React.Dispatch<React.SetStateAction<T[]>>,
+        cacheKey: string
+      ) => {
+        if (!Array.isArray(incoming)) return;
+        setter(prev => {
+          const merged = mergeHotelScoped(prev, incoming, targetHotelId);
+          if (!merged) return prev;
+          cachePatch[cacheKey] = merged;
+          return merged;
+        });
+      };
+
+      applyCollection(patch.bookings, setRawBookings, 'bookings');
+      applyCollection(patch.checkins, setRawCheckins, 'checkins');
+      applyCollection(patch.invoices, setRawInvoices, 'invoices');
+      applyCollection(patch.rooms, setRawRooms, 'rooms');
+      applyCollection(patch.posOrders, setRawPosOrders, 'posOrders');
+      applyCollection(patch.vouchers, setRawFinanceVouchers, 'vouchers');
+      applyCollection(patch.waterBottles, setRawWaterBottles, 'waterBottles');
+      applyCollection(patch.auditLogs, setRawAuditLogs, 'auditLogs');
+      applyCollection(patch.notifications, setRawNotifications, 'notifications');
+      applyCollection(patch.expenses, setRawExpenses, 'expenses');
+      applyCollection(patch.pettyCash, setRawPettyCash, 'pettyCash');
+      applyCollection(patch.inventoryProducts, setRawInventoryProducts, 'inventoryProducts');
+      applyCollection(patch.inventoryStockMovements, setRawInventoryStockMovements, 'inventoryStockMovements');
+
+      queueMicrotask(() => {
+        if (Object.keys(cachePatch).length > 0) {
+          savePmsData(cachePatch, true);
+        }
+      });
+    });
+  }, [selectedHotelId]);
 
   // Keep browser URL synchronized with active dashboard navigation state
   useEffect(() => {
@@ -3870,6 +3923,8 @@ export default function App() {
             checkins={checkins}
             staff={staff}
             invoices={invoices}
+            posOrders={posOrders}
+            waterBottles={waterBottles}
             hotelSettings={hotelSettings}
             onCheckIn={handleSetSelectedForCheckin}
             onCheckOut={handleSetSelectedForInvoice}
@@ -3935,9 +3990,12 @@ export default function App() {
           <CalendarBookingView
             rooms={rooms}
             bookings={bookings}
+            checkins={checkins}
+            hotelSettings={hotelSettings}
             setActiveTab={setActiveTab}
             setFrontDeskSubTab={setFrontDeskSubTab}
             onUpdateBookings={handleUpdateBookings}
+            onUpdateCheckins={handleUpdateCheckins}
             onUpdateRooms={handleUpdateRooms}
             onAddAuditLog={handleAddAuditLogDirectly}
             allowBackDatedCheckIn={Boolean(hotelSettings?.allowBackDatedCheckIn)}
@@ -5014,6 +5072,8 @@ export default function App() {
           rooms={hotelRooms}
           checkins={hotelCheckins}
           orders={hotelOrders}
+          isGstEnabled={(targetMenuHotel as any).isGstEnabled ?? hotelSettings?.isGstEnabled}
+          foodGstRate={(targetMenuHotel as any).foodGstRate ?? hotelSettings?.foodGstRate}
           onUpdateOrders={updated => {
             const others = rawPosOrders.filter(o => (o.hotelId || 'hotel-1') !== menuHotelId);
             const merged = [...others, ...updated.map(o => ({ ...o, hotelId: menuHotelId }))];

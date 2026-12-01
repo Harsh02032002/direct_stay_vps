@@ -187,12 +187,12 @@ export function getPresetDateRange(
       return wrapRange(addDaysIst(today, -6), today);
     case 'thisWeek': {
       const parts = getIstDateParts();
-      const dt = new Date(`${parts.ymd}T00:00:00`);
-      const day = dt.getDay();
-      const diff = dt.getDate() - day + (day === 0 ? -6 : 1);
-      dt.setDate(diff);
-      const monStr = dt.toISOString().slice(0, 10);
-      return wrapRange(monStr, today);
+      const istMidnightUtc = new Date(
+        Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day))
+      );
+      const dow = istMidnightUtc.getUTCDay();
+      const offsetToMonday = -(dow === 0 ? 6 : dow - 1);
+      return wrapRange(addDaysIst(today, offsetToMonday), today);
     }
     case 'thisMonth': {
       const parts = getIstDateParts();

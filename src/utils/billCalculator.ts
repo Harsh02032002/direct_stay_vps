@@ -199,7 +199,19 @@ export const r2 = (n: unknown): number => {
   if (!Number.isFinite(v)) return 0;
   // Half-up (away from zero) on paise with a tiny epsilon so 1.005 => 1.01 — identical rule in PHP port.
   const sign = v < 0 ? -1 : 1;
-  return (sign * Math.floor(Math.abs(v) * 100 + 0.5 + 1e-6)) / 100;
+  const rounded = (sign * Math.floor(Math.abs(v) * 100 + 0.5 + 1e-6)) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
+};
+
+/** Exact integer paise helper for drift-free summation & subtraction across billing lines. */
+export const toPaise = (n: unknown): number => {
+  const p = Math.round(r2(n) * 100);
+  return Object.is(p, -0) ? 0 : p;
+};
+
+export const fromPaise = (paise: number): number => {
+  const v = Math.round(paise) / 100;
+  return Object.is(v, -0) ? 0 : v;
 };
 
 const num = (v: unknown, fallback = 0): number => {
@@ -339,94 +351,121 @@ export function calculateBill(input: BillInput): BillResult {
     return { ...c, amount: amt, preTax, gstRate: rate };
   });
 
-  const totalsByKind = KIND_ORDER.reduce((acc, k) => {
+  const totalsByKindPaise = KIND_ORDER.reduce((acc, k) => {
     acc[k] = 0;
     return acc;
   }, {} as Record<BillChargeKind, number>);
   priced.forEach((p) => {
-    totalsByKind[p.kind] = r2(totalsByKind[p.kind] + p.preTax);
+    totalsByKindPaise[p.kind] += toPaise(p.preTax);
   });
+  const totalsByKind = KIND_ORDER.reduce((acc, k) => {
+    acc[k] = fromPaise(totalsByKindPaise[k]);
+    return acc;
+  }, {} as Record<BillChargeKind, number>);
 
-  const subtotal = r2(priced.reduce((sum, p) => sum + p.preTax, 0));
-  const discount = Math.min(subtotal, Math.max(0, r2(input.discount || 0)));
+  const subtotalPaise = priced.reduce((sum, p) => sum + toPaise(p.preTax), 0);
+  const subtotal = fromPaise(subtotalPaise);
+  const discountPaise = Math.min(subtotalPaise, Math.max(0, toPaise(input.discount || 0)));
+  const discount = fromPaise(discountPaise);
 
-  // 2. Group taxable by GST rate (slab), room slab first
+  // 2. Group taxable by GST rate (slab), room slab first (integer paise accumulation)
   const roomRate = gstRateFor('room', gstEnabled, s);
   const slabOrder: number[] = [];
-  const slabBase = new Map<number, number>();
+  const slabBasePaise = new Map<number, number>();
   priced.forEach((p) => {
-    if (!slabBase.has(p.gstRate)) {
-      slabBase.set(p.gstRate, 0);
+    if (!slabBasePaise.has(p.gstRate)) {
+      slabBasePaise.set(p.gstRate, 0);
       slabOrder.push(p.gstRate);
     }
-    slabBase.set(p.gstRate, r2((slabBase.get(p.gstRate) || 0) + p.preTax));
+    slabBasePaise.set(p.gstRate, (slabBasePaise.get(p.gstRate) || 0) + toPaise(p.preTax));
   });
   slabOrder.sort((a, b) => (a === roomRate ? -1 : b === roomRate ? 1 : b - a));
 
   // 3. Apply discount (room slab first)
-  let remainingDisc = discount;
-  const slabTaxable = new Map<number, number>();
+  let remainingDiscPaise = discountPaise;
+  const slabTaxablePaise = new Map<number, number>();
   slabOrder.forEach((rate) => {
-    const base = slabBase.get(rate) || 0;
-    const cut = Math.min(base, remainingDisc);
-    remainingDisc = r2(remainingDisc - cut);
-    slabTaxable.set(rate, r2(base - cut));
+    const basePaise = slabBasePaise.get(rate) || 0;
+    const cutPaise = Math.min(basePaise, remainingDiscPaise);
+    remainingDiscPaise -= cutPaise;
+    slabTaxablePaise.set(rate, Math.max(0, basePaise - cutPaise));
   });
 
   // 4. Tax per slab (inclusive room slab keeps the exact gross)
   const taxRows: BillTaxRow[] = [];
   slabOrder.forEach((rate) => {
     if (rate <= 0) return;
-    const taxable = slabTaxable.get(rate) || 0;
-    let tax: number;
-    const grossInclusive =
-      s.roomRateIncludesGst && rate === roomRate && discount === 0
-        ? r2(priced.filter((p) => p.gstRate === rate && ROOM_KINDS.includes(p.kind)).reduce((x, p) => x + p.amount, 0))
+    const taxablePaise = slabTaxablePaise.get(rate) || 0;
+    const taxable = fromPaise(taxablePaise);
+    let taxPaise: number;
+    const grossInclusivePaise =
+      s.roomRateIncludesGst && rate === roomRate && discountPaise === 0
+        ? priced
+            .filter((p) => p.gstRate === rate && ROOM_KINDS.includes(p.kind))
+            .reduce((x, p) => x + toPaise(p.amount), 0)
         : 0;
-    const exclusivePart = r2(
-      priced.filter((p) => p.gstRate === rate && !ROOM_KINDS.includes(p.kind)).reduce((x, p) => x + p.preTax, 0)
-    );
-    if (grossInclusive > 0) {
-      const inclTaxable = r2(taxable - exclusivePart);
-      tax = r2(grossInclusive - inclTaxable + (exclusivePart * rate) / 100);
+    const exclusivePartPaise = priced
+      .filter((p) => p.gstRate === rate && !ROOM_KINDS.includes(p.kind))
+      .reduce((x, p) => x + toPaise(p.preTax), 0);
+    if (grossInclusivePaise > 0) {
+      const inclTaxablePaise = taxablePaise - exclusivePartPaise;
+      const exclusiveTaxPaise = toPaise((fromPaise(exclusivePartPaise) * rate) / 100);
+      taxPaise = Math.max(0, grossInclusivePaise - inclTaxablePaise + exclusiveTaxPaise);
     } else {
-      tax = r2((taxable * rate) / 100);
+      taxPaise = toPaise((taxable * rate) / 100);
     }
-    const cgst = r2(tax / 2);
-    const sgst = r2(tax - cgst);
-    taxRows.push({ rate, taxable, cgst, sgst, tax });
+    const tax = fromPaise(taxPaise);
+    const cgstPaise = toPaise(tax / 2);
+    const sgstPaise = taxPaise - cgstPaise;
+    taxRows.push({
+      rate,
+      taxable,
+      cgst: fromPaise(cgstPaise),
+      sgst: fromPaise(sgstPaise),
+      tax,
+    });
   });
 
-  const netSubtotal = r2(subtotal - discount);
+  const netSubtotalPaise = Math.max(0, subtotalPaise - discountPaise);
+  const netSubtotal = fromPaise(netSubtotalPaise);
   const taxableAmount =
     taxRows.length > 0
-      ? r2(taxRows.reduce((x, t) => x + t.taxable, 0))
+      ? fromPaise(taxRows.reduce((x, t) => x + toPaise(t.taxable), 0))
       : gstEnabled
       ? 0
       : netSubtotal;
-  const cgst = r2(taxRows.reduce((x, t) => x + t.cgst, 0));
-  const sgst = r2(taxRows.reduce((x, t) => x + t.sgst, 0));
-  const totalTax = r2(cgst + sgst);
-  const grandTotal = r2(netSubtotal + totalTax);
+  const cgstPaise = taxRows.reduce((x, t) => x + toPaise(t.cgst), 0);
+  const sgstPaise = taxRows.reduce((x, t) => x + toPaise(t.sgst), 0);
+  const cgst = fromPaise(cgstPaise);
+  const sgst = fromPaise(sgstPaise);
+  const totalTaxPaise = cgstPaise + sgstPaise;
+  const totalTax = fromPaise(totalTaxPaise);
+  const grandTotalPaise = netSubtotalPaise + totalTaxPaise;
+  const grandTotal = fromPaise(grandTotalPaise);
 
   const payments = (input.payments || [])
     .filter((p) => p && num(p.amount) !== 0)
     .slice()
     .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
-  const modeMap = new Map<string, { method: string; amount: number; count: number }>();
+  const modeMap = new Map<string, { method: string; amountPaise: number; count: number }>();
   payments.forEach((p) => {
     const mLabel = String(p.method || 'Cash').trim() || 'Cash';
     const key = mLabel.toUpperCase();
-    const cur = modeMap.get(key) || { method: mLabel, amount: 0, count: 0 };
-    cur.amount = r2(cur.amount + num(p.amount));
+    const cur = modeMap.get(key) || { method: mLabel, amountPaise: 0, count: 0 };
+    cur.amountPaise += toPaise(p.amount);
     cur.count += 1;
     modeMap.set(key, cur);
   });
-  const paymentsByMode = Array.from(modeMap.values());
-  const receipts = r2(payments.reduce((x, p) => x + num(p.amount), 0));
-  const diff = r2(grandTotal - receipts);
-  const balance = Math.max(0, diff);
-  const refundDue = Math.max(0, r2(-diff));
+  const paymentsByMode = Array.from(modeMap.values()).map((m) => ({
+    method: m.method,
+    amount: fromPaise(m.amountPaise),
+    count: m.count,
+  }));
+  const receiptsPaise = payments.reduce((x, p) => x + toPaise(p.amount), 0);
+  const receipts = fromPaise(receiptsPaise);
+  const diffPaise = grandTotalPaise - receiptsPaise;
+  const balance = fromPaise(Math.max(0, diffPaise));
+  const refundDue = fromPaise(Math.max(0, -diffPaise));
   const paymentStatus: BillResult['paymentStatus'] =
     grandTotal > 0 && balance <= 0 ? 'Paid' : receipts > 0 ? 'Partially Paid' : grandTotal <= 0 ? 'Paid' : 'Unpaid';
 
