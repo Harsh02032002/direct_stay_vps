@@ -155,6 +155,7 @@ export interface BookingRecord {
   children: number;
   checkInDate: string;
   checkOutDate: string;
+  isBackDated?: boolean;
   isOpenStay?: boolean;
   expectedArrivalTime?: string;
   checkInTime?: string;

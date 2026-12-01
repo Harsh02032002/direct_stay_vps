@@ -1076,7 +1076,7 @@ export function mapStandaloneCheckinToRecord(
   };
 }
 
-function mapRecordToAppBooking(rec: BookingRecord, hotelId: string, existing?: Booking): Booking {
+export function mapRecordToAppBooking(rec: BookingRecord, hotelId: string, existing?: Booking): Booking {
   const baseNote = rec.remarks || '';
   const notesWithFlag = rec.isOpenStay && !baseNote.includes('[OPEN-STAY]') ? `[OPEN-STAY] ${baseNote}`.trim() : baseNote;
   const primaryGuest = rec.guests?.[0];
@@ -1108,7 +1108,9 @@ function mapRecordToAppBooking(rec: BookingRecord, hotelId: string, existing?: B
       : existing?.paymentMethod || 'UPI') as any,
     bookingSource: existing?.bookingSource || (rec.source === 'WALK-IN' ? 'Walk-in' : (rec.source as any)) || 'Walk-in',
     status:
-      rec.status === 'Checked In'
+      rec.isCheckedOut || rec.status === 'Checked Out'
+        ? 'CheckedOut'
+        : rec.status === 'Checked In'
         ? 'Checked In'
         : rec.status === 'No-Show'
         ? ('No-Show' as any)
@@ -1118,7 +1120,7 @@ function mapRecordToAppBooking(rec: BookingRecord, hotelId: string, existing?: B
         ? (existing?.status === 'Advance' || existing?.status === 'In Process' || existing?.status === 'Waiting' ? existing.status : 'Pending')
         : 'Confirmed',
     isCheckedIn: rec.isCheckedIn,
-    isCompleted: rec.isCheckedOut,
+    isCompleted: rec.isCheckedOut || rec.status === 'Checked Out',
     bookingAmount: rec.roomSubtotal,
     gstRate: rec.gstInvoice && rec.taxRate > 0 ? rec.taxRate : 0,
     gstAmount: rec.gstInvoice && rec.taxRate > 0 ? rec.taxAmount : 0,
@@ -1169,7 +1171,7 @@ function mapRecordToAppBooking(rec: BookingRecord, hotelId: string, existing?: B
       expectedArrivalTime: rec.expectedArrivalTime,
       checkInTime: rec.checkInTime,
       checkOutTime: rec.checkOutTime,
-      isCheckedOut: rec.isCheckedOut,
+      isCheckedOut: rec.isCheckedOut || rec.status === 'Checked Out',
       roomNumbers: rec.roomNumbers,
       roomCategorySummary: rec.roomCategorySummary,
       requirements: rec.requirements,
@@ -3422,6 +3424,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       method: PaymentMethod;
       referenceNo: string;
       notes: string;
+      date?: string;
     }>;
     refundAmount: number;
     isFoodRoomSplitSettled?: boolean;
@@ -3438,13 +3441,14 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       actualDateStr: todayStr,
     });
 
+    const checkoutDate = effectiveCheckOutDate || todayStr;
     const newPaymentItems: PaymentRecordItem[] = payload.paymentsToRecord.map((p, idx) => ({
       id: `PAY-CO-${Date.now()}-${idx}`,
       bookingId: targetBkg.id,
       amount: r2(p.amount),
       paymentMethod: p.method,
       transactionId: p.referenceNo || `TXN-${Date.now()}`,
-      date: todayStr,
+      date: p.date || checkoutDate,
       time: nowTimeStr,
       recordedBy: loggedInUser || 'Reception Desk',
       notes: p.notes,
@@ -3465,7 +3469,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
 
     // Map ONLY newly added checkout charges to BillCharge[] (never duplicating existingServices!)
     const existingIds = new Set((targetBkg.otherServices || []).map((s) => s.id));
-    const trulyNewServices = (payload.addedServices || []).filter((s) => !existingIds.has(s.id));
+    const trulyNewServices = (payload.addedServices || []).filter((s) => !existingIds.has(s.id)).map((s) => ({ ...s, dateTime: checkoutDate }));
 
     const additionalCharges: BillCharge[] = trulyNewServices.map((s) => {
       const sv = String(s.serviceType || '').toLowerCase();
@@ -3489,7 +3493,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         kind,
         description: s.description,
         amount: r2(s.amount),
-        date: todayStr,
+        date: checkoutDate,
         roomNumber: s.roomNumber || targetBkg.roomNumbers[0] || '',
         sourceKey: `chk:${s.id}`,
       };
@@ -3508,7 +3512,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         id: `REF-CO-${targetBkg.id}`,
         amount: -r2(payload.refundAmount),
         method: newPaymentItems[0]?.paymentMethod || 'Cash',
-        date: todayStr,
+        date: checkoutDate,
         note: 'Checkout Excess Advance Refund',
       });
     }
@@ -3585,7 +3589,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
               amount: -r2(payload.refundAmount),
               paymentMethod: newPaymentItems[0]?.paymentMethod || 'UPI',
               transactionId: `REF-${Date.now().toString().slice(-6)}`,
-              date: todayStr,
+              date: checkoutDate,
               time: nowTimeStr,
               recordedBy: loggedInUser || 'Reception Desk',
               notes: 'Checkout excess advance refund',
@@ -3749,7 +3753,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           paymentMethod: effectivePayMethod,
           invoiceStatus: 'Finalized',
           isSuperseded: false,
-          createdAt: srvInv?.dateCreated || existingPrimaryInv?.createdAt || todayStr,
+          createdAt: srvInv?.dateCreated || existingPrimaryInv?.createdAt || checkoutDate,
           ledgerLines: srvBill.lines,
           taxRows: srvBill.taxRows,
           amountInWords: srvBill.amountInWords,
@@ -3897,7 +3901,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       paymentMethod: effectivePayMethod,
       invoiceStatus: 'Finalized',
       isSuperseded: false,
-      createdAt: existingPrimaryInv?.createdAt || todayStr,
+      createdAt: existingPrimaryInv?.createdAt || checkoutDate,
       ledgerLines: bill.lines,
       taxRows: bill.taxRows,
       amountInWords: bill.amountInWords,
@@ -3928,7 +3932,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           id: p.id,
           amount: r2(p.amount),
           paymentMethod: String(p.paymentMethod || 'Cash') as any,
-          date: String(p.date || todayStr).slice(0, 10),
+          date: String(p.date || checkoutDate).slice(0, 10),
           referenceNo: p.transactionId,
           notes: p.notes,
         }));
@@ -3957,7 +3961,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
             : updatedOtherServicesTotal > 0
             ? 'Booking + Other Services'
             : 'Only Booking',
-        dateCreated: existingPrimaryInv?.createdAt || todayStr,
+        dateCreated: existingPrimaryInv?.createdAt || checkoutDate,
         invoiceStatus: 'Finalized',
         extra: {
           bookingNo: updatedBooking.bookingNo,

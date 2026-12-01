@@ -1537,7 +1537,7 @@ export async function executeAuthoritativeCheckoutFinalize(
               dateCreated:
                 String(payload.invoiceDate || '').slice(0, 10) ||
                 (existingIsFinalized ? existing?.dateCreated : '') ||
-                (dbCheckin?.isBackDated === true && checkOutDate && checkOutDate < todayIst
+                (checkOutDate && checkOutDate < todayIst
                   ? checkOutDate
                   : existing?.dateCreated || todayIst),
               invoiceStatus: 'Finalized',
@@ -1631,13 +1631,13 @@ export async function executeAuthoritativeCheckoutFinalize(
                   ? [...priorRoomItems, ...mappedExplicitRoom]
                   : mappedExplicitRoom
                 : priorForRoom > 0
-                ? [{ id: `pay-room-${Date.now()}`, amount: priorForRoom, method: deriveMethodSummary(bill.paymentItems), date: todayIst, note: 'Room Bill Settlement' }]
+                ? [{ id: `pay-room-${Date.now()}`, amount: priorForRoom, method: deriveMethodSummary(bill.paymentItems), date: checkOutDate, note: 'Room Bill Settlement' }]
                 : [];
             const foodPays: BillPayment[] =
               mappedExplicitFood.length > 0
                 ? mappedExplicitFood
                 : priorForFood > 0
-                ? [{ id: `pay-food-${Date.now()}`, amount: priorForFood, method: deriveMethodSummary(bill.paymentItems), date: todayIst, note: 'Food Bill Settlement' }]
+                ? [{ id: `pay-food-${Date.now()}`, amount: priorForFood, method: deriveMethodSummary(bill.paymentItems), date: checkOutDate, note: 'Food Bill Settlement' }]
                 : [];
 
             const roomFinalBill = calculateBill({

@@ -1,4 +1,5 @@
 import { r2 } from './billCalculator';
+import { collectCanonicalStayPayments, normalizePaymentDateYmd } from './canonicalPayments';
 import type {
   BookingRecord,
   FinanceExpenseRecord,
@@ -42,6 +43,14 @@ export interface FinanceHubBillingSummary {
   totalBillingGross: number;
   pendingDueItems: FinanceHubPendingItem[];
   totalPendingBalanceDue: number;
+  receivedInRangeForRangeBills: number;
+  priorPeriodPaymentsApplied: number;
+  otherPeriodBillsSettledInRange: number;
+  excessPaymentsOnRangeBills: number;
+  allDatesPendingBalanceDue: number;
+  allDatesPendingCount: number;
+  activeInHousePendingDue: number;
+  activeInHousePendingCount: number;
 }
 
 /**
@@ -208,7 +217,6 @@ export function computeFinanceHubBillingSummary(params: {
   };
 
   const handledInvoiceIds = new Set<string>();
-  const handledBookingIds = new Set<string>();
 
   let roomPreTax = 0;
   let roomAddOnsPreTax = 0;
@@ -220,11 +228,105 @@ export function computeFinanceHubBillingSummary(params: {
 
   const pendingDueItems: FinanceHubPendingItem[] = [];
 
-  const bookingsInRange = bookings.filter((b) => inSelectedRange(b.checkInDate || b.bookedOn));
+  let receivedInRangeForRangeBills = 0;
+  let priorPeriodPaymentsApplied = 0;
+  let otherPeriodBillsSettledInRange = 0;
+  let excessPaymentsOnRangeBills = 0;
+  let allDatesPendingBalanceDue = 0;
+  let allDatesPendingCount = 0;
+  let activeInHousePendingDue = 0;
+  let activeInHousePendingCount = 0;
 
-  bookingsInRange.forEach((b) => {
-    handledBookingIds.add(b.id);
-    refunds = r2(refunds + (Number(b.refundAmount) || 0));
+  const recordGroup = (
+    bills: Array<{ gross: number; date: unknown }>,
+    payments: Array<{ amount: number; date?: unknown }>,
+    guest: Omit<FinanceHubPendingItem, 'dueAmount'>,
+    activeInHouse = false,
+  ) => {
+    const gross = r2(bills.reduce((sum, bill) => sum + bill.gross, 0));
+    const rangeGross = r2(bills.filter((bill) => inSelectedRange(bill.date)).reduce((sum, bill) => sum + bill.gross, 0));
+    const paid = r2(payments.reduce((sum, payment) => sum + payment.amount, 0));
+    const rangePaid = r2(payments.filter((payment) => inSelectedRange(payment.date)).reduce((sum, payment) => sum + payment.amount, 0));
+    const totalDue = Math.max(0, r2(gross - paid));
+    if (totalDue > 0) {
+      allDatesPendingBalanceDue = r2(allDatesPendingBalanceDue + totalDue);
+      allDatesPendingCount++;
+      if (activeInHouse) {
+        activeInHousePendingDue = r2(activeInHousePendingDue + totalDue);
+        activeInHousePendingCount++;
+      }
+    }
+
+    // Apply unallocated stay-level receipts in bill-date order. A split with the
+    // same bill date is one receivable. Its excess is assigned to the last bill.
+    let remainingPaid = paid;
+    let remainingRangePaid = rangePaid;
+    let rangeDue = 0;
+    const ordered = [...bills].sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+    ordered.forEach((bill, index) => {
+      const applied = index === ordered.length - 1 ? remainingPaid : Math.min(bill.gross, Math.max(0, remainingPaid));
+      const appliedInRange = index === ordered.length - 1 ? remainingRangePaid : Math.min(Math.max(0, applied), Math.max(0, remainingRangePaid));
+      remainingPaid = r2(remainingPaid - applied);
+      remainingRangePaid = r2(remainingRangePaid - appliedInRange);
+      if (inSelectedRange(bill.date)) {
+        receivedInRangeForRangeBills += appliedInRange;
+        priorPeriodPaymentsApplied += applied - appliedInRange;
+        excessPaymentsOnRangeBills += Math.max(0, r2(applied - bill.gross));
+        rangeDue += Math.max(0, r2(bill.gross - applied));
+      } else {
+        otherPeriodBillsSettledInRange += appliedInRange;
+      }
+    });
+    if (rangeGross > 0 && rangeDue > 0) pendingDueItems.push({ ...guest, dueAmount: r2(rangeDue) });
+  };
+
+  const effectiveInvoiceDate = (inv: InvoiceRecord, booking?: BookingRecord) => {
+    if (inv.revisedAt) return inv.revisedAt;
+    const issued = normalizePaymentDateYmd(inv.createdAt);
+    const checkout = normalizePaymentDateYmd(inv.checkOutDateTime || booking?.checkOutDate);
+    const checkin = normalizePaymentDateYmd(inv.checkInDateTime || booking?.checkInDate);
+    const stayDate = checkout || (booking?.isBackDated ? checkin : '');
+    return stayDate && issued && stayDate < issued ? stayDate : inv.createdAt || stayDate || checkin;
+  };
+
+  const addInvoice = (inv: InvoiceRecord, foodOnly = false) => {
+    const parts = resolveInvoiceBillingParts(inv);
+    roomPreTax = r2(roomPreTax + (foodOnly ? 0 : parts.roomNet));
+    roomAddOnsPreTax = r2(roomAddOnsPreTax + (foodOnly ? parts.preTaxTotal : parts.addOnsNet));
+    outputTaxable = r2(outputTaxable + parts.taxableBase);
+    outputCgst = r2(outputCgst + parts.cgst);
+    outputSgst = r2(outputSgst + parts.sgst);
+  };
+
+  const recordInvoices = (group: InvoiceRecord[], booking?: BookingRecord) => {
+    const first = group[0];
+    const bills = group.map((inv) => {
+      handledInvoiceIds.add(inv.id);
+      const date = effectiveInvoiceDate(inv, booking);
+      if (inSelectedRange(date)) addInvoice(inv);
+      return { gross: resolveInvoiceBillingParts(inv).grandTotal, date };
+    });
+    const canonical = collectCanonicalStayPayments({
+      // Projected booking payments are the canonical stay ledger when present.
+      checkin: booking,
+      primaryInvoice: first,
+      separateInvoices: group.slice(1),
+      fallbackDate: booking?.checkInDate || first.createdAt,
+    });
+    const payments = canonical.length > 0
+      ? canonical
+      : group.map((inv, i) => ({ amount: resolveInvoiceBillingParts(inv).amountPaid, date: bills[i].date }));
+    recordGroup(bills, payments, {
+      id: booking?.id || first.bookingId || first.id,
+      bookingNo: booking?.bookingNo || first.bookingNo || first.invoiceNumber,
+      customerName: booking?.customerName || first.customerName || 'Guest',
+    }, Boolean(booking?.isCheckedIn && !booking.isCheckedOut));
+  };
+
+  bookings.forEach((b) => {
+    const billDate = b.checkInDate || b.bookedOn;
+    const inRange = inSelectedRange(billDate);
+    if (inRange) refunds = r2(refunds + (Number(b.refundAmount) || 0));
 
     const stL = String(b.status || '').toLowerCase().trim();
     if (stL === 'cancelled' || stL === 'no-show' || stL === 'waiting' || stL === 'waitlist' || stL === 'draft') {
@@ -235,151 +337,60 @@ export function computeFinanceHubBillingSummary(params: {
     const hasActiveStayInvoice = stayActiveInvoices.some((inv) => !isFoodOnlyFinanceHubInvoice(inv));
 
     if (hasActiveStayInvoice) {
-      let stayGrandSum = 0;
-      let stayInvPaidSum = 0;
-
-      stayActiveInvoices.forEach((inv) => {
-        handledInvoiceIds.add(inv.id);
-        const parts = resolveInvoiceBillingParts(inv);
-        roomPreTax = r2(roomPreTax + parts.roomNet);
-        roomAddOnsPreTax = r2(roomAddOnsPreTax + parts.addOnsNet);
-        outputTaxable = r2(outputTaxable + parts.taxableBase);
-        outputCgst = r2(outputCgst + parts.cgst);
-        outputSgst = r2(outputSgst + parts.sgst);
-        stayGrandSum = r2(stayGrandSum + parts.grandTotal);
-        stayInvPaidSum = r2(stayInvPaidSum + parts.amountPaid);
-      });
-
-      const bookingPaidSum =
-        Array.isArray(b.payments) && b.payments.length > 0
-          ? r2(b.payments.reduce((s, p) => s + Math.max(0, Number(p.amount) || 0), 0))
-          : Math.max(0, r2(Number(b.amountPaid) || 0));
-
-      // Reconcile paid amount against active invoices & booking payments so post-reissue balance due
-      // reflects the revised grandTotal minus actual payments received without dropping any receipt.
-      const effectiveStayPaid = Math.max(stayInvPaidSum, bookingPaidSum);
-      const stayDue = Math.max(0, r2(stayGrandSum - effectiveStayPaid));
-      if (stayDue > 0.01) {
-        pendingDueItems.push({
-          id: b.id,
-          bookingNo: b.bookingNo || b.id,
-          customerName: b.customerName || 'Guest',
-          dueAmount: stayDue,
-        });
-      }
+      recordInvoices(stayActiveInvoices, b);
       return;
     }
 
-    // No active primary/stay invoice yet -> BookingRecord live folio covers room + uninvoiced services.
-    // If an active separate food-only invoice (e.g. INV/2/2026-27-F) already billed & settled food
-    // that was excluded from the reopened Room Folio, include that food invoice once here.
-    const bookingHasFoodInServices =
-      Array.isArray(b.otherServices) &&
-      b.otherServices.some(
-        (sv) =>
-          sv &&
-          (sv.serviceType === 'POS_FOOD' ||
-            String(sv.serviceType || '').toLowerCase().includes('food') ||
-            String(sv.serviceType || '').toLowerCase().includes('room service'))
-      );
+    const bookingHasFoodInServices = b.otherServices?.some((service) =>
+      /food|room service/i.test(service?.serviceType || '')
+    );
+    const separateFood = stayActiveInvoices.filter((inv) => !handledInvoiceIds.has(inv.id));
+    if (!bookingHasFoodInServices && separateFood.length > 0) recordInvoices(separateFood);
+    else separateFood.forEach((inv) => handledInvoiceIds.add(inv.id));
 
-    stayActiveInvoices.forEach((inv) => {
-      handledInvoiceIds.add(inv.id);
-      if (isFoodOnlyFinanceHubInvoice(inv) && !bookingHasFoodInServices) {
-        const parts = resolveInvoiceBillingParts(inv);
-        roomAddOnsPreTax = r2(roomAddOnsPreTax + parts.preTaxTotal);
-        outputTaxable = r2(outputTaxable + parts.taxableBase);
-        outputCgst = r2(outputCgst + parts.cgst);
-        outputSgst = r2(outputSgst + parts.sgst);
-      }
-    });
-
-    const rm = Number(b.roomSubtotal) || 0;
-    const srv = Number(b.otherServicesTotal) || 0;
-    const disc = Number(b.discountAmount) || 0;
-    const roomCut = Math.min(rm, disc);
-    const srvCut = Math.min(srv, Math.max(0, disc - roomCut));
-    roomPreTax = r2(roomPreTax + Math.max(0, rm - roomCut));
-    roomAddOnsPreTax = r2(roomAddOnsPreTax + Math.max(0, srv - srvCut));
-
-    const bkgTaxable = Math.max(0, r2(rm + srv - disc));
+    const room = Math.max(0, Number(b.roomSubtotal) || 0);
+    const services = Math.max(0, Number(b.otherServicesTotal) || 0);
+    const discount = Math.max(0, Number(b.discountAmount) || 0);
+    const preTax = Math.max(0, r2(room + services - discount));
     const tax = b.gstInvoice ? r2(Number(b.taxAmount) || 0) : 0;
-    const halfCgst = r2(tax / 2);
-    const halfSgst = r2(tax - halfCgst);
-    outputTaxable = r2(outputTaxable + bkgTaxable);
-    outputCgst = r2(outputCgst + halfCgst);
-    outputSgst = r2(outputSgst + halfSgst);
-
-    const bDue = r2(Number(b.dueAmount) || 0);
-    if (bDue > 0.01) {
-      pendingDueItems.push({
-        id: b.id,
-        bookingNo: b.bookingNo || b.id,
-        customerName: b.customerName || 'Guest',
-        dueAmount: bDue,
-      });
+    if (inRange) {
+      const roomNet = Math.min(preTax, Math.max(0, room - discount));
+      roomPreTax = r2(roomPreTax + roomNet);
+      roomAddOnsPreTax = r2(roomAddOnsPreTax + preTax - roomNet);
+      outputTaxable = r2(outputTaxable + preTax);
+      const cgst = r2(tax / 2);
+      outputCgst = r2(outputCgst + cgst);
+      outputSgst = r2(outputSgst + tax - cgst);
     }
+
+    const excludedFoodIds = new Set(separateFood.flatMap((inv) =>
+      collectCanonicalStayPayments({ primaryInvoice: inv }).map((payment) => payment.id)
+    ));
+    const canonical = collectCanonicalStayPayments({ booking: b }).filter((payment) =>
+      bookingHasFoodInServices || !excludedFoodIds.has(payment.id)
+    );
+    const gross = r2(preTax + tax);
+    recordGroup([{ gross, date: billDate }], canonical.length ? canonical : [
+      { amount: Number(b.amountPaid) || 0, date: billDate },
+    ], {
+      id: b.id,
+      bookingNo: b.bookingNo || b.id,
+      customerName: b.customerName || 'Guest',
+    }, Boolean(b.isCheckedIn && !b.isCheckedOut));
   });
 
-  // Build O(1) booking lookup so orphan/cross-date invoices can also reconcile against actual stay payments
-  const bookingByKey = new Map<string, BookingRecord>();
-  bookings.forEach((b) => {
-    if (!b) return;
-    if (b.id) bookingByKey.set(String(b.id).trim(), b);
-    if (b.bookingNo) bookingByKey.set(String(b.bookingNo).trim(), b);
-  });
-
-  // Include active invoices created/reissued within the selected range whose booking check-in date fell outside it
   const orphanStayGroups = new Map<string, InvoiceRecord[]>();
-  activeInvoices.forEach((inv) => {
-    if (handledInvoiceIds.has(inv.id)) return;
-    if (inv.bookingId && handledBookingIds.has(inv.bookingId)) return;
-    const invEffectiveDate = inv.revisedAt || inv.createdAt || inv.checkOutDateTime || inv.checkInDateTime;
-    if (!inSelectedRange(invEffectiveDate)) return;
-    const groupKey = String(inv.bookingId || inv.bookingNo || inv.id);
-    const arr = orphanStayGroups.get(groupKey);
-    if (arr) arr.push(inv);
-    else orphanStayGroups.set(groupKey, [inv]);
-  });
+  for (const inv of activeInvoices) {
+    if (handledInvoiceIds.has(inv.id)) continue;
+    const key = String(inv.bookingId || inv.bookingNo || inv.id);
+    const group = orphanStayGroups.get(key) || [];
+    group.push(inv);
+    orphanStayGroups.set(key, group);
+  }
+  orphanStayGroups.forEach((invoices) => recordInvoices(invoices));
 
-  orphanStayGroups.forEach((groupInvs, groupKey) => {
-    let groupGrand = 0;
-    let groupPaid = 0;
-    groupInvs.forEach((inv) => {
-      handledInvoiceIds.add(inv.id);
-      const parts = resolveInvoiceBillingParts(inv);
-      roomPreTax = r2(roomPreTax + parts.roomNet);
-      roomAddOnsPreTax = r2(roomAddOnsPreTax + parts.addOnsNet);
-      outputTaxable = r2(outputTaxable + parts.taxableBase);
-      outputCgst = r2(outputCgst + parts.cgst);
-      outputSgst = r2(outputSgst + parts.sgst);
-      groupGrand = r2(groupGrand + parts.grandTotal);
-      groupPaid = r2(groupPaid + parts.amountPaid);
-    });
-    const first = groupInvs[0];
-    const linkedBooking =
-      bookingByKey.get(String(first?.bookingId || '').trim()) ||
-      bookingByKey.get(String(first?.bookingNo || '').trim()) ||
-      bookingByKey.get(String(groupKey).trim());
-    const hasStayLevelInv = groupInvs.some((inv) => !isFoodOnlyFinanceHubInvoice(inv));
-    let linkedBookingPaid = 0;
-    if (linkedBooking && hasStayLevelInv) {
-      linkedBookingPaid =
-        Array.isArray(linkedBooking.payments) && linkedBooking.payments.length > 0
-          ? r2(linkedBooking.payments.reduce((s, p) => s + Math.max(0, Number(p.amount) || 0), 0))
-          : Math.max(0, r2(Number(linkedBooking.amountPaid) || 0));
-    }
-    const effectiveGroupPaid = Math.max(groupPaid, linkedBookingPaid);
-    const due = Math.max(0, r2(groupGrand - effectiveGroupPaid));
-    if (due > 0.01) {
-      pendingDueItems.push({
-        id: first.bookingId || groupKey,
-        bookingNo: first.bookingNo || first.invoiceNumber || groupKey,
-        customerName: first.customerName || 'Guest',
-        dueAmount: due,
-      });
-    }
-  });
+  const stayBillingGross = r2((roomPreTax + roomAddOnsPreTax) + outputCgst + outputSgst);
+
 
   // Counter-paid POS ONLY (exclude Room Charge so room-billed POS is never double-counted)
   let counterPosPreTax = 0;
@@ -465,7 +476,7 @@ export function computeFinanceHubBillingSummary(params: {
   const netGstPayable = Math.max(0, r2(totalOutputGst - totalInputItc));
   const itcCarriedForward = Math.max(0, r2(totalInputItc - totalOutputGst));
 
-  const totalBillingGross = r2(totalPreTax + totalOutputGst);
+  const totalBillingGross = r2(roomPreTax + roomAddOnsPreTax + counterPosPreTax + counterLaundryPreTax + miscPreTax + totalOutputGst);
   const totalPendingBalanceDue = r2(pendingDueItems.reduce((s, item) => s + item.dueAmount, 0));
 
   return {
@@ -494,5 +505,13 @@ export function computeFinanceHubBillingSummary(params: {
     totalBillingGross,
     pendingDueItems,
     totalPendingBalanceDue,
+    receivedInRangeForRangeBills: r2(receivedInRangeForRangeBills + totalBillingGross - stayBillingGross),
+    priorPeriodPaymentsApplied: r2(priorPeriodPaymentsApplied),
+    otherPeriodBillsSettledInRange: r2(otherPeriodBillsSettledInRange),
+    excessPaymentsOnRangeBills: r2(excessPaymentsOnRangeBills),
+    allDatesPendingBalanceDue,
+    allDatesPendingCount,
+    activeInHousePendingDue,
+    activeInHousePendingCount,
   };
 }

@@ -577,8 +577,8 @@ export function computeHotelFinancialSummary(input: ComputeFinanceInput): HotelF
       paidAmt = Math.min(finalAmt, Math.max(0, Number(inv.advancePaid)));
     }
     const reconciledPaidAmt =
-      !isSeparateFoodOnlyInv && linkedStayPaidSum > paidAmt
-        ? Math.min(finalAmt, linkedStayPaidSum)
+      !isSeparateFoodOnlyInv && linkedStayPays.length > 0
+        ? Math.min(finalAmt, Math.max(0, linkedStayPaidSum))
         : paidAmt;
 
     const outstandingAmt = Math.max(0, Number((finalAmt - reconciledPaidAmt).toFixed(2)));

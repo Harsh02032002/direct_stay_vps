@@ -786,6 +786,14 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
     totalBillingGross: 0,
     pendingDueItems: [] as Array<{ id: string; bookingNo: string; customerName: string; dueAmount: number }>,
     totalPendingBalanceDue: 0,
+    receivedInRangeForRangeBills: 0,
+    priorPeriodPaymentsApplied: 0,
+    otherPeriodBillsSettledInRange: 0,
+    excessPaymentsOnRangeBills: 0,
+    allDatesPendingBalanceDue: 0,
+    allDatesPendingCount: 0,
+    activeInHousePendingDue: 0,
+    activeInHousePendingCount: 0,
   };
   const financeHubBilling =
     authHubStatus === 'ready' && authHub?.billingSummary ? authHub.billingSummary : blockedHubBilling;
@@ -2296,10 +2304,19 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
                 ₹{totalBillingGross.toLocaleString('en-IN')}
               </div>
               <div className="text-[11px] text-slate-500 leading-snug">
-                Pre-Tax: <strong>₹{totalOperatingRevenue.toLocaleString('en-IN')}</strong> + GST:{' '}
+                Pre-Tax: <strong>₹{r2(totalBillingGross - gstBreakdown.totalOutputGst).toLocaleString('en-IN')}</strong> + GST:{' '}
                 <strong>₹{gstBreakdown.totalOutputGst.toLocaleString('en-IN')}</strong>
                 <div className="text-[10px] text-slate-400 mt-0.5">
                   Room + Food/POS + Water + Extra Services
+                </div>
+                <div className="mt-1">
+                  Received on these bills: ₹{financeHubBilling.receivedInRangeForRangeBills?.toLocaleString('en-IN') ?? '0'}
+                  {Boolean(financeHubBilling.priorPeriodPaymentsApplied) && (
+                    <div>Outside-date receipts applied: ₹{financeHubBilling.priorPeriodPaymentsApplied.toLocaleString('en-IN')}</div>
+                  )}
+                  {financeHubBilling.excessPaymentsOnRangeBills > 0 && (
+                    <div>Excess receipts included above: ₹{financeHubBilling.excessPaymentsOnRangeBills.toLocaleString('en-IN')}</div>
+                  )}
                 </div>
               </div>
             </div>
@@ -2326,6 +2343,11 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
                   Bank: ₹{r2(modeBreakdown['Bank Transfer'].inflow).toLocaleString('en-IN')}
                 </span>
               </div>
+              {financeHubBilling.otherPeriodBillsSettledInRange > 0 && (
+                <div className="text-[11px] text-slate-500">
+                  Other-date bills settled: ₹{financeHubBilling.otherPeriodBillsSettledInRange.toLocaleString('en-IN')}
+                </div>
+              )}
             </div>
 
             {/* 3. Pending Balance Due */}
@@ -2337,7 +2359,13 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
                 ₹{totalPendingBalanceDue.toLocaleString('en-IN')}
               </div>
               <div className="text-[11px] text-slate-500 leading-snug">
-                <strong>{pendingDueBookings.length}</strong> Guest / Room bill(s) remaining to collect
+                <strong>{pendingDueBookings.length}</strong> Guest / Room bill(s) remaining to collect in this range
+                {(financeHubBilling.allDatesPendingBalanceDue > 0 || financeHubBilling.activeInHousePendingDue > 0) && (
+                  <div className="mt-1">
+                    All-time open due: ₹{financeHubBilling.allDatesPendingBalanceDue.toLocaleString('en-IN')} ({financeHubBilling.allDatesPendingCount} bills)
+                    {' · '}In-house: ₹{financeHubBilling.activeInHousePendingDue.toLocaleString('en-IN')}
+                  </div>
+                )}
               </div>
             </div>
 

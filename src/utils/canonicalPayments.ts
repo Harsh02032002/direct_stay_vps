@@ -17,6 +17,13 @@ export function normalizePaymentDateYmd(raw?: unknown): string {
   const s = String(raw || '').trim();
   if (!s) return '';
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  // Convert explicit UTC ISO timestamps (ending in Z or offset) to IST YYYY-MM-DD
+  if (/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    const dt = new Date(s);
+    if (!Number.isNaN(dt.getTime())) {
+      return getIstDateParts(dt).ymd;
+    }
+  }
   // Recover common 3-digit day/month typos such as '2026-11-017' -> '2026-11-17'
   const typoYmd = s.match(/^(\d{4})-(\d{1,3})-(\d{1,3})(?:$|[T ])/);
   if (typoYmd) {
@@ -25,13 +32,6 @@ export function normalizePaymentDateYmd(raw?: unknown): string {
     const d = Number(typoYmd[3]);
     if (y >= 2000 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
       return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-    }
-  }
-  // Convert explicit UTC ISO timestamps (ending in Z or offset) to IST YYYY-MM-DD
-  if (/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
-    const dt = new Date(s);
-    if (!Number.isNaN(dt.getTime())) {
-      return getIstDateParts(dt).ymd;
     }
   }
   if (/^\d{4}-\d{2}-\d{2}[T ]/.test(s)) return s.substring(0, 10);

@@ -12,7 +12,7 @@ import {
   computeAuthoritativeOpeningCash,
   computeDailyCollectionSheet,
 } from '../utils/dailyCollectionEngine';
-import { normalizePaymentDateYmd } from '../utils/canonicalPayments';
+import { collectCanonicalStayPayments, normalizePaymentDateYmd } from '../utils/canonicalPayments';
 import { resolveHotelRecord } from './billingEngine';
 import {
   claimIdempotencyKey,
@@ -79,6 +79,8 @@ function projectHubInvoices(invoices: AnyRec[]): InvoiceRecord[] {
       amountPaid: paid,
       balanceDue: balance,
       createdAt: String(inv.dateCreated || inv.createdAt || inv.date || ''),
+      checkOutDateTime: String(inv.checkOutDate || inv.checkOutDateTime || ''),
+      checkInDateTime: String(inv.checkInDate || inv.checkInDateTime || ''),
       roomCharges: r2(inv.roomCharges || 0),
       foodCharges: r2(inv.foodCharges || 0),
       discount: r2(inv.discount || 0),
@@ -107,7 +109,11 @@ function projectHubBookings(params: {
     if (c.bookingId) checkinByBooking.set(String(c.bookingId), c);
   }
 
-  for (const rawB of bookings) {
+  const linkedBookingIds = new Set(bookings.map((booking) => String(booking?.id || '')).filter(Boolean));
+  const standaloneStays = checkins.filter((checkin) =>
+    checkin?.id && !linkedBookingIds.has(String(checkin.id)) && !linkedBookingIds.has(String(checkin.bookingId))
+  );
+  for (const rawB of [...bookings, ...standaloneStays]) {
     if (!rawB || !rawB.id) continue;
     const linkedCi = checkinById.get(String(rawB.id)) || checkinByBooking.get(String(rawB.id)) || null;
     const settledFood = getSettledFoodInvoiceSummaryForStay(invoices as any, [
@@ -140,12 +146,6 @@ function projectHubBookings(params: {
         bill.legacy.lateCheckOutCharges
     );
     const otherServicesTotal = Math.max(0, r2(bill.subtotal - roomSubtotal));
-    const payments =
-      Array.isArray(rawB.payments) && rawB.payments.length > 0
-        ? rawB.payments
-        : Array.isArray(linkedCi?.payments) && linkedCi.payments.length > 0
-        ? linkedCi.payments
-        : [];
     const roomNumbers = Array.isArray(rawB.roomNumbers) && rawB.roomNumbers.length > 0
       ? rawB.roomNumbers.map((rn: any) => String(rn || '').trim()).filter(Boolean)
       : rawB.roomNumber || linkedCi?.roomNumber
@@ -159,6 +159,9 @@ function projectHubBookings(params: {
       id: String(rawB.id),
       bookingNo: String(rawB.bookingNo || rawB.id),
       customerName: String(rawB.guestName || rawB.customerName || linkedCi?.guestName || 'Guest'),
+      isBackDated: rawB.isBackDated === true || linkedCi?.isBackDated === true,
+      isCheckedIn: Boolean(rawB.isCheckedIn || linkedCi),
+      isCheckedOut: Boolean(rawB.isCheckedOut || linkedCi?.isCheckedOut || rawB.checkedOutDateTime || linkedCi?.checkedOutDateTime || /^checked ?out$/i.test(rawB.status || '')),
       checkInDate: String(rawB.checkInDate || linkedCi?.checkInDate || ''),
       checkOutDate: String(rawB.checkOutDate || linkedCi?.checkOutDate || ''),
       nights: Math.max(1, Number(folio?.nights || rawB.nights || linkedCi?.nights || 1)),
@@ -173,7 +176,8 @@ function projectHubBookings(params: {
       amountPaid: r2(bill.receipts || 0),
       dueAmount: r2(bill.balance || 0),
       refundAmount: r2(rawB.refundAmount || bill.refundDue || 0),
-      payments,
+      payments: collectCanonicalStayPayments({ checkin: linkedCi, booking: rawB })
+        .map((payment) => ({ ...payment, paymentMethod: payment.mode })),
     } as unknown as BookingRecord);
   }
   return out;

@@ -15,12 +15,14 @@ import { normalizePaymentDateYmd } from '../src/utils/canonicalPayments';
 import { computeFinanceHubBillingSummary } from '../src/utils/financeHubBilling';
 import { computeHotelFinancialSummary } from '../src/utils/financeEngine';
 import { buildAuthoritativeHubSummary } from '../src/server/financeReports';
+import { mapRecordToAppBooking } from '../src/pms-integrated/IntegratedAdminPmsHub';
 
 async function run() {
   // 1. Typo date normalization
   assert.equal(normalizePaymentDateYmd('2026-11-017'), '2026-11-17');
   assert.equal(normalizePaymentDateYmd('2026-12-01'), '2026-12-01');
   assert.equal(normalizePaymentDateYmd('2026-12-01T04:58:57.713Z'), '2026-12-01');
+  assert.equal(normalizePaymentDateYmd('2026-12-01T21:01:26.304Z'), '2026-12-02');
 
   const hotelId = 'hotel-reg-1';
   const hotel = { id: hotelId, name: 'Regression Residency', isGstEnabled: true, roomGstRate: 5, foodGstRate: 5 };
@@ -288,8 +290,9 @@ async function run() {
     date: '2026-12-02',
     lite: false,
   });
-  // Card 1: 3 invoices on Dec 1 (2000 + 1000 + 1000) + POS ₹80 = ₹4,080
-  assert.equal(finDec1.billingSummary.totalBillingGross, 4080, 'Dec 1 Total Billing must include counter POS ₹80 -> ₹4,080');
+  // The three backlog invoices belong to November. The December POS sale remains.
+  assert.equal(finDec1.billingSummary.totalBillingGross, 80);
+  assert.equal(finDec1.billingSummary.otherPeriodBillsSettledInRange, 2000);
   assert.equal(finDec1.billingSummary.operatingRevenueBreakdown.counterPosPreTax, 80, 'Counter POS pre-tax must be ₹80');
   // Card 2: ONLY Dec 1 dated receipts (DUP1 ₹1000 + DUP2 ₹1000 + POS ₹80 = ₹2,080); Nov 3 Bank ₹2,000 MUST NOT leak into Dec 1!
   assert.equal(finDec1.financialSummary.profitability.totalOperatingCashInflow, 2080, 'Dec 1 received must be ₹2,080 (both cloned stays + POS, zero Nov 3 leak)');
@@ -364,7 +367,55 @@ async function run() {
   assert.equal(directFin.profitability.totalOperatingCashInflow, 0, 'Date-scoped computeHotelFinancialSummary must exclude Nov 3 payment on Dec 1');
   assert.equal(directFin.receivables.totalOutstanding, 0, 'Receivable must reconcile paidAmount=0 against checkin.payments[]');
 
-  console.log('ALL_DASHBOARD_AND_FINANCE_HUB_RECONCILIATION_TESTS_PASSED=OK (8/8)');
+  const mappedRecord = {
+    id: 'OUT', customerName: 'Guest', roomNumbers: [], requirements: [], payments: [],
+    status: 'Checked Out', isCheckedOut: false,
+  } as any;
+  assert.equal(mapRecordToAppBooking(mappedRecord, hotelId, { status: 'Confirmed' } as any).status, 'CheckedOut');
+  assert.equal(mapRecordToAppBooking({ ...mappedRecord, status: 'Confirmed', isCheckedOut: true }, hotelId).status, 'CheckedOut');
+
+  const pay = (id: string, amount: number, date: string) => ({ id, amount, date, paymentMethod: 'Cash' });
+  const stay = (id: string, payments: any[], fields = {}) => ({
+    id, bookingNo: id, customerName: id, checkInDate: '2026-11-30', checkOutDate: '2026-12-01',
+    roomSubtotal: 100, status: 'Checked Out', isCheckedOut: true, payments, ...fields,
+  } as any);
+  const invoice = (bookingId: string, createdAt: string, fields = {}) => ({
+    id: bookingId, bookingId, createdAt, grandTotal: 100, roomCharges: 100, ...fields,
+  } as any);
+  const bookings = [
+    stay('range', [pay('p1', 20, '2026-11-30'), pay('p2', 30, '2026-12-01')]),
+    stay('excess', [pay('p3', 110, '2026-12-01')]),
+    stay('stale', [pay('p4', 100, '2026-12-01')]),
+    stay('other', [pay('p5', 40, '2026-12-01')], { checkOutDate: '2026-11-30' }),
+    stay('open', [], { status: 'Checked In', isCheckedOut: false, isCheckedIn: true }),
+  ];
+  const invoices = [
+    invoice('range', '2026-12-01'),
+    invoice('excess', '2026-12-01'),
+    invoice('stale', '2026-12-01', { amountPaid: 300 }),
+    invoice('other', '2026-11-30'),
+  ];
+  const onDay = (day: string) => (value: unknown) => normalizePaymentDateYmd(value) === day;
+  const yesterday = computeFinanceHubBillingSummary({ bookings, invoices, inSelectedRange: onDay('2026-12-01') });
+  assert.equal(yesterday.receivedInRangeForRangeBills, 240);
+  assert.equal(yesterday.priorPeriodPaymentsApplied, 20);
+  assert.equal(yesterday.otherPeriodBillsSettledInRange, 40);
+  assert.equal(yesterday.excessPaymentsOnRangeBills, 10, 'Stale scalar paid amount cannot add credit');
+  assert.equal(
+    Number((yesterday.totalBillingGross - yesterday.receivedInRangeForRangeBills -
+      yesterday.priorPeriodPaymentsApplied - yesterday.totalPendingBalanceDue +
+      yesterday.excessPaymentsOnRangeBills).toFixed(2)),
+    0,
+  );
+  const today = computeFinanceHubBillingSummary({ bookings, invoices, inSelectedRange: onDay('2026-12-02') });
+  assert.equal(today.totalBillingGross, 0);
+  assert.equal(today.totalPendingBalanceDue, 0);
+  assert.equal(today.allDatesPendingBalanceDue, 210);
+  assert.equal(today.allDatesPendingCount, 3);
+  assert.equal(today.activeInHousePendingDue, 100);
+  assert.equal(today.activeInHousePendingCount, 1);
+
+  console.log('ALL_DASHBOARD_AND_FINANCE_HUB_RECONCILIATION_TESTS_PASSED=OK');
 }
 
 run().catch((err) => {

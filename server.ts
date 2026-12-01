@@ -460,9 +460,9 @@ function wrapDbWithStateCache(rawDb: Db): Db {
 
 function extractDbName(uri: string): string {
   try {
-    const match = uri.match(/\.mongodb\.net(?::\d+)?\/([^?]+)/);
+    const match = uri.match(/^mongodb(?:\+srv)?:\/\/[^/]+\/([^?]+)/i);
     if (match && match[1] && match[1].trim()) {
-      return match[1].trim();
+      return decodeURIComponent(match[1].trim());
     }
   } catch {}
   return "hotel";

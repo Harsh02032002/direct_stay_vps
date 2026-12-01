@@ -1271,6 +1271,13 @@ export default function FrontDeskView({
 
     const nowIso = new Date().toISOString();
     const todayStr = getTodayIst();
+    const { effectiveCheckOutDate: resolvedEarlyOutDate, wasAutoUpdated: isEarlyCheckoutAuto } = resolveActualCheckOutDate({
+      checkInDate: workingGuest.checkInDate,
+      plannedCheckOutDate: workingGuest.checkOutDate,
+      isOpenStay: (workingGuest as any).isOpenStay,
+      actualDateStr: getLocalTodayDateStr(),
+    });
+    const checkoutPaymentDateTime = resolvedEarlyOutDate < todayStr ? resolvedEarlyOutDate : nowIso;
     const checkoutPayId = `PAY-CO-${Date.now()}`;
 
     const coSplitLabel = (m: SplitMode): string =>
@@ -1390,7 +1397,7 @@ export default function FrontDeskView({
           amount: e.amount,
           paymentMethod: e.method as any,
           paymentType: 'Settle Balance',
-          dateTime: nowIso,
+          dateTime: checkoutPaymentDateTime,
           referenceNo: e.ref || undefined,
           notes: e.notes,
         });
@@ -1401,7 +1408,7 @@ export default function FrontDeskView({
           amount: e.amount,
           paymentMethod: e.method as any,
           paymentType: 'Settle Balance',
-          dateTime: nowIso,
+          dateTime: checkoutPaymentDateTime,
           referenceNo: e.ref || undefined,
           notes: e.notes,
         });
@@ -1413,7 +1420,7 @@ export default function FrontDeskView({
           amount: e.amount,
           paymentMethod: coSplitLabel(e.mode) as any,
           paymentType: 'Settle Balance',
-          dateTime: nowIso,
+          dateTime: checkoutPaymentDateTime,
           notes: `Final Checkout Hybrid Settlement (${coSplitLabel(e.mode)}${coSplitOtherLabel.trim() && e.mode !== 'Other' ? ` - ${coSplitOtherLabel.trim()}` : ''})`,
         });
       });
@@ -1423,7 +1430,7 @@ export default function FrontDeskView({
         amount: collectedNow,
         paymentMethod: resolvedSingleCoMethod as any,
         paymentType: 'Settle Balance',
-        dateTime: nowIso,
+        dateTime: checkoutPaymentDateTime,
         notes: coPayMethod === 'Custom' && coCustomPayLabel.trim()
           ? `Final Checkout Settlement (${coCustomPayLabel.trim()})`
           : 'Final Checkout Settlement'
@@ -1469,12 +1476,6 @@ export default function FrontDeskView({
         .reduce((s, p) => s + (Number(p.amount) || 0), 0)
     );
 
-    const { effectiveCheckOutDate: resolvedEarlyOutDate, wasAutoUpdated: isEarlyCheckoutAuto } = resolveActualCheckOutDate({
-      checkInDate: workingGuest.checkInDate,
-      plannedCheckOutDate: workingGuest.checkOutDate,
-      isOpenStay: (workingGuest as any).isOpenStay,
-      actualDateStr: getLocalTodayDateStr(),
-    });
     const origPlannedCheckOut =
       isEarlyCheckoutAuto && workingGuest.checkOutDate && workingGuest.checkOutDate !== resolvedEarlyOutDate
         ? workingGuest.checkOutDate
@@ -1518,7 +1519,7 @@ export default function FrontDeskView({
               : 'other',
           description: ec.description,
           amount: r2(ec.amount),
-          date: todayStr,
+          date: resolvedEarlyOutDate,
           roomNumber: workingGuest.roomNumber,
         }));
       const origPayIds = new Set((workingGuest.payments || []).map(p => p.id));
@@ -1528,7 +1529,7 @@ export default function FrontDeskView({
           id: p.id,
           amount: r2(p.amount),
           method: String(p.paymentMethod || 'Cash'),
-          date: todayStr,
+          date: resolvedEarlyOutDate,
           reference: (p as any).referenceNo,
           note: p.notes || 'Final Checkout Settlement',
         }));
@@ -1559,7 +1560,7 @@ export default function FrontDeskView({
                     id: `${checkoutPayId}-room-${idx + 1}`,
                     amount: e.amount,
                     method: e.method,
-                    date: todayStr,
+                    date: resolvedEarlyOutDate,
                     reference: e.ref,
                     note: e.notes,
                   })),
@@ -1567,7 +1568,7 @@ export default function FrontDeskView({
                     id: `${checkoutPayId}-food-${idx + 1}`,
                     amount: e.amount,
                     method: e.method,
-                    date: todayStr,
+                    date: resolvedEarlyOutDate,
                     reference: e.ref,
                     note: e.notes,
                   })),
@@ -1780,7 +1781,7 @@ export default function FrontDeskView({
               id: `pay-final-${finalizedGuest.id}`,
               amount: r2(totalPaidFinal),
               method: resolvedSummaryMethod,
-              date: todayStr,
+              date: resolvedEarlyOutDate,
               note: 'Checkout Settlement',
             },
           ]
@@ -1792,7 +1793,7 @@ export default function FrontDeskView({
                 id: `${checkoutPayId}-${e.mode.toLowerCase()}`,
                 amount: r2(e.amount),
                 method: coSplitLabel(e.mode),
-                date: todayStr,
+                date: resolvedEarlyOutDate,
                 note: `Final Checkout Hybrid Settlement (${coSplitLabel(e.mode)})`,
               }))
             : collectedNow > 0
@@ -1801,7 +1802,7 @@ export default function FrontDeskView({
                   id: checkoutPayId,
                   amount: r2(collectedNow),
                   method: resolvedSingleCoMethod,
-                  date: todayStr,
+                  date: resolvedEarlyOutDate,
                   note: 'Final Checkout Settlement',
                 },
               ]
@@ -1848,7 +1849,7 @@ export default function FrontDeskView({
       nights: calc.nights,
       bill: fallbackBill,
       paymentMethod: resolvedSummaryMethod,
-      dateCreated: existingInv?.dateCreated || todayStr,
+      dateCreated: existingInv?.dateCreated || resolvedEarlyOutDate,
       invoiceStatus: 'Finalized',
       extra: {
         extraBedCount: finalizedGuest.hasExtraBed ? finalizedGuest.extraBedCount || 1 : 0,
@@ -1970,7 +1971,7 @@ export default function FrontDeskView({
               kind: 'food' as const,
               description: 'Restaurant & Food Charges',
               amount: calc.foodSum,
-              date: todayStr,
+              date: resolvedEarlyOutDate,
               roomNumber: finalizedGuest.roomNumber,
             },
           ];
@@ -2002,7 +2003,7 @@ export default function FrontDeskView({
           id: `${checkoutPayId}-room-${idx + 1}`,
           amount: e.amount,
           method: e.method,
-          date: todayStr,
+          date: resolvedEarlyOutDate,
           reference: e.ref,
           note: e.notes,
         });
@@ -2023,7 +2024,7 @@ export default function FrontDeskView({
           id: `${checkoutPayId}-food-${idx + 1}`,
           amount: e.amount,
           method: e.method,
-          date: todayStr,
+          date: resolvedEarlyOutDate,
           reference: e.ref,
           note: e.notes,
         });
@@ -2073,7 +2074,7 @@ export default function FrontDeskView({
           nights: calc.nights,
           bill: roomOnlyBill,
           paymentMethod: roomSplitMethodSummary,
-          dateCreated: existingInv?.dateCreated || todayStr,
+          dateCreated: existingInv?.dateCreated || resolvedEarlyOutDate,
           invoiceStatus: 'Finalized',
           extra: {
             isFinalInvoice: true,
@@ -2089,7 +2090,7 @@ export default function FrontDeskView({
           id: p.id,
           amount: p.amount,
           paymentMethod: p.method,
-          date: p.date || todayStr,
+          date: p.date || resolvedEarlyOutDate,
           referenceNo: p.reference,
           notes: p.note,
         })),
@@ -2120,7 +2121,7 @@ export default function FrontDeskView({
           nights: calc.nights,
           bill: foodPaidBill,
           paymentMethod: foodSplitMethodSummary,
-          dateCreated: todayStr,
+          dateCreated: resolvedEarlyOutDate,
           invoiceStatus: 'Finalized',
           extra: {
             isFinalInvoice: true,
@@ -2139,7 +2140,7 @@ export default function FrontDeskView({
           id: p.id,
           amount: p.amount,
           paymentMethod: p.method,
-          date: p.date || todayStr,
+          date: p.date || resolvedEarlyOutDate,
           referenceNo: p.reference,
           notes: p.note,
         })),

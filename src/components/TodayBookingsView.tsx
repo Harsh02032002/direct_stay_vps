@@ -1184,7 +1184,7 @@ export default function TodayBookingsView({
               id: p.id,
               amount: Number(p.amount) || 0,
               method: p.paymentMethod || 'Cash',
-              date: getTodayIst(),
+              date: resolvedEarlyOutDate,
               note: p.notes || 'Checkout balance settlement',
             })),
           },
@@ -1353,7 +1353,7 @@ export default function TodayBookingsView({
       invoiceStatus: 'Finalized',
       paymentStatus: netPending <= 0 ? 'Paid' : summary.totalPaid > 0 ? 'Partially Paid' : 'Unpaid',
       isFinalInvoice: true,
-      dateCreated: getTodayIst(),
+      dateCreated: resolvedEarlyOutDate,
       isPaid: netPending <= 0,
       gstRate
     };
