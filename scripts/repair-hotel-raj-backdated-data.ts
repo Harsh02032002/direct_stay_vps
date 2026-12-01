@@ -1,11 +1,16 @@
 import 'dotenv/config';
+import dns from 'node:dns';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { BSON, MongoClient, type Db, type Document } from 'mongodb';
 import { buildAuthoritativeHubSummary } from '../src/server/financeReports';
 import { r2 } from '../src/utils/billCalculator';
 import { collectCanonicalStayPayments, normalizePaymentDateYmd } from '../src/utils/canonicalPayments';
+import { computeDailyCollectionSheet } from '../src/utils/dailyCollectionEngine';
 import { isActiveFinanceHubInvoice, isFoodOnlyFinanceHubInvoice } from '../src/utils/financeHubBilling';
+
+dns.setDefaultResultOrder('ipv4first');
+dns.setServers(['8.8.8.8', '1.1.1.1']);
 
 const HOTEL_ID = 'hotel-1793886802242';
 const DB_NAME = 'hotel';
@@ -33,7 +38,15 @@ function normalizeDates(row: Row): Row {
     if (key in next) next[key] = fixDate(next[key]);
   }
   for (const key of ['payments', 'paymentHistory']) {
-    if (Array.isArray(next[key])) next[key] = next[key].map((p: Row) => p && 'date' in p ? { ...p, date: fixDate(p.date) } : p);
+    if (Array.isArray(next[key])) {
+      next[key] = next[key].map((p: Row) => {
+        if (!p) return p;
+        const patched: Row = { ...p };
+        if ('date' in patched) patched.date = fixDate(patched.date);
+        if ('dateTime' in patched) patched.dateTime = fixDate(patched.dateTime);
+        return patched;
+      });
+    }
   }
   return next;
 }
@@ -68,11 +81,23 @@ function repair(rows: DomainRows): DomainRows {
   const patchPayments = (row: Row, window: ReturnType<typeof backdatedWindow>, key: 'payments' | 'paymentHistory') => {
     if (!Array.isArray(row[key])) return;
     row[key] = row[key].map((p: Row) => {
-      if (!p || !window.misStamped(p.date)) return p;
+      if (!p) return p;
+      const rawDate = p.date || p.dateTime;
+      if (!window.misStamped(rawDate)) return p;
       const id = String(p.id || '');
-      if (/^PAY-.+-checkin$/i.test(id)) return { ...p, date: window.start };
-      if (/^PAY-CO-/i.test(id)) return { ...p, date: window.end };
-      return p;
+      const notes = String(p.notes || '').toLowerCase();
+      let targetDay: string | null = null;
+      if (/^PAY-.+-checkin(?:-sp-\d+)?$/i.test(id) || notes.includes('check-in')) {
+        targetDay = window.start;
+      } else if (/^PAY-CO-/i.test(id) || notes.includes('checkout') || notes.includes('final')) {
+        targetDay = window.end;
+      }
+      if (!targetDay) return p;
+      const updated: Row = { ...p, date: targetDay };
+      if ('dateTime' in updated && updated.dateTime) {
+        updated.dateTime = `${targetDay}T12:00:00`;
+      }
+      return updated;
     });
   };
   for (const b of bookings) {
@@ -87,7 +112,10 @@ function repair(rows: DomainRows): DomainRows {
   }
   for (const c of checkins) {
     const b = bookingByKey.get(String(c.bookingId || c.id)) || bookingByKey.get(String(c.bookingNo));
-    patchPayments(c, backdatedWindow(b || c, c), 'payments');
+    const window = backdatedWindow(b || c, c);
+    if (window.misStamped(c.bookingDate)) c.bookingDate = window.start;
+    if (window.misStamped(c.checkedOutDateTime)) c.checkedOutDateTime = `${window.end}T12:00:00`;
+    patchPayments(c, window, 'payments');
   }
   const groups = new Map<string, { booking?: Row; checkin?: Row; invoices: Row[] }>();
   for (const inv of invoices) {
@@ -161,20 +189,27 @@ async function preview(db: Db, state: Row) {
     },
   } as unknown as Db;
   const result: Record<string, unknown> = {};
-  for (const day of ['2026-12-01', '2026-12-02', 'All Dates']) {
+  const ranges: Array<[string, string | undefined, string | undefined]> = [
+    ['2026-12-01', '2026-12-01', '2026-12-01'],
+    ['2026-12-02', '2026-12-02', '2026-12-02'],
+    ['Oct 2026', '2026-10-01', '2026-10-31'],
+    ['Nov 2026', '2026-11-01', '2026-11-30'],
+    ['All Dates', undefined, undefined],
+  ];
+  for (const [label, fromDate, toDate] of ranges) {
     const report = await buildAuthoritativeHubSummary(previewDb, {
       hotelId: HOTEL_ID,
-      date: day === 'All Dates' ? '2026-12-02' : day,
-      ...(day === 'All Dates' ? {} : { fromDate: day, toDate: day }),
+      date: label === '2026-12-01' ? '2026-12-01' : '2026-12-02',
+      ...(fromDate ? { fromDate, toDate } : {}),
     });
     const billing = report.billingSummary;
-    result[day] = {
+    result[label] = {
       billing: billing?.totalBillingGross,
       preTax: billing?.totalOperatingRevenue,
       gst: billing?.gstBreakdown?.totalOutputGst,
-      received: report.financialSummary?.profitability.totalOperatingCashInflow,
+      received: r2(report.financialSummary?.profitability.totalOperatingCashInflow || 0),
       receivedByMethod: Object.fromEntries(Object.entries(report.financialSummary?.cashAndBank.byMethod || {})
-        .map(([method, totals]) => [method, (totals as { inflow: number }).inflow])),
+        .map(([method, totals]) => [method, r2((totals as { inflow: number }).inflow || 0)])),
       pending: billing?.totalPendingBalanceDue,
       pendingCount: billing?.pendingDueItems?.length,
       receivedInRangeForRangeBills: billing?.receivedInRangeForRangeBills,
@@ -187,6 +222,25 @@ async function preview(db: Db, state: Row) {
       inHousePendingCount: billing?.activeInHousePendingCount,
     };
   }
+  const hotel = (state.hotels || []).find((h: Row) => h?.id === HOTEL_ID);
+  const dcsDec1 = computeDailyCollectionSheet({
+    selectedDate: '2026-12-01',
+    todayYmdOverride: '2026-12-02',
+    rooms: (state.rooms || []).filter(isTarget),
+    bookings: (state.bookings || []).filter(isTarget),
+    checkins: (state.checkins || []).filter(isTarget),
+    invoices: (state.invoices || []).filter(isTarget),
+    expenses: (state.expenses || []).filter(isTarget),
+    posOrders: (state.posOrders || []).filter(isTarget),
+    hotelSettings: hotel,
+  });
+  result['DCS 2026-12-01'] = {
+    rows: dcsDec1.reportRows.length,
+    totalPayment: dcsDec1.totals.totalPayment,
+    cash: dcsDec1.totals.cash,
+    upi: dcsDec1.totals.upi,
+    card: dcsDec1.totals.icici,
+  };
   return result;
 }
 
@@ -248,14 +302,23 @@ async function main() {
 
     await client.withSession((session) => session.withTransaction(async () => {
       const current = await stateCollection.findOne(idFilter, { session });
-      if (!current || !same(current, document)) throw new Error('Snapshot changed since preview. Review a fresh dry-run.');
-      for (const { key, before, after } of changes) {
+      if (!current || Number(current.data?._stateRevision || 0) !== Number(document.data?._stateRevision || 0)) {
+        throw new Error('Snapshot revision changed since preview. Review a fresh dry-run.');
+      }
+      for (const key of DOMAINS) {
+        const domainChanges = changes.filter((c) => c.key === key);
+        if (!domainChanges.length) continue;
         const collection = db.collection(key);
-        const filter = { _id: before._id, hotelId: HOTEL_ID };
-        const currentRow = await collection.findOne(filter, { session });
-        if (!same(currentRow, before)) throw new Error(`Domain record changed since preview: ${key}/${before.id}`);
-        const written = await collection.replaceOne(filter, after, { session });
-        if (written.matchedCount !== 1) throw new Error(`Domain record missing: ${key}/${before.id}`);
+        const ops = domainChanges.map(({ before, after }) => ({
+          replaceOne: {
+            filter: { _id: before._id, hotelId: HOTEL_ID },
+            replacement: after,
+          },
+        }));
+        const res = await collection.bulkWrite(ops, { session, ordered: true });
+        if (res.matchedCount !== domainChanges.length) {
+          throw new Error(`Domain bulkWrite mismatch for ${key}: matched ${res.matchedCount}/${domainChanges.length}`);
+        }
       }
       if (Object.values(snapshotChanges).some(Boolean)) {
         const now = new Date().toISOString();
