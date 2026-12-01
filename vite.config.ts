@@ -1,14 +1,20 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+// The Downloads path is a junction to D:. Vite otherwise compares C: and D: and
+// emits index.html with an absolute file name, which Rollup rejects.
+const root = fs.realpathSync(__dirname);
+
 export default defineConfig(() => {
   return {
+    root,
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': root,
         'lucide-react': path.resolve(__dirname, 'node_modules/lucide-react/dist/cjs/lucide-react.js'),
       },
     },

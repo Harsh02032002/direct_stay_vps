@@ -3436,6 +3436,58 @@ export default function FrontDeskView({
       );
     }
 
+    const checkedOutAlready = Boolean(
+      editingInHouseGuest.checkedOutDateTime ||
+      String(editingInHouseGuest.status || '').toLowerCase().includes('checked out')
+    );
+    if (checkedOutAlready && hasAuthSessionToken()) {
+      const reviseHotelId = editingInHouseGuest.hotelId || (hotelSettings as any)?.id || selectedHotelId;
+      const paySource = (editPaymentDirty ? nextPayments : editingInHouseGuest.payments) || [];
+      callAuthoritativeBillingApi<any>(
+        `/api/billing/checkout/${encodeURIComponent(editingInHouseGuest.id)}/revise`,
+        {
+          hotelId: reviseHotelId,
+          checkInDate: editGuestCheckInDate,
+          checkOutDate: editGuestCheckOutDate,
+          roomRate: Number(editGuestRoomRate) || 0,
+          gstMode: editGuestGstMode,
+          discount: discountVal,
+          extraCharges: editGuestExtraCharges || [],
+          payments: paySource
+            .filter((p) => p && Number(p.amount) > 0)
+            .map((p) => ({
+              id: p.id,
+              amount: Number(p.amount) || 0,
+              method: p.paymentMethod || (p as any).method || 'Cash',
+              paymentType: p.paymentType || 'Settle Balance',
+              dateTime: p.dateTime || (p as any).date,
+              notes: p.notes,
+            })),
+          idempotencyKey: generateIdempotencyKey('EDIT-CO'),
+        },
+        { expectedRevision: getClientKnownStateRevision() }
+      )
+        .then((saved) => {
+          publishAuthoritativeStatePatch({
+            hotelId: reviseHotelId,
+            stateRevision: saved?.stateRevision,
+            invoices: saved?.invoices,
+            checkins: saved?.checkins,
+            bookings: saved?.bookings,
+            auditLogs: saved?.auditLogs,
+          });
+          const billed = Number(saved?.invoice?.totalAmount || saved?.bill?.grandTotal || 0);
+          const due = Number(saved?.invoice?.pendingAmount ?? saved?.bill?.balance ?? 0);
+          showToast(
+            `Checked-out bill revised. Billing ₹${billed.toLocaleString('en-IN')}, pending ₹${due.toLocaleString('en-IN')}.`,
+            'success'
+          );
+        })
+        .catch((err: any) => {
+          showToast(err?.message || 'Checked-out bill could not be revised on the server.', 'error');
+        });
+    }
+
     onAddAuditLog(
       'In-House / Walk-In Stay Edited',
       `Updated guest stay record #${editingInHouseGuest.id}: ${editGuestName} (Room ${editGuestRoomNo}${editGuestRoomNo !== prevRoomNo ? `, transferred from Room ${prevRoomNo}` : ''}).`
