@@ -247,18 +247,12 @@ export function validateIdProofNumber(
 export function sanitizeGstinInput(rawValue: string): string {
   return String(rawValue ?? '')
     .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '')
-    .slice(0, 15);
+    .replace(/[^A-Z0-9\s-]/g, '');
 }
 
-// Official Indian 15-character GSTIN format:
-// 2-digit valid state/territory code (01-38, 97, 99) + 10-char PAN + 1 entity code + 'Z' + 1 checksum char
-const INDIAN_GSTIN_REGEX =
-  /^(0[1-9]|[1-2][0-9]|3[0-8]|97|99)[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
-
 /**
- * Separate Corporate GSTIN validator (frontend + backend).
- * Validates strictly whenever a GSTIN is provided (or required).
+ * Corporate GSTIN helper (frontend + backend).
+ * Accepts free-form uppercase GSTIN without blocking length/format errors.
  */
 export function validateCorporateGstin(
   rawGstin: string | undefined | null,
@@ -274,13 +268,6 @@ export function validateCorporateGstin(
     return { valid: true, normalized: '' };
   }
 
-  if (!INDIAN_GSTIN_REGEX.test(compact)) {
-    return {
-      valid: false,
-      normalized: compact,
-      error: `Invalid ${label}. Must be a valid 15-character Indian GSTIN (e.g. 27AABCU9603R1ZM).`,
-    };
-  }
   return { valid: true, normalized: compact };
 }
 
@@ -395,31 +382,6 @@ export function validateBookingOrCheckinRecord(
         });
         if (!res.valid) return { valid: false, error: res.error };
       }
-    }
-  }
-
-  // 6. Separate Corporate GSTIN Validation (when corporate booking or GSTIN entered/updated)
-  const isCorporate =
-    String(record.bookingType || '').toLowerCase() === 'corporate' ||
-    String(record.bookingCategory || '').toLowerCase() === 'corporate' ||
-    Boolean(normalizeCompare(record.companyName)) ||
-    Boolean(normalizeCompare(record.companyGst)) ||
-    Boolean(normalizeCompare(record.guestGstNumber));
-
-  if (isCorporate) {
-    const nextGst = normalizeCompare(
-      record.companyGst || record.guestGstNumber || record.gstNumber
-    );
-    const prevGst = existingRecord
-      ? normalizeCompare(
-          existingRecord.companyGst || existingRecord.guestGstNumber || existingRecord.gstNumber
-        )
-      : '';
-    if (nextGst && (!existingRecord || nextGst !== prevGst)) {
-      const gstRes = validateCorporateGstin(nextGst, {
-        label: `Corporate GSTIN (${recLabel})`,
-      });
-      if (!gstRes.valid) return { valid: false, error: gstRes.error };
     }
   }
 

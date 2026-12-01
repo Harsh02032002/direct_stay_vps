@@ -3285,24 +3285,6 @@ export default function CheckInFormView({
       }
     }
 
-    // Separate Corporate / B2B GSTIN validation
-    const enteredGst = gstNumber.trim().toUpperCase();
-    const isCorporateOrB2b =
-      bookingCategory === 'corporate' || gstInvoiceCategory === 'B2B' || Boolean(enteredGst);
-    if (isCorporateOrB2b && enteredGst) {
-      const prevGst = editingCheckIn
-        ? String((editingCheckIn as any).guestGstNumber || (editingCheckIn as any).gstNumber || (editingCheckIn as any).companyGst || '').trim().toUpperCase()
-        : '';
-      if (!editingCheckIn || enteredGst !== prevGst) {
-        const gstRes = validateCorporateGstin(enteredGst, {
-          label: bookingCategory === 'corporate' ? 'Corporate GSTIN' : 'Company GSTIN',
-        });
-        if (!gstRes.valid) {
-          showToast(gstRes.error || 'Invalid Corporate GSTIN.', 'error');
-          return false;
-        }
-      }
-    }
     return true;
   };
 
@@ -3525,7 +3507,7 @@ export default function CheckInFormView({
           companyName.trim() ||
           (bookingCategory === 'group' || bookingCategory === 'event' ? groupName.trim() : '') ||
           undefined,
-        gstNumber: gstNumber.trim() || undefined,
+        gstNumber: checkInGstMode === 'non_gst' || gstPercent <= 0 ? undefined : (gstNumber.trim().toUpperCase() || undefined),
         roomNumber: allocatedRoomNumbers.join(', '),
         roomType: (isMulti ? groupRooms[0]?.category : roomType) || 'Standard',
         checkInDate,
@@ -4231,7 +4213,7 @@ export default function CheckInFormView({
       aadhaarNumber: idType === 'Aadhaar' ? idNumber : '',
       passportNumber: idType === 'Passport' ? idNumber : (cFormDataObj?.passportNumber || ''),
       companyName: companyName || undefined,
-      gstNumber: gstNumber || undefined,
+      gstNumber: isNcStay || checkInGstMode === 'non_gst' || gstPercent <= 0 ? undefined : (gstNumber.trim().toUpperCase() || undefined),
       purposeOfVisit: purposeOfVisit || undefined,
       comingFrom: comingFrom.trim() || undefined,
       goingTo: goingTo.trim() || undefined,
@@ -4490,7 +4472,7 @@ export default function CheckInFormView({
             roomRateIncludesGst: !isNcStay && checkInGstMode === 'including_gst',
             ...(isNcStay ? { isNc: true } : { isNc: false }),
             companyName: companyName || undefined,
-            gstNumber: gstNumber || undefined,
+            gstNumber: isNcStay || checkInGstMode === 'non_gst' || gstPercent <= 0 ? undefined : (gstNumber.trim().toUpperCase() || undefined),
             checkedInBy: autoDetectedCheckedInBy,
             checkInTimestamp: resolvedCheckInTimestamp,
           }
@@ -4547,7 +4529,7 @@ export default function CheckInFormView({
                 : 'Unpaid',
             isCheckedIn: true,
             companyName: companyName || undefined,
-            gstNumber: gstNumber || undefined,
+            gstNumber: isNcStay || checkInGstMode === 'non_gst' || gstPercent <= 0 ? undefined : (gstNumber.trim().toUpperCase() || undefined),
             checkedInBy: autoDetectedCheckedInBy,
             checkInTimestamp: resolvedCheckInTimestamp,
           };
@@ -4738,7 +4720,7 @@ export default function CheckInFormView({
                   : 'Unpaid'
               ) as Booking['paymentStatus'],
               companyName: companyName || undefined, 
-              gstNumber: gstNumber || undefined,
+              gstNumber: isNcStay || checkInGstMode === 'non_gst' || gstPercent <= 0 ? undefined : (gstNumber.trim().toUpperCase() || undefined),
               checkedInBy: autoDetectedCheckedInBy,
               checkInTimestamp: resolvedCheckInTimestamp
             } 
@@ -4832,7 +4814,7 @@ export default function CheckInFormView({
             : 'Unpaid',
         isCheckedIn: true,
         companyName: companyName || undefined,
-        gstNumber: gstNumber || undefined,
+        gstNumber: isNcStay || checkInGstMode === 'non_gst' || gstPercent <= 0 ? undefined : (gstNumber.trim().toUpperCase() || undefined),
         checkedInBy: autoDetectedCheckedInBy,
         checkInTimestamp: resolvedCheckInTimestamp
       };
@@ -7267,18 +7249,18 @@ export default function CheckInFormView({
                   />
                 </div>
 
-                <div className="space-y-1">
-                  <label className="text-xs font-mono text-luxury-brown-600 block uppercase font-bold">GST Number (Optional)</label>
-                  <input
-                    type="text"
-                    value={gstNumber}
-                    onChange={(e) => setGstNumber(e.target.value.toUpperCase())}
-                    placeholder="e.g. 21AAAAA1111A1Z1"
-                    maxLength={15}
-                    className="w-full px-3 py-2 border border-luxury-brown-200 rounded-lg text-sm bg-white text-luxury-brown-905 focus:ring-1 focus:ring-[#C5A059] focus:outline-none font-mono"
-                  />
-
-                </div>
+                {checkInGstMode !== 'non_gst' && gstPercent > 0 && (
+                  <div className="space-y-1">
+                    <label className="text-xs font-mono text-luxury-brown-600 block uppercase font-bold">GST Number (Optional)</label>
+                    <input
+                      type="text"
+                      value={gstNumber}
+                      onChange={(e) => setGstNumber(e.target.value.toUpperCase())}
+                      placeholder="e.g. 21AAAAA1111A1Z1"
+                      className="w-full px-3 py-2 border border-luxury-brown-200 rounded-lg text-sm bg-white text-luxury-brown-905 focus:ring-1 focus:ring-[#C5A059] focus:outline-none font-mono"
+                    />
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
@@ -9301,26 +9283,18 @@ export default function CheckInFormView({
                             className="w-full px-3 py-2 border border-[#DCE3EC] rounded-lg text-xs bg-white font-semibold"
                           />
                         </div>
-                        <div className="space-y-1">
-                          <label className="text-[11px] font-bold text-[#263449] block">Company GSTIN</label>
-                          <input
-                            type="text"
-                            maxLength={15}
-                            value={gstNumber}
-                            onChange={e => setGstNumber(sanitizeGstinInput(e.target.value))}
-                            placeholder="e.g. 27ABCDE1234F1Z5"
-                            className={`w-full px-3 py-2 border rounded-lg text-xs font-mono bg-white font-bold ${
-                              gstNumber.trim() && !validateCorporateGstin(gstNumber).valid
-                                ? 'border-rose-400 text-rose-800'
-                                : 'border-[#DCE3EC]'
-                            }`}
-                          />
-                          {gstNumber.trim() && !validateCorporateGstin(gstNumber).valid && (
-                            <p className="text-[10px] text-rose-600 font-semibold">
-                              {validateCorporateGstin(gstNumber).error}
-                            </p>
-                          )}
-                        </div>
+                        {checkInGstMode !== 'non_gst' && gstPercent > 0 && (
+                          <div className="space-y-1">
+                            <label className="text-[11px] font-bold text-[#263449] block">Company GSTIN</label>
+                            <input
+                              type="text"
+                              value={gstNumber}
+                              onChange={e => setGstNumber(e.target.value.toUpperCase())}
+                              placeholder="e.g. 27ABCDE1234F1Z5"
+                              className="w-full px-3 py-2 border border-[#DCE3EC] rounded-lg text-xs font-mono bg-white font-bold"
+                            />
+                          </div>
+                        )}
                         <div className="space-y-1">
                           <label className="text-[11px] font-bold text-[#263449] block">Room Allocation Mode</label>
                           <div className="flex gap-1.5">
@@ -11795,7 +11769,7 @@ export default function CheckInFormView({
                             {gstInvoiceCategory === 'B2B' && (
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                                 <input type="text" value={companyName} onChange={e => setCompanyName(e.target.value)} placeholder="Company name" className="px-2.5 py-1.5 border border-[#DCE3EC] rounded-lg text-xs bg-white" />
-                                <input type="text" maxLength={15} value={gstNumber} onChange={e => setGstNumber(sanitizeGstinInput(e.target.value))} placeholder="Company GSTIN (15 chars)" className={`px-2.5 py-1.5 border rounded-lg text-xs font-mono bg-white ${gstNumber.trim() && !validateCorporateGstin(gstNumber).valid ? 'border-rose-400 text-rose-800' : 'border-[#DCE3EC]'}`} />
+                                <input type="text" value={gstNumber} onChange={e => setGstNumber(e.target.value.toUpperCase())} placeholder="Company GSTIN" className="px-2.5 py-1.5 border border-[#DCE3EC] rounded-lg text-xs font-mono bg-white" />
                               </div>
                             )}
                           </div>

@@ -800,21 +800,11 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
       }
     }
 
-    // Separate Corporate GSTIN Validation
-    let normalizedCompanyGst: string | undefined =
-      bookingType === 'Corporate' ? companyGst.trim().toUpperCase() || undefined : undefined;
-    if (bookingType === 'Corporate' && companyGst.trim()) {
-      const prevGst = String(existingBooking?.companyGst || '').trim().toUpperCase();
-      const nextGst = companyGst.trim().toUpperCase();
-      if (!existingBooking || nextGst !== prevGst) {
-        const gstCheck = validateCorporateGstin(nextGst, { label: 'Corporate GSTIN' });
-        if (!gstCheck.valid) {
-          showToast(gstCheck.error || 'Invalid Corporate GSTIN.', 'error', 6000, 'Invalid GSTIN');
-          return;
-        }
-        normalizedCompanyGst = gstCheck.normalized;
-      }
-    }
+    // Keep Company GSTIN only when GST Invoice is enabled (never store/print Company GSTIN on Non-GST stays)
+    const normalizedCompanyGst: string | undefined =
+      gstInvoice && bookingType === 'Corporate'
+        ? companyGst.trim().toUpperCase() || undefined
+        : undefined;
 
     const bookingNo = existingBooking
       ? existingBooking.bookingNo
@@ -2232,28 +2222,20 @@ export const FrontDeskModule: React.FC<FrontDeskModuleProps> = ({
                       className="w-full px-3 py-2 rounded-xl border border-indigo-200 bg-white text-xs font-semibold"
                     />
                   </div>
-                  <div>
-                    <label className="block text-[11px] font-bold uppercase text-indigo-800 mb-1">
-                      Company GSTIN Number
-                    </label>
-                    <input
-                      type="text"
-                      value={companyGst}
-                      maxLength={15}
-                      onChange={(e) => setCompanyGst(sanitizeGstinInput(e.target.value))}
-                      placeholder="e.g. 08AABCT3518Q1ZV (15 chars)"
-                      className={`w-full px-3 py-2 rounded-xl border bg-white text-xs font-mono font-semibold uppercase ${
-                        companyGst.trim() && !validateCorporateGstin(companyGst).valid
-                          ? 'border-rose-400 text-rose-800'
-                          : 'border-indigo-200'
-                      }`}
-                    />
-                    {companyGst.trim() && !validateCorporateGstin(companyGst).valid && (
-                      <p className="text-[10px] text-rose-600 font-semibold mt-0.5">
-                        {validateCorporateGstin(companyGst).error}
-                      </p>
-                    )}
-                  </div>
+                  {gstInvoice && (
+                    <div>
+                      <label className="block text-[11px] font-bold uppercase text-indigo-800 mb-1">
+                        Company GSTIN Number
+                      </label>
+                      <input
+                        type="text"
+                        value={companyGst}
+                        onChange={(e) => setCompanyGst(e.target.value.toUpperCase())}
+                        placeholder="e.g. 08AABCT3518Q1ZV"
+                        className="w-full px-3 py-2 rounded-xl border border-indigo-200 bg-white text-xs font-mono font-semibold uppercase"
+                      />
+                    </div>
+                  )}
                 </div>
               )}
 
