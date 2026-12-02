@@ -885,6 +885,33 @@ async function main() {
     assert.ok(colLedger.length >= 3, `Expected >=3 payment_ledger docs, got ${colLedger.length}`);
     console.log('  [20/20] PASS: Dedicated MongoDB domain collections (checkins, bookings, invoices, daily_closings, payment_ledger) durably synced');
 
+    const scopedState = await db.collection('pms_app_state').findOne({ _id: 'FULL_PMS_BACKUP' as any });
+    const scopedCheckin = scopedState?.data?.checkins?.find((record: any) => record.id === stay702 && record.hotelId === HOTEL_A);
+    assert.ok(scopedCheckin, 'Scoped edit requires the latest check-in record');
+    const scopedBody = {
+      hotelId: HOTEL_A,
+      expectedRevision: 0,
+      expectedCheckoutEntities: {
+        checkin: { id: scopedCheckin.id, version: Number(scopedCheckin._version ?? 0), updatedAt: scopedCheckin.updatedAt || '' },
+      },
+      idempotencyKey: `scoped-revision-${TAG}`,
+      roomRate: 9000,
+      gstMode: 'non_gst',
+      exemptionReason: 'QA scope test',
+    };
+    const scopedUrl = `/api/billing/checkout/${encodeURIComponent(stay702)}/revise`;
+    const scopedSave = await httpJson(scopedUrl, { method: 'POST', headers: hdrA, body: scopedBody });
+    assert.equal(scopedSave.status, 200, `Unrelated state revisions must allow scoped edit: ${JSON.stringify(scopedSave.data)}`);
+    const scopedReplay = await httpJson(scopedUrl, { method: 'POST', headers: hdrA, body: scopedBody });
+    assert.equal(scopedReplay.status, 200);
+    assert.equal(scopedReplay.data.invoice?.id, scopedSave.data.invoice?.id, 'Retry must replay the same invoice');
+    const scopedConflict = await httpJson(scopedUrl, {
+      method: 'POST', headers: hdrA, body: { ...scopedBody, idempotencyKey: `scoped-stale-${TAG}` },
+    });
+    assert.equal(scopedConflict.status, 409, 'A stale version of the same stay must conflict');
+    assert.equal(scopedConflict.data.conflict, true);
+    console.log('  PASS: Scoped checkout edits accept unrelated writes, replay safely and reject same-stay conflicts.');
+
     console.log('\n✅ ALL 20 PHASE 7 ACCEPTANCE SCENARIOS PASSED!');
   } finally {
     await cleanup();

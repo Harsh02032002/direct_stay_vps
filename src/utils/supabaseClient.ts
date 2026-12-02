@@ -453,11 +453,13 @@ export async function appendAuditLogToCloud(payload: {
   if (!isBackendServerActive()) {
     return { success: false, error: 'Backend server inactive' };
   }
+  const sessionHeaders = getCallerSessionHeaders();
+  if (!sessionHeaders['x-session-token']) return { success: false, error: 'No active session' };
   const { ok, data: json } = await safeFetchJson('/api/audit-logs', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      ...getCallerSessionHeaders()
+      ...sessionHeaders
     },
     body: JSON.stringify(payload)
   });

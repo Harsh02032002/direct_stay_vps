@@ -139,6 +139,11 @@ export function subscribeAuthoritativeStatePatch(
   return () => window.removeEventListener(AUTHORITATIVE_STATE_PATCH_EVENT, listener);
 }
 
+export function checkoutEditVersion(record: { id: string } & object) {
+  const versioned = record as { id: string; _version?: number; updatedAt?: string };
+  return { id: versioned.id, version: Number(versioned._version ?? 0), updatedAt: String(versioned.updatedAt ?? '') };
+}
+
 /** Executes an authoritative backend billing/stay request with auth, idempotency, and durable error checking. */
 export async function callAuthoritativeBillingApi<T = any>(
   endpoint: string,

@@ -2111,7 +2111,7 @@ export async function executeAuthoritativeCheckoutRevise(
         mongoClient: deps.mongoClient,
         isSandbox: deps.isSandbox,
         withLock: deps.withLock,
-        expectedRevision: params.expectedRevision,
+        expectedRevision: payload.expectedCheckoutEntities === undefined ? params.expectedRevision : undefined,
         changedKeys: new Set(['invoices', 'checkins', 'bookings', 'auditLogs']),
         syncMemState: deps.syncMemState,
         syncDomains: deps.syncDomains,
@@ -2163,6 +2163,30 @@ export async function executeAuthoritativeCheckoutRevise(
               (stayKeySet.has(String(inv.bookingId || '')) || stayKeySet.has(String(inv.checkInId || '')))
           );
           const prevPrimaryInv = prevActivePrimaries[0] || null;
+          if (payload.expectedCheckoutEntities !== undefined) {
+            const expected = payload.expectedCheckoutEntities;
+            const same = (stamp: AnyRec, entity: AnyRec | null) => Boolean(
+              stamp && entity && stamp.id === entity.id &&
+              stamp.version === Number(entity._version ?? 0) &&
+              stamp.updatedAt === String(entity.updatedAt ?? '')
+            );
+            if (!same(expected?.checkin, dbCheckin) ||
+                (expected.booking !== undefined && !same(expected.booking, dbBooking)) ||
+                (expected.invoice !== undefined && !same(expected.invoice, prevPrimaryInv))) {
+              return {
+                abortPersist: true,
+                result: {
+                  status: 409,
+                  body: {
+                    success: false,
+                    conflict: true,
+                    latestRevision: ctx.revision - 1,
+                    error: 'This stay or invoice changed. Close the editor and reopen the latest checkout before saving.',
+                  },
+                },
+              };
+            }
+          }
           const settledFood = getSettledFoodInvoiceSummaryForStay(hotelInvoices, Array.from(stayKeySet));
 
           const todayIst = getTodayIst();

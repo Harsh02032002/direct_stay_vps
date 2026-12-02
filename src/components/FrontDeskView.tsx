@@ -24,6 +24,7 @@ import {
   callAuthoritativeBillingApi,
   generateIdempotencyKey,
   getClientKnownStateRevision,
+  checkoutEditVersion,
   hasAuthSessionToken,
   publishAuthoritativeStatePatch,
 } from '../utils/billingApi';
@@ -633,6 +634,9 @@ export default function FrontDeskView({
 
   // Edit In-House / Walk-In Guest Modal State
   const [editingInHouseGuest, setEditingInHouseGuest] = useState<GuestCheckIn | null>(null);
+  const [isSavingCheckoutRevision, setIsSavingCheckoutRevision] = useState(false);
+  const checkoutRevisionSavingRef = useRef(false);
+  const checkoutRevisionIntentRef = useRef<string | null>(null);
   const [editGuestName, setEditGuestName] = useState('');
   const [editGuestMobile, setEditGuestMobile] = useState('');
   const [editGuestEmail, setEditGuestEmail] = useState('');
@@ -2697,6 +2701,8 @@ export default function FrontDeskView({
   };
 
   const handleOpenEditInHouseGuest = (guest: GuestCheckIn) => {
+    if (checkoutRevisionSavingRef.current) return;
+    checkoutRevisionIntentRef.current = null;
     setEditingInHouseGuest(guest);
     setEditPaymentDirty(false);
     setEditGuestName(guest.guestName || '');
@@ -3165,6 +3171,10 @@ export default function FrontDeskView({
       String(editingInHouseGuest.status || '').toLowerCase().includes('checked out')
     );
     if (checkedOutAlready && hasAuthSessionToken()) {
+      if (checkoutRevisionSavingRef.current) return;
+      checkoutRevisionSavingRef.current = true;
+      setIsSavingCheckoutRevision(true);
+      const idempotencyKey = checkoutRevisionIntentRef.current ??= generateIdempotencyKey('EDIT-CO');
       const reviseHotelId = editingInHouseGuest.hotelId || (hotelSettings as any)?.id || selectedHotelId;
       const paySource = (editPaymentDirty ? nextPayments : editingInHouseGuest.payments) || [];
       callAuthoritativeBillingApi<any>(
@@ -3205,9 +3215,9 @@ export default function FrontDeskView({
               dateTime: p.dateTime || (p as any).date,
               notes: p.notes,
             })),
-          idempotencyKey: generateIdempotencyKey('EDIT-CO'),
+          expectedCheckoutEntities: { checkin: checkoutEditVersion(editingInHouseGuest) },
         },
-        { expectedRevision: getClientKnownStateRevision() }
+        { idempotencyKey }
       )
         .then((saved) => {
           publishAuthoritativeStatePatch({
@@ -3225,6 +3235,7 @@ export default function FrontDeskView({
             `Checked-out bill revised. Billing ₹${billed.toLocaleString('en-IN')}, pending ₹${due.toLocaleString('en-IN')}.`,
             'success'
           );
+          checkoutRevisionIntentRef.current = null;
           setEditingInHouseGuest(null);
           if (openInvoiceAfterSave) {
             const matchedRevBooking =
@@ -3251,6 +3262,10 @@ export default function FrontDeskView({
         })
         .catch((err: any) => {
           showToast(err?.message || 'Checked-out bill could not be revised on the server.', 'error');
+        })
+        .finally(() => {
+          checkoutRevisionSavingRef.current = false;
+          setIsSavingCheckoutRevision(false);
         });
       return;
     }
@@ -7486,6 +7501,7 @@ export default function FrontDeskView({
               </div>
               <button
                 type="button"
+                disabled={isSavingCheckoutRevision}
                 onClick={() => setEditingInHouseGuest(null)}
                 className="text-slate-400 hover:text-[#263449] cursor-pointer"
               >
@@ -8188,13 +8204,15 @@ export default function FrontDeskView({
               <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-luxury-brown-200">
                 <button
                   type="button"
-                  onClick={() => setEditingInHouseGuest(null)}
+                  disabled={isSavingCheckoutRevision}
+                onClick={() => setEditingInHouseGuest(null)}
                   className="px-4 py-2 bg-[#F4F6F9] hover:bg-slate-200 text-[#263449] border border-luxury-brown-200 font-semibold rounded-lg cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
+                  disabled={isSavingCheckoutRevision}
                   onClick={() => applyEditInHouseGuestChanges(true)}
                   className="px-4 py-2 bg-[#263449] hover:bg-slate-800 text-white font-bold rounded-lg shadow cursor-pointer inline-flex items-center gap-1.5"
                 >
@@ -8204,7 +8222,7 @@ export default function FrontDeskView({
                   type="submit"
                   className="px-5 py-2 bg-[#C49A3A] hover:bg-[#a9822d] text-white font-bold rounded-lg shadow cursor-pointer"
                 >
-                  Save Updated Details
+                  {isSavingCheckoutRevision ? 'Saving revision…' : 'Save Updated Details'}
                 </button>
               </div>
             </form>

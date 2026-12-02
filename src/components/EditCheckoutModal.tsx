@@ -30,7 +30,7 @@ import { openPrintWindow } from '../utils/printDocument';
 import {
   callAuthoritativeBillingApi,
   generateIdempotencyKey,
-  getClientKnownStateRevision,
+  checkoutEditVersion,
   hasAuthSessionToken,
   publishAuthoritativeStatePatch,
 } from '../utils/billingApi';
@@ -116,7 +116,7 @@ export default function EditCheckoutModal({
     () =>
       invoices.find(
         (inv) =>
-          !inv.isSeparateInvoice &&
+          !inv.isSeparateInvoice && !String(inv.id || '').startsWith('FOLIO-') &&
           inv.invoiceStatus !== 'Superseded' &&
           inv.invoiceStatus !== 'Cancelled' &&
           (inv.bookingId === guest.id ||
@@ -194,6 +194,13 @@ export default function EditCheckoutModal({
   const [newChargeDesc, setNewChargeDesc] = useState<string>('');
   const [newChargeAmt, setNewChargeAmt] = useState<number | ''>('');
   const [isSaving, setIsSaving] = useState<boolean>(false);
+  const revisionSavingRef = React.useRef(false);
+  const revisionIntentRef = React.useRef<string | null>(null);
+  const expectedCheckoutEntities = React.useRef({
+    checkin: checkoutEditVersion(guest),
+    ...(matchedBooking ? { booking: checkoutEditVersion(matchedBooking) } : {}),
+    ...(existingStayInv ? { invoice: checkoutEditVersion(existingStayInv) } : {}),
+  });
 
   // Hydrate initial payment rows without duplicates
   const [paymentRows, setPaymentRows] = useState<EditablePaymentRow[]>(() => {
@@ -442,7 +449,7 @@ export default function EditCheckoutModal({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSaving) return;
+    if (revisionSavingRef.current || isSaving) return;
     const validRows = paymentRows.filter((r) => (Number(r.amount) || 0) > 0);
     const totalPaidNow = r2(validRows.reduce((s, r) => s + (Number(r.amount) || 0), 0));
 
@@ -470,7 +477,9 @@ export default function EditCheckoutModal({
 
     const targetHotelId = guest.hotelId || hotelSettings?.id || 'hotel-1';
     if (hasAuthSessionToken()) {
+      revisionSavingRef.current = true;
       setIsSaving(true);
+      const idempotencyKey = revisionIntentRef.current ??= generateIdempotencyKey(`rev-${guest.id}`);
       try {
         const authRes = await callAuthoritativeBillingApi(
           `/api/billing/checkout/${encodeURIComponent(guest.id)}/revise`,
@@ -495,11 +504,9 @@ export default function EditCheckoutModal({
             discount: r2(Math.max(0, Number(editDiscount) || 0)),
             extraCharges: editExtraCharges,
             payments: nextPayments,
+            expectedCheckoutEntities: expectedCheckoutEntities.current,
           },
-          {
-            idempotencyKey: generateIdempotencyKey(`rev-${guest.id}`),
-            expectedRevision: getClientKnownStateRevision(),
-          }
+          { idempotencyKey }
         );
 
         publishAuthoritativeStatePatch({
@@ -523,6 +530,8 @@ export default function EditCheckoutModal({
         showToast(err?.message || 'Failed to save Check-Out revision on server.', 'error');
         setIsSaving(false);
         return;
+      } finally {
+        revisionSavingRef.current = false;
       }
     }
 
