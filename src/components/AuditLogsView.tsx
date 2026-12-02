@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { useServerAuditLogs } from '../utils/useServerAuditLogs';
 import { AuditLog } from '../types';
 import {
   ShieldCheck,
@@ -144,7 +145,9 @@ interface AuditLogsViewProps {
   hotelName?: string;
 }
 
-export default function AuditLogsView({ auditLogs, hotelName }: AuditLogsViewProps) {
+export default function AuditLogsView({ auditLogs: stateAuditLogs, hotelName }: AuditLogsViewProps) {
+  // Full history comes from the audit_logs collection; state logs are merged in (and used if the API fails)
+  const { logs: auditLogs } = useServerAuditLogs(stateAuditLogs);
   const [search, setSearch] = useState('');
   const [actionFilter, setActionFilter] = useState('All');
   const [actorFilter, setActorFilter] = useState('All');

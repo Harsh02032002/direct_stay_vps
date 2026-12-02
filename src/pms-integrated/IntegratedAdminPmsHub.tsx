@@ -25,6 +25,7 @@ import { FinanceModule } from './modules/FinanceModule';
 import { ReportsModule } from './modules/ReportsModule';
 import { StaffModule } from './modules/StaffModule';
 import { AuditLogsModule } from './modules/AuditLogsModule';
+import { ServerAuditLogsPanel } from './components/ServerAuditLogsPanel';
 import { PublicBookingModule } from './modules/PublicBookingModule';
 import CalendarBookingView from '../components/CalendarBookingView';
 import { openStandalonePosInNewTab } from '../utils/posConfigHelpers';
@@ -7553,7 +7554,9 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         />
       )}
 
-      {activeTab === 'auditLogs' && <AuditLogsModule logs={auditLogs} />}
+      {activeTab === 'auditLogs' && (
+        <ServerAuditLogsPanel appAuditLogs={appAuditLogs} currentRole={String(currentRole || '')} />
+      )}
 
       {activeTab === 'bookingEngine' && (
         <PublicBookingModule

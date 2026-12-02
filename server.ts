@@ -58,8 +58,16 @@ import {
   StateConflictError,
   IdempotencyConflictError,
   registerPendingStateFlushWaiter,
+  registerAuditLogSink,
 } from "./src/server/persistence";
+import {
+  appendAuditLogDocs,
+  ensureAuditLogIndexes,
+  queryAuditLogs,
+  findRecentAuditLogsForDedupe,
+} from "./src/server/auditLogStore";
 import { startStateChangeWatcher } from "./src/server/liveStateEvents";
+import { saveStateSnapshot } from "./src/server/stateBackup";
 import {
   executeAuthoritativeCheckIn,
   executeAuthoritativeCheckoutFinalize,
@@ -133,6 +141,24 @@ function scheduleAtlasStateFlush(rawCol: any) {
       const snap = memStateDoc;
       if (!snap) break;
       try {
+        // Audit logs belong in the audit_logs collection: append any that reached RAM state, then persist the
+        // state document without them. If the append fails they stay in state (never lost) and retry next flush.
+        let dataToWrite: Record<string, any> = snap.data;
+        const pendingAuditLogs: any[] = Array.isArray(snap.data?.auditLogs) ? snap.data.auditLogs : [];
+        if (pendingAuditLogs.length > 0 && rawMongoDb) {
+          try {
+            await appendAuditLogDocs(rawMongoDb, pendingAuditLogs);
+            dataToWrite = { ...snap.data, auditLogs: [] };
+            const persistedIds = new Set(pendingAuditLogs.map((l: any) => String(l?.id || "")));
+            if (memStateDoc && Array.isArray(memStateDoc.data?.auditLogs)) {
+              const remaining = memStateDoc.data.auditLogs.filter((l: any) => !persistedIds.has(String(l?.id || "")));
+              memStateDoc = { ...memStateDoc, data: { ...memStateDoc.data, auditLogs: remaining } };
+              if (remaining.length > 0) atlasFlushPending = true;
+            }
+          } catch (auditErr: any) {
+            console.warn("⚠️ Audit log append during flush failed (kept in state):", auditErr?.message || auditErr);
+          }
+        }
         const snapRev = getStateRevision(snap.data);
         const upd = await rawCol.updateOne(
           {
@@ -144,7 +170,7 @@ function scheduleAtlasStateFlush(rawCol: any) {
           },
           {
             $set: {
-              data: snap.data,
+              data: dataToWrite,
               updatedAt: snap.updatedAt,
             },
           }
@@ -159,7 +185,7 @@ function scheduleAtlasStateFlush(rawCol: any) {
               { _id: "FULL_PMS_BACKUP" as any },
               {
                 _id: "FULL_PMS_BACKUP" as any,
-                data: snap.data,
+                data: dataToWrite,
                 updatedAt: snap.updatedAt,
               },
               { upsert: true }
@@ -183,6 +209,70 @@ registerPendingStateFlushWaiter(async () => {
   }
   return !atlasFlushPending && !atlasFlushRunning;
 });
+
+// Audit logs are kept in the append-only `audit_logs` collection, not in FULL_PMS_BACKUP (see auditLogStore.ts).
+// If writing them there fails, they are parked in RAM state and the background flush retries (never dropped).
+function requeueAuditLogsIntoState(entries: any[]) {
+  const valid = (entries || []).filter((e) => e && e.id);
+  if (!memStateDoc || valid.length === 0) return;
+  const current: any[] = Array.isArray(memStateDoc.data?.auditLogs) ? memStateDoc.data.auditLogs : [];
+  const have = new Set(current.map((l: any) => String(l?.id || "")));
+  memStateDoc = {
+    ...memStateDoc,
+    data: { ...memStateDoc.data, auditLogs: [...valid.filter((e) => !have.has(String(e.id))), ...current] },
+  };
+  if (rawMongoDb) scheduleAtlasStateFlush(rawMongoDb.collection("pms_app_state"));
+}
+
+if (!IS_LOCAL_READONLY_SANDBOX) {
+  registerAuditLogSink({
+    append: async (entries) => {
+      const db = await getMongoDatabase();
+      await appendAuditLogDocs(db, entries);
+    },
+    requeue: requeueAuditLogsIntoState,
+  });
+}
+
+/**
+ * One-time, idempotent: copies audit logs still stored inside FULL_PMS_BACKUP into `audit_logs`, verifies every id
+ * landed, and only then removes them from the state document. A full copy of the state document is saved to
+ * `pms_state_snapshots` (reason "migrate-audit-logs-v1") first, so this can always be undone.
+ */
+async function migrateAuditLogsOutOfState() {
+  if (IS_LOCAL_READONLY_SANDBOX) return;
+  const db = await getMongoDatabase();
+  await ensureAuditLogIndexes(db).catch((err: any) =>
+    console.warn("[AuditLogs] index creation warning:", err?.message || err)
+  );
+  const logs: any[] = Array.isArray(memStateDoc?.data?.auditLogs) ? memStateDoc!.data.auditLogs : [];
+  const withIds = logs.filter((l) => l && l.id);
+  if (withIds.length === 0) return;
+  const snapshotId = await saveStateSnapshot(rawMongoDb || db, "migrate-audit-logs-v1");
+  await appendAuditLogDocs(db, withIds);
+  const ids = withIds.map((l) => String(l.id));
+  let found = 0;
+  for (let i = 0; i < ids.length; i += 1000) {
+    found += await db.collection("audit_logs").countDocuments({ _id: { $in: ids.slice(i, i + 1000) as any[] } });
+  }
+  if (found < new Set(ids).size) {
+    console.warn(`[AuditLogs] migration verification failed (${found}/${ids.length}); logs kept in state.`);
+    return;
+  }
+  const moved = new Set(ids);
+  if (memStateDoc) {
+    const remaining = (memStateDoc.data.auditLogs || []).filter((l: any) => !l?.id || !moved.has(String(l.id)));
+    memStateDoc = { ...memStateDoc, data: { ...memStateDoc.data, auditLogs: remaining } };
+    if (rawMongoDb) scheduleAtlasStateFlush(rawMongoDb.collection("pms_app_state"));
+  }
+  console.log(`📦 Moved ${moved.size} audit logs from FULL_PMS_BACKUP to audit_logs (snapshot ${snapshotId}).`);
+}
+
+/** Audit logs not yet written to the collection (only while a write is retrying), for read-your-writes. */
+function pendingStateAuditLogs(hotelId?: string): any[] {
+  const logs: any[] = Array.isArray(memStateDoc?.data?.auditLogs) ? memStateDoc!.data.auditLogs : [];
+  return hotelId ? logs.filter((l) => l && (l.hotelId || "hotel-1") === hotelId) : logs.filter((l) => l && l.id);
+}
 
 // Multi-process safety: if ANOTHER server process (e.g. a local dev server or a second VPS worker)
 // wrote a newer FULL_PMS_BACKUP to Atlas, reload it in the background without blocking incoming reads.
@@ -2080,52 +2170,42 @@ async function startServer() {
     requestId?: string;
     idPrefix?: string;
   }): Promise<any> {
-    return withStateWriteLock(async () => {
-      const db = await getMongoDatabase();
-      const doc = await db
-        .collection("pms_app_state")
-        .findOne({ _id: "FULL_PMS_BACKUP" as any });
-      const currentState = doc && doc.data ? doc.data : {};
-      const existingLogs: any[] = Array.isArray(currentState.auditLogs)
-        ? currentState.auditLogs
-        : [];
-
-      const candidate = {
-        id: generateServerAuditId(params.idPrefix || "AUD"),
+    const db = await getMongoDatabase();
+    const candidate = {
+      id: generateServerAuditId(params.idPrefix || "AUD"),
+      hotelId: params.hotelId,
+      action: params.action,
+      details: params.details,
+      entityType: params.entityType,
+      entityId: params.entityId,
+      outcome: params.outcome || "success",
+      requestId: params.requestId,
+      dateTime: new Date().toISOString(),
+    };
+    let recentLogs: any[] = [];
+    try {
+      recentLogs = await findRecentAuditLogsForDedupe(db, {
         hotelId: params.hotelId,
-        action: params.action,
-        details: params.details,
-        entityType: params.entityType,
-        entityId: params.entityId,
-        outcome: params.outcome || "success",
-        requestId: params.requestId,
-        dateTime: new Date().toISOString(),
-      };
-
-      const { mergedLogs, newlyAdded } = mergeAuditLogsAppendOnly({
-        existingLogs,
-        incomingLogs: [candidate],
-        caller: params.caller,
-        isSuperAdminCaller: params.caller.role === "SuperAdmin",
+        requestIds: params.requestId ? [params.requestId] : [],
+        sinceIso: new Date(Date.now() - 10_000).toISOString(),
       });
-
-      const persistedEntry = newlyAdded[0] || existingLogs[0] || candidate;
-      if (newlyAdded.length > 0) {
-        currentState.auditLogs = mergedLogs;
-        const nowIso = new Date().toISOString();
-        await db.collection("pms_app_state").replaceOne(
-          { _id: "FULL_PMS_BACKUP" as any },
-          {
-            _id: "FULL_PMS_BACKUP" as any,
-            data: currentState,
-            updatedAt: nowIso,
-          },
-          { upsert: true }
-        );
-        syncAuditLogsAppendOnly(db, newlyAdded).catch(() => {});
-      }
-      return persistedEntry;
+    } catch {}
+    const { newlyAdded } = mergeAuditLogsAppendOnly({
+      existingLogs: [...pendingStateAuditLogs(params.hotelId), ...recentLogs],
+      incomingLogs: [candidate],
+      caller: params.caller,
+      isSuperAdminCaller: params.caller.role === "SuperAdmin",
     });
+    const persistedEntry = newlyAdded[0] || recentLogs[0] || candidate;
+    if (newlyAdded.length > 0) {
+      try {
+        await appendAuditLogDocs(db, newlyAdded);
+      } catch (err: any) {
+        console.warn("[AuditLogs] append failed; parked in state for retry:", err?.message || err);
+        requeueAuditLogsIntoState(newlyAdded);
+      }
+    }
+    return persistedEntry;
   }
 
   // Public read-only endpoint to poll hotel approval & subscription status on the Pending Approval / Expired screen
@@ -2509,6 +2589,23 @@ async function startServer() {
 
         if (responseData.systemWebsite && typeof responseData.systemWebsite === "object") {
           responseData.systemWebsite = sanitizeSystemWebsiteForResponse(responseData.systemWebsite);
+        }
+        // Audit logs now live in the audit_logs collection; include the latest 250 for screens that read them
+        // from state (anything still parked in state is merged in so nothing disappears).
+        try {
+          const logsHotelId = isSuperCaller
+            ? requestedHotelId || undefined
+            : caller.hotelId && caller.hotelId !== "SUPERADMIN"
+            ? caller.hotelId
+            : requestedHotelId || rawData.hotels?.[0]?.id || "hotel-1";
+          const { logs: recentAuditLogs } = await queryAuditLogs(db, { hotelId: logsHotelId, limit: 250 });
+          const seenAuditIds = new Set(recentAuditLogs.map((l: any) => String(l.id)));
+          const stateOnly = (Array.isArray(responseData.auditLogs) ? responseData.auditLogs : []).filter(
+            (l: any) => l && !seenAuditIds.has(String(l.id))
+          );
+          responseData.auditLogs = sortAuditLogsNewestFirst([...stateOnly, ...recentAuditLogs]);
+        } catch (auditErr: any) {
+          console.warn("[AuditLogs] state read fallback:", auditErr?.message || auditErr);
         }
         if (Array.isArray(responseData.auditLogs) && responseData.auditLogs.length > 250) {
           responseData.auditLogs = responseData.auditLogs.slice(0, 250);
@@ -5347,81 +5444,42 @@ async function startServer() {
 
     try {
       const db = await getMongoDatabase();
-      const doc = await db
-        .collection("pms_app_state")
-        .findOne({ _id: "FULL_PMS_BACKUP" as any });
-      const stateLogs: any[] =
-        doc && doc.data && Array.isArray(doc.data.auditLogs) ? doc.data.auditLogs : [];
-
-      let filtered = effectiveHotelId
-        ? stateLogs.filter((l) => l && (l.hotelId || "hotel-1") === effectiveHotelId)
-        : stateLogs.filter((l) => l && l.id);
-
-      const search = String(req.query.search || "")
-        .trim()
-        .toLowerCase();
-      if (search) {
-        filtered = filtered.filter((l) => {
-          const action = String(l.action || "").toLowerCase();
-          const details = String(l.details || "").toLowerCase();
-          const performedBy = String(l.performedBy || "").toLowerCase();
-          const id = String(l.id || "").toLowerCase();
-          const dt = String(l.dateTime || "").toLowerCase();
-          return (
-            action.includes(search) ||
-            details.includes(search) ||
-            performedBy.includes(search) ||
-            id.includes(search) ||
-            dt.includes(search)
-          );
-        });
-      }
-
-      const actionFilter = String(req.query.action || "")
-        .trim()
-        .toLowerCase();
-      if (actionFilter && actionFilter !== "all") {
-        filtered = filtered.filter((l) =>
-          String(l.action || "")
-            .toLowerCase()
-            .includes(actionFilter)
-        );
-      }
-
-      const performerFilter = String(req.query.performedBy || "")
-        .trim()
-        .toLowerCase();
-      if (performerFilter && performerFilter !== "all") {
-        filtered = filtered.filter(
-          (l) =>
-            String(l.performedBy || "")
-              .toLowerCase()
-              .includes(performerFilter) ||
-            String(l.actorRole || "")
-              .toLowerCase()
-              .includes(performerFilter) ||
-            String(l.actorUsername || "")
-              .toLowerCase()
-              .includes(performerFilter)
-        );
-      }
-
-      const sorted = sortAuditLogsNewestFirst(filtered);
-      const total = sorted.length;
-      const page = Math.max(1, parseInt(String(req.query.page || "1"), 10) || 1);
       const limit = Math.max(1, Math.min(500, parseInt(String(req.query.limit || "100"), 10) || 100));
-      const totalPages = Math.max(1, Math.ceil(total / limit));
-      const startIdx = (page - 1) * limit;
-      const paginated = sorted.slice(startIdx, startIdx + limit);
+      const page = Math.max(1, parseInt(String(req.query.page || "1"), 10) || 1);
+      const skipParam = req.query.skip !== undefined ? parseInt(String(req.query.skip), 10) : NaN;
+      const skip = Number.isFinite(skipParam) && skipParam >= 0 ? skipParam : (page - 1) * limit;
+      const query = {
+        hotelId: effectiveHotelId || undefined,
+        limit,
+        skip,
+        before: req.query.before ? String(req.query.before) : undefined,
+        from: req.query.from ? String(req.query.from) : undefined,
+        to: req.query.to ? String(req.query.to) : undefined,
+        search: String(req.query.search || ""),
+        action: String(req.query.action || ""),
+        performedBy: String(req.query.performedBy || ""),
+      };
+      const { logs, total } = await queryAuditLogs(db, query);
+
+      // Entries still waiting to be written to the collection (rare retry case) are shown on the first page
+      let merged = logs;
+      let pendingCount = 0;
+      if (skip === 0 && !query.before) {
+        const seen = new Set(logs.map((l: any) => String(l.id)));
+        const pending = pendingStateAuditLogs(effectiveHotelId || undefined).filter((l) => !seen.has(String(l.id)));
+        pendingCount = pending.length;
+        if (pendingCount > 0) merged = sortAuditLogsNewestFirst([...pending, ...logs]).slice(0, limit);
+      }
 
       return res.status(200).json({
         success: true,
         hotelId: effectiveHotelId || "ALL",
-        total,
+        total: total + pendingCount,
         page,
+        skip,
         limit,
-        totalPages,
-        logs: paginated,
+        totalPages: Math.max(1, Math.ceil((total + pendingCount) / limit)),
+        logs: merged,
       });
     } catch (err: any) {
       return res.status(500).json({
@@ -5474,24 +5532,22 @@ async function startServer() {
         : caller.hotelId || requestedHotelId || "hotel-1";
 
     try {
-      const result = await withStateWriteLock(async () => {
-        const db = await getMongoDatabase();
-        const doc = await db
-          .collection("pms_app_state")
-          .findOne({ _id: "FULL_PMS_BACKUP" as any });
-        const currentState = doc && doc.data ? doc.data : {};
-        const existingLogs: any[] = Array.isArray(currentState.auditLogs)
-          ? currentState.auditLogs
-          : [];
-
-        if (id && existingLogs.some((l) => l && String(l.id) === String(id).trim())) {
-          return {
-            status: 403,
-            body: {
-              success: false,
-              error: `Forbidden: Audit log "${id}" already exists. Audit logs are strictly append-only and immutable.`,
-            },
-          };
+      const db = await getMongoDatabase();
+      const result = await (async () => {
+        if (id) {
+          const cleanId = String(id).trim();
+          const exists =
+            pendingStateAuditLogs().some((l) => String(l.id) === cleanId) ||
+            Boolean(await db.collection("audit_logs").findOne({ _id: cleanId as any }, { projection: { _id: 1 } }));
+          if (exists) {
+            return {
+              status: 403,
+              body: {
+                success: false,
+                error: `Forbidden: Audit log "${id}" already exists. Audit logs are strictly append-only and immutable.`,
+              },
+            };
+          }
         }
 
         const candidate = {
@@ -5506,7 +5562,19 @@ async function startServer() {
           dateTime: new Date().toISOString(),
         };
 
-        const { mergedLogs, newlyAdded } = mergeAuditLogsAppendOnly({
+        let existingLogs: any[] = pendingStateAuditLogs(effectiveHotelId);
+        try {
+          existingLogs = [
+            ...existingLogs,
+            ...(await findRecentAuditLogsForDedupe(db, {
+              hotelId: effectiveHotelId,
+              requestIds: requestId ? [String(requestId).trim()] : [],
+              sinceIso: new Date(Date.now() - 10_000).toISOString(),
+            })),
+          ];
+        } catch {}
+
+        const { newlyAdded } = mergeAuditLogsAppendOnly({
           existingLogs,
           incomingLogs: [candidate],
           caller,
@@ -5525,18 +5593,12 @@ async function startServer() {
           candidate;
 
         if (newlyAdded.length > 0) {
-          currentState.auditLogs = mergedLogs;
-          const nowIso = new Date().toISOString();
-          await db.collection("pms_app_state").replaceOne(
-            { _id: "FULL_PMS_BACKUP" as any },
-            {
-              _id: "FULL_PMS_BACKUP" as any,
-              data: currentState,
-              updatedAt: nowIso,
-            },
-            { upsert: true }
-          );
-          syncAuditLogsAppendOnly(db, newlyAdded).catch(() => {});
+          try {
+            await appendAuditLogDocs(db, newlyAdded);
+          } catch (appendErr: any) {
+            console.warn("[AuditLogs] append failed; parked in state for retry:", appendErr?.message || appendErr);
+            requeueAuditLogsIntoState(newlyAdded);
+          }
         }
 
         return {
@@ -5547,7 +5609,7 @@ async function startServer() {
             auditLog: persistedEntry,
           },
         };
-      });
+      })();
 
       return res.status(result.status).json(result.body);
     } catch (err: any) {
@@ -15401,7 +15463,8 @@ An error occurred while connecting to the Gemini engines: *"${err.message}"*.
   getMongoDatabase()
     .then((db) => db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any }))
     .then(() => console.log("Pre-warmed in-memory PMS state cache from MongoDB Atlas."))
-    .catch((err) => console.warn("Initial pre-warm warning:", err?.message || err));
+    .then(() => migrateAuditLogsOutOfState())
+    .catch((err) => console.warn("Initial pre-warm / migration warning:", err?.message || err));
 
   // Automated Daily Trial Expiry Warning (#4) & Subscription Expired (#5) Email Checker (Strictly Read-Only, Production Only)
   const runScheduledSubscriptionEmailAlerts = async () => {

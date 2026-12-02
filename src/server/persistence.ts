@@ -291,6 +291,21 @@ function isUnchangedArrayCopy(a: unknown, b: unknown): boolean {
  * and used to fall back to uploading whole arrays (MBs). server.ts registers a waiter that resolves once that
  * background flush is idle, so we can retry the tiny delta instead. Resolves `true` if the flush is idle.
  */
+/**
+ * Audit logs are stored in the `audit_logs` collection, not in FULL_PMS_BACKUP. Mutations keep prepending entries
+ * to `stateData.auditLogs` (so API responses still return them); on commit we hand those entries to this sink and
+ * persist an empty array instead. If the append fails, `requeue` puts them back into RAM state so the background
+ * flush retries them — history is never dropped. With no sink registered (unit tests), logs stay in state.
+ */
+export interface AuditLogSink {
+  append: (entries: Record<string, any>[]) => Promise<unknown>;
+  requeue: (entries: Record<string, any>[]) => void;
+}
+let auditLogSink: AuditLogSink | null = null;
+export function registerAuditLogSink(sink: AuditLogSink | null): void {
+  auditLogSink = sink;
+}
+
 let pendingStateFlushWaiter: (() => Promise<boolean>) | null = null;
 export function registerPendingStateFlushWaiter(fn: (() => Promise<boolean>) | null): void {
   pendingStateFlushWaiter = fn;
@@ -524,13 +539,33 @@ export async function commitAuthoritativeStateMutation<TResult>(
 
     nextStateData._stateRevision = nextRevision;
 
+    // Move audit entries out of the state document into the audit_logs collection (see AuditLogSink)
+    const effectiveChangedKeys = new Set<string>(opts.changedKeys || []);
+    const sink = auditLogSink;
+    let auditEntriesToAppend: Record<string, any>[] = [];
+    if (sink && Array.isArray(nextStateData.auditLogs) && nextStateData.auditLogs.length > 0) {
+      auditEntriesToAppend = nextStateData.auditLogs.filter((e: any) => e && e.id);
+      nextStateData.auditLogs = [];
+      effectiveChangedKeys.add('auditLogs');
+    }
+    let auditAppendFailed = false;
+    const appendAudit = async () => {
+      if (!sink || auditEntriesToAppend.length === 0) return;
+      try {
+        await sink.append(auditEntriesToAppend);
+      } catch (err: any) {
+        auditAppendFailed = true;
+        console.warn('[AuditLogs] append failed; re-queued for background flush:', err?.message || err);
+      }
+    };
+
     const persistWrites = async () => {
       const target = !opts.isSandbox && rawDb ? rawDb : opts.db;
       const col = target.collection('pms_app_state');
       const targeted = buildTargetedBackupUpdate({
         baseData,
         nextStateData,
-        changedKeys: opts.changedKeys || new Set<string>(),
+        changedKeys: effectiveChangedKeys,
         currentRevision,
         nextRevision,
         nowIso,
@@ -639,7 +674,8 @@ export async function commitAuthoritativeStateMutation<TResult>(
 
       await Promise.all([
         writeBackupDoc(),
-        opts.syncDomains(nextStateData, opts.changedKeys, baseData),
+        opts.syncDomains(nextStateData, effectiveChangedKeys, baseData),
+        appendAudit(),
       ]);
     };
 
@@ -647,6 +683,7 @@ export async function commitAuthoritativeStateMutation<TResult>(
 
     // Commit to RAM cache strictly after durable DB persistence succeeds
     opts.syncMemState(nextStateData, nowIso);
+    if (auditAppendFailed && sink) sink.requeue(auditEntriesToAppend);
 
     return {
       result: mutationOut.result,

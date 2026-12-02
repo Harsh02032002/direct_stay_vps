@@ -10,7 +10,24 @@
 type AnyRec = Record<string, any>;
 
 /** Non-array keys that are global (not tenant-scoped); a change to any of them affects every hotel. */
-const GLOBAL_OBJECT_KEYS_IGNORED = new Set<string>(['_stateRevision', '_pendingPatchRev']);
+const GLOBAL_OBJECT_KEYS_IGNORED = new Set<string>(['_stateRevision', '_pendingPatchRev', 'auditLogs']);
+
+/** Keys whose change alone never needs a browser refetch (audit logs are read via /api/audit-logs). */
+const NON_RELEVANT_KEYS = new Set<string>(['_pendingPatchRev', 'auditLogs']);
+
+/**
+ * False only when nothing but non-relevant keys changed (e.g. audit logs moved out to their collection).
+ * A `_stateRevision` bump counts as relevant: it marks a real write even if arrays were mutated in place.
+ */
+export function hasRelevantChange(prev: AnyRec | null | undefined, next: AnyRec | null | undefined): boolean {
+  if (!prev || !next) return true;
+  const keys = new Set<string>([...Object.keys(prev), ...Object.keys(next)]);
+  for (const key of keys) {
+    if (NON_RELEVANT_KEYS.has(key)) continue;
+    if (prev[key] !== next[key]) return true;
+  }
+  return false;
+}
 
 /**
  * Returns the hotel ids whose records differ between two state snapshots, or `null` when the change cannot be
@@ -85,6 +102,7 @@ export function startStateChangeWatcher(params: {
       lastSnapshot = current;
       if (!previous) return; // first load after boot: nothing for open clients to catch up on
       if (previous.data === current.data) return;
+      if (!hasRelevantChange(previous.data, current.data)) return; // e.g. audit logs moved to their collection
       const detected = detectChangedHotelIds(previous.data, current.data);
       // A new snapshot with no attributable record change usually means an array was mutated in place
       // (shared reference), so the diff cannot see it: notify everyone rather than miss an update.
