@@ -997,14 +997,16 @@ export default function GuestUserListView({
               </thead>
               <tbody className="divide-y divide-luxury-brown-100 text-xs">
                 {filteredGuests.map((guest) => {
-                  const initials = guest.name
-                    .split(' ')
+                  const initials = String(guest.name || 'Guest')
+                    .trim()
+                    .split(/\s+/)
+                    .filter(Boolean)
                     .map(n => n[0])
                     .slice(0, 2)
                     .join('')
                     .toUpperCase() || 'G';
 
-                  const cleanPhone = guest.mobile.replace(/\D/g, '').slice(-10);
+                  const cleanPhone = String(guest.mobile || '').replace(/\D/g, '').slice(-10);
 
                   return (
                     <tr key={guest.id} className="hover:bg-luxury-beige-50/50 transition-colors group">

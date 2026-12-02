@@ -847,7 +847,7 @@ export const OtaManagerModule: React.FC<OtaManagerModuleProps> = ({
           />
 
           {/* Quick Metrics Bar */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div className="ds-mobile-kpi-row grid grid-cols-2 md:grid-cols-4 gap-4">
             <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs">
               <span className="text-[10px] font-bold uppercase text-slate-400">Connected Channels</span>
               <div className="text-xl font-black text-slate-900 mt-0.5">

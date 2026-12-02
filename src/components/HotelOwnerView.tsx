@@ -549,7 +549,7 @@ export default function HotelOwnerView({
       {activeSubTab === 'dashboard' && (
         <div className="space-y-6">
           {/* 8-Card Executive KPI Grid */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4">
+          <div className="ds-mobile-kpi-row grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4">
             {/* KPI 1: Gross Property Revenue */}
             <div
               onClick={() => onSelectSubTab('financials')}

@@ -716,7 +716,7 @@ export default function StaffManagementView({
       {/* --- RENDER TAB 1: PERSONNEL SETUP --- */}
       {(internalSubTab === 'directory' || internalSubTab === 'staff') && (
         <div className="space-y-6">
-          <div className="flex justify-between items-center bg-white border rounded-xl p-4 shadow-3xs">
+          <div className="flex flex-wrap justify-between items-center gap-2.5 bg-white border rounded-xl p-4 shadow-3xs">
             <div className="flex items-center gap-2">
               <span className="text-xs font-bold font-mono text-luxury-brown-500 uppercase">Filter Department:</span>
               <select 

@@ -347,6 +347,16 @@ export function openStandalonePosInNewTab(subTab = 'terminal', hotelId?: string)
     }
     void prefetchPosHandoffCode(hotelId);
     const url = buildStandalonePosUrl(subTab, hotelId, handoffCode || undefined);
+    // On mobile screens, standalone PWA, or Android WebView/APK, open POS cleanly in-app
+    // so popup blockers never interfere and "Back to PMS" returns smoothly.
+    const isMobileOrAppShell =
+      window.innerWidth < 768 ||
+      (typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches) ||
+      /\bwv\b|Android.*Version\//i.test(navigator.userAgent || '');
+    if (isMobileOrAppShell) {
+      window.location.assign(url);
+      return;
+    }
     const opened = window.open(url, '_blank');
     if (!opened) {
       // Fallback if browser popup blocker intercepts synthetic click
