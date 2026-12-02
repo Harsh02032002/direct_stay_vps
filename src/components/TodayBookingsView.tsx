@@ -1190,13 +1190,10 @@ export default function TodayBookingsView({
           },
           { idempotencyKey: generateIdempotencyKey(`today-co-${workingCheckIn.id}`) }
         );
-        if (authRes?.rooms && onUpdateRooms) onUpdateRooms(authRes.rooms);
-        if (authRes?.bookings && onUpdateBookings) onUpdateBookings(authRes.bookings);
-        if (authRes?.checkins && onUpdateCheckins) onUpdateCheckins(authRes.checkins);
-        if (authRes?.invoices && onUpdateInvoices) onUpdateInvoices(authRes.invoices);
         publishAuthoritativeStatePatch({
           hotelId: workingCheckIn.hotelId || checkoutBooking.hotelId || hotelSettings?.id,
           stateRevision: authRes.stateRevision,
+          mergeMode: authRes.mergeMode || 'upsert',
           rooms: authRes.rooms,
           bookings: authRes.bookings,
           checkins: authRes.checkins,

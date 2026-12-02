@@ -736,6 +736,7 @@ export default function EditInvoiceModal({
         publishAuthoritativeStatePatch({
           hotelId: targetHotelId,
           stateRevision: authRes.stateRevision,
+          mergeMode: authRes.mergeMode,
           invoices: authRes.invoices,
           bookings: authRes.bookings,
           checkins: authRes.checkins,

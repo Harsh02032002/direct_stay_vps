@@ -83,7 +83,13 @@ import {
   findMatchingSeoRedirect,
 } from './utils/seoManager';
 import { Sparkles, Calendar, Shield, RefreshCw, Cloud, Database, CheckCircle2, ChevronRight, AlertTriangle, ArrowLeft, Home, Bell, CheckCheck, Clock, ExternalLink, XCircle, Info, X } from 'lucide-react';
-import { subscribeAuthoritativeStatePatch, hasAuthSessionToken } from './utils/billingApi';
+import {
+  subscribeAuthoritativeStatePatch,
+  hasAuthSessionToken,
+  getAuthoritativePatchSeq,
+  getClientKnownStateRevision,
+  setClientKnownStateRevision,
+} from './utils/billingApi';
 
 
 type SuperAdminSubTabType = 'dashboard' | 'hotels' | 'packages' | 'users' | 'leads' | 'website' | 'blogs' | 'pages';
@@ -297,7 +303,13 @@ function clearFastSessionSnapshots(): void {
 }
 
 export default function App() {
-  const [bootSnap] = useState<Record<string, any> | null>(() => readFastSessionSnapshot());
+  const [bootSnap] = useState<Record<string, any> | null>(() => {
+    const snap = readFastSessionSnapshot();
+    if (snap && snap._stateRevision !== undefined) {
+      setClientKnownStateRevision(Number(snap._stateRevision));
+    }
+    return snap;
+  });
   // SaaS Multi-Hotel States
   const [hotels, setHotels] = useState<Hotel[]>(() => (Array.isArray(bootSnap?.hotels) ? bootSnap.hotels : []));
   const [packages, setPackages] = useState<SaaSPackage[]>(() => (Array.isArray(bootSnap?.packages) ? bootSnap.packages : []));
@@ -856,6 +868,9 @@ export default function App() {
       !isClear &&
       (Array.isArray(data.hotels) || data.systemWebsite || Array.isArray(data.bookings) || Array.isArray(data.rooms))
     ) {
+      if (data._stateRevision !== undefined) {
+        setClientKnownStateRevision(Number(data._stateRevision));
+      }
       markDbHydrated(true);
       writeFastSessionSnapshot(data);
       setIsInitialHydrating(false);
@@ -1383,10 +1398,17 @@ export default function App() {
       if (hasPendingSync()) return;
       if (isBackendServerActive() && hasStoredValidAuth() && hasAuthSessionToken()) {
         lastCrossTabSyncAt = now;
+        const patchSeqAtStart = getAuthoritativePatchSeq();
         fetchAllFromSupabase()
           .then(cloudData => {
             if (!hasStoredValidAuth() || hasPendingSync()) return;
+            // Reject stale snapshot if an authoritative Check-In / Payment / Checkout committed while this GET was in flight
+            if (getAuthoritativePatchSeq() !== patchSeqAtStart) return;
             if (cloudData && Object.keys(cloudData).length > 0) {
+              const incomingRev = Number(cloudData._stateRevision);
+              if (Number.isFinite(incomingRev) && incomingRev > 0 && incomingRev < getClientKnownStateRevision()) {
+                return;
+              }
               savePmsData(cloudData, true);
               applyAllPmsData(cloudData, false, true);
             }
@@ -1406,7 +1428,7 @@ export default function App() {
     };
   }, []);
 
-  // Merge authoritative backend billing patches into App root state without triggering redundant /api/db/sync
+  // Merge authoritative backend billing patches into App root state + memory cache + fast snapshot synchronously
   useEffect(() => {
     const mergeHotelScoped = <T extends { hotelId?: string; id?: string }>(
       prev: T[],
@@ -1416,15 +1438,30 @@ export default function App() {
     ): T[] | null => {
       if (!Array.isArray(incoming)) return null;
       if (mergeMode === 'upsert') {
-        const map = new Map(prev.map(item => [String(item?.id || ''), item]));
+        const incomingById = new Map<string, T>();
         for (const item of incoming) {
           const id = String(item?.id || '');
           if (!id) continue;
-          const stamped = { ...item, hotelId: item?.hotelId || hotelId };
-          const old = map.get(id);
-          map.set(id, old ? { ...old, ...stamped } : stamped);
+          incomingById.set(id, { ...item, hotelId: item?.hotelId || hotelId });
         }
-        return Array.from(map.values()).filter(item => String(item?.id || ''));
+        const seen = new Set<string>();
+        const updatedExisting = prev
+          .filter(item => String(item?.id || ''))
+          .map(item => {
+            const id = String(item?.id || '');
+            const patchItem = incomingById.get(id);
+            if (!patchItem) return item;
+            seen.add(id);
+            return { ...item, ...patchItem };
+          });
+        const inserted: T[] = [];
+        for (const item of incoming) {
+          const id = String(item?.id || '');
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          inserted.push({ ...item, hotelId: item?.hotelId || hotelId });
+        }
+        return [...inserted, ...updatedExisting];
       }
       const others = prev.filter(item => (item?.hotelId || 'hotel-1') !== hotelId);
       const stamped = incoming.map(item => ({ ...item, hotelId: item?.hotelId || hotelId }));
@@ -1433,19 +1470,24 @@ export default function App() {
 
     return subscribeAuthoritativeStatePatch(patch => {
       const targetHotelId = patch.hotelId || selectedHotelId || 'hotel-1';
+      const currentCache = getPmsData() as Record<string, any>;
       const cachePatch: Record<string, any> = {};
-      const applyCollection = <T extends { hotelId?: string }>(
+      if (patch.stateRevision !== undefined && Number.isFinite(Number(patch.stateRevision))) {
+        cachePatch._stateRevision = Number(patch.stateRevision);
+      }
+
+      const applyCollection = <T extends { hotelId?: string; id?: string }>(
         incoming: T[] | undefined,
         setter: React.Dispatch<React.SetStateAction<T[]>>,
         cacheKey: string
       ) => {
         if (!Array.isArray(incoming)) return;
-        setter(prev => {
-          const merged = mergeHotelScoped(prev, incoming, targetHotelId, patch.mergeMode);
-          if (!merged) return prev;
-          cachePatch[cacheKey] = merged;
-          return merged;
-        });
+        const baseCacheArr: T[] = Array.isArray(currentCache?.[cacheKey]) ? currentCache[cacheKey] : [];
+        const mergedForCache = mergeHotelScoped(baseCacheArr, incoming, targetHotelId, patch.mergeMode);
+        if (mergedForCache) {
+          cachePatch[cacheKey] = mergedForCache;
+        }
+        setter(prev => mergeHotelScoped(prev, incoming, targetHotelId, patch.mergeMode) ?? prev);
       };
 
       applyCollection(patch.bookings, setRawBookings, 'bookings');
@@ -1463,11 +1505,11 @@ export default function App() {
       applyCollection(patch.inventoryProducts, setRawInventoryProducts, 'inventoryProducts');
       applyCollection(patch.inventoryStockMovements, setRawInventoryStockMovements, 'inventoryStockMovements');
 
-      queueMicrotask(() => {
-        if (Object.keys(cachePatch).length > 0) {
-          savePmsData(cachePatch, true);
-        }
-      });
+      // Persist synchronously to both pmsMemoryCache and pms_fast_snapshot so reloads never revert to stale state
+      if (Object.keys(cachePatch).length > 0) {
+        savePmsData(cachePatch, true);
+        writeFastSessionSnapshot({ ...currentCache, ...cachePatch });
+      }
     });
   }, [selectedHotelId]);
 

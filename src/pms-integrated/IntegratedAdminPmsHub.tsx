@@ -1654,16 +1654,29 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
     // - Duplicate EC-POS-x / EC-WB-x / EC-LND-x collapse automatically
     // - Counter-paid Dine-In / Takeaway POS orders are excluded from room folios
     // - Paise r2 rounding & accurate bill.paymentStatus
+    const appBookingsById = new Map<string, Booking>();
+    for (const ab of appBookings) {
+      if (ab?.id) appBookingsById.set(ab.id, ab);
+    }
+    const appCheckinsById = new Map<string, GuestCheckIn>();
+    const appCheckinsByBookingId = new Map<string, GuestCheckIn>();
+    for (const c of appCheckins) {
+      if (!c) continue;
+      if (c.id) appCheckinsById.set(c.id, c);
+      if ((c as any).bookingId) appCheckinsByBookingId.set(String((c as any).bookingId), c);
+    }
+
     const mappedBookings = rawBookings.map((b) => {
-      const rawAppBkg = appBookings.find((ab) => ab.id === b.id);
-      const linkedCheckin = appCheckins.find(
-        (c) =>
-          c.id === b.id ||
-          (c as any).bookingId === b.id ||
-          (c.roomNumber === b.roomNumbers[0] &&
+      const rawAppBkg = appBookingsById.get(b.id);
+      const linkedCheckin =
+        appCheckinsById.get(b.id) ||
+        appCheckinsByBookingId.get(b.id) ||
+        appCheckins.find(
+          (c) =>
+            c.roomNumber === b.roomNumbers[0] &&
             c.checkInDate === b.checkInDate &&
-            c.guestName === b.customerName)
-      );
+            c.guestName === b.customerName
+        );
 
       const settledFoodForMapped = getSettledFoodInvoiceSummaryForStay(appInvoices, [
         b.id,
@@ -2967,6 +2980,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         publishAuthoritativeStatePatch({
           hotelId: selectedHotelId,
           stateRevision: authRes.stateRevision,
+          mergeMode: authRes.mergeMode,
           invoices: authRes.invoices,
           bookings: authRes.bookings,
           checkins: authRes.checkins,
@@ -3805,6 +3819,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         publishAuthoritativeStatePatch({
           hotelId: selectedHotelId,
           stateRevision: authRes.stateRevision,
+          mergeMode: authRes.mergeMode,
           bookings: authRes.bookings,
           checkins: authRes.checkins,
           invoices: authRes.invoices,
@@ -4619,7 +4634,6 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           },
           {
             idempotencyKey: generateIdempotencyKey(`hub-pay-${bookingId}-${baseTs}`),
-            expectedRevision: getClientKnownStateRevision(),
           }
         );
 
@@ -4672,6 +4686,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         publishAuthoritativeStatePatch({
           hotelId: selectedHotelId,
           stateRevision: authRes.stateRevision,
+          mergeMode: authRes.mergeMode || 'upsert',
           bookings: authRes.bookings,
           checkins: authRes.checkins,
           invoices: authRes.invoices,
@@ -4680,6 +4695,10 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         });
 
         setPaymentBooking(null);
+        showToast(
+          `Payment of ₹${totalCollectedNow.toLocaleString('en-IN')} recorded for ${targetBkg?.customerName || bookingId}.`,
+          'success'
+        );
         if (completeCheckout) {
           setSelectedBookingForDrawer(null);
           setActiveTab('invoice');
@@ -5056,6 +5075,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
             publishAuthoritativeStatePatch({
               hotelId: selectedHotelId,
               stateRevision: authRes.stateRevision,
+              mergeMode: authRes.mergeMode,
               posOrders: authRes.posOrders,
               auditLogs: authRes.auditLogs,
             });
@@ -5435,6 +5455,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           publishAuthoritativeStatePatch({
             hotelId: selectedHotelId,
             stateRevision: authRes.stateRevision,
+            mergeMode: authRes.mergeMode,
             posOrders: authRes.posOrders,
             bookings: authRes.bookings,
             checkins: authRes.checkins,

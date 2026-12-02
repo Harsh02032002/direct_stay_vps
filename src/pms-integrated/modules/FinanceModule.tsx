@@ -79,6 +79,7 @@ import {
   generateIdempotencyKey,
   hasAuthSessionToken,
   publishAuthoritativeStatePatch,
+  subscribeAuthoritativeStatePatch,
 } from '../../utils/billingApi';
 import { openPrintWindow } from '../../utils/printDocument';
 
@@ -326,6 +327,13 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
       cancelled = true;
     };
   }, [hotelId, fromDate, toDate, authReload]);
+
+  // Automatically reload authoritative Finance Hub totals whenever a Check-In, Payment, Refund, Checkout, or Daily Closing commits
+  useEffect(() => {
+    return subscribeAuthoritativeStatePatch(() => {
+      setAuthReload((c) => c + 1);
+    });
+  }, []);
 
   // Local synced state
   const [localExpenses, setLocalExpenses] = useState<FinanceExpenseRecord[]>(expenses);

@@ -505,6 +505,7 @@ export default function EditCheckoutModal({
         publishAuthoritativeStatePatch({
           hotelId: targetHotelId,
           stateRevision: authRes.stateRevision,
+          mergeMode: authRes.mergeMode,
           invoices: authRes.invoices,
           checkins: authRes.checkins,
           bookings: authRes.bookings,

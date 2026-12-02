@@ -115,6 +115,8 @@ let atlasFlushRunning = false;
 
 const IS_LOCAL_READONLY_SANDBOX = process.env.PMS_LOCAL_READONLY_SANDBOX === "true";
 
+let activeStateWrites = 0;
+
 function scheduleAtlasStateFlush(rawCol: any) {
   if (IS_LOCAL_READONLY_SANDBOX) {
     // Strictly block all Atlas writes in isolated local test sandbox mode
@@ -129,15 +131,39 @@ function scheduleAtlasStateFlush(rawCol: any) {
       const snap = memStateDoc;
       if (!snap) break;
       try {
-        await rawCol.replaceOne(
-          { _id: "FULL_PMS_BACKUP" as any },
+        const snapRev = getStateRevision(snap.data);
+        const upd = await rawCol.updateOne(
           {
             _id: "FULL_PMS_BACKUP" as any,
-            data: snap.data,
-            updatedAt: snap.updatedAt,
+            $or: [
+              { "data._stateRevision": { $lte: snapRev } },
+              { "data._stateRevision": { $exists: false } },
+            ],
           },
-          { upsert: true }
+          {
+            $set: {
+              data: snap.data,
+              updatedAt: snap.updatedAt,
+            },
+          }
         );
+        if (!upd.matchedCount) {
+          const exists = await rawCol.findOne(
+            { _id: "FULL_PMS_BACKUP" as any },
+            { projection: { "data._stateRevision": 1 } }
+          );
+          if (!exists) {
+            await rawCol.replaceOne(
+              { _id: "FULL_PMS_BACKUP" as any },
+              {
+                _id: "FULL_PMS_BACKUP" as any,
+                data: snap.data,
+                updatedAt: snap.updatedAt,
+              },
+              { upsert: true }
+            );
+          }
+        }
       } catch (err: any) {
         console.warn("⚠️ Background Atlas pms_app_state flush warning:", err?.message || err);
       }
@@ -147,44 +173,62 @@ function scheduleAtlasStateFlush(rawCol: any) {
 }
 
 // Multi-process safety: if ANOTHER server process (e.g. a local dev server or a second VPS worker)
-// wrote a newer FULL_PMS_BACKUP to Atlas, reload it instead of serving / re-flushing our stale RAM copy.
-// Without this, a long-running process would overwrite newer data with its old cache on its next write.
+// wrote a newer FULL_PMS_BACKUP to Atlas, reload it in the background without blocking incoming reads.
 let memStateLastRemoteCheckMs = 0;
+let remoteFreshnessCheckRunning = false;
 async function refreshMemStateIfRemoteNewer(rawCol: any) {
   if (!memStateDoc || IS_LOCAL_READONLY_SANDBOX) return;
-  if (atlasFlushPending || atlasFlushRunning) return; // our own unflushed writes are newest — never replace them
+  if (atlasFlushPending || atlasFlushRunning || activeStateWrites > 0 || remoteFreshnessCheckRunning) return;
   const nowMs = Date.now();
-  if (nowMs - memStateLastRemoteCheckMs < 2000) return;
+  if (nowMs - memStateLastRemoteCheckMs < 15000) return;
   memStateLastRemoteCheckMs = nowMs;
+  remoteFreshnessCheckRunning = true;
   try {
     const head: any = await rawCol.findOne(
       { _id: "FULL_PMS_BACKUP" as any },
-      { projection: { updatedAt: 1 } }
+      { projection: { updatedAt: 1, "data._stateRevision": 1 } }
     );
+    if (atlasFlushPending || atlasFlushRunning || activeStateWrites > 0 || !memStateDoc) return;
     const remoteTs = String(head?.updatedAt || "");
-    if (!remoteTs || remoteTs <= String(memStateDoc.updatedAt || "")) return;
+    const remoteRev = getStateRevision(head?.data);
+    const localRev = getStateRevision(memStateDoc.data);
+    const isRemoteNewer =
+      remoteRev > localRev ||
+      (remoteRev === localRev && Boolean(remoteTs) && remoteTs > String(memStateDoc.updatedAt || ""));
+    if (!isRemoteNewer) return;
     const full: any = await rawCol.findOne({ _id: "FULL_PMS_BACKUP" as any });
     if (
       full?.data &&
       !atlasFlushPending &&
       !atlasFlushRunning &&
-      String(full.updatedAt || "") > String(memStateDoc.updatedAt || "")
+      activeStateWrites === 0 &&
+      memStateDoc
     ) {
-      memStateDoc = {
-        _id: "FULL_PMS_BACKUP",
-        data: full.data,
-        updatedAt: full.updatedAt,
-      };
-      console.log(`🔄 Reloaded newer pms_app_state from Atlas (remote updatedAt ${remoteTs}).`);
+      const fullRev = getStateRevision(full.data);
+      const curLocalRev = getStateRevision(memStateDoc.data);
+      if (
+        fullRev > curLocalRev ||
+        (fullRev === curLocalRev && String(full.updatedAt || "") > String(memStateDoc.updatedAt || ""))
+      ) {
+        memStateDoc = {
+          _id: "FULL_PMS_BACKUP",
+          data: full.data,
+          updatedAt: full.updatedAt,
+        };
+        console.log(`🔄 Reloaded newer pms_app_state from Atlas (remote rev ${fullRev}, updatedAt ${remoteTs}).`);
+      }
     }
   } catch (err: any) {
     console.warn("⚠️ Remote freshness check skipped:", err?.message || err);
+  } finally {
+    remoteFreshnessCheckRunning = false;
   }
 }
 
 async function ensureMemStateLoaded(rawCol: any) {
   if (memStateDoc) {
-    await refreshMemStateIfRemoteNewer(rawCol);
+    // Run remote multi-process freshness check asynchronously so GET/POST paths never stall on Atlas
+    void refreshMemStateIfRemoteNewer(rawCol);
     return {
       _id: "FULL_PMS_BACKUP",
       data: { ...memStateDoc.data },
@@ -535,7 +579,15 @@ function generateServerAuditId(prefix = "AUD"): string {
 // Async mutex to serialize state & audit log writes so rapid concurrent events never overwrite each other
 let stateWriteChain: Promise<any> = Promise.resolve();
 function withStateWriteLock<T>(fn: () => Promise<T>): Promise<T> {
-  const next = stateWriteChain.then(fn, fn);
+  activeStateWrites += 1;
+  const run = async () => {
+    try {
+      return await fn();
+    } finally {
+      activeStateWrites = Math.max(0, activeStateWrites - 1);
+    }
+  };
+  const next = stateWriteChain.then(run, run);
   stateWriteChain = next.catch(() => {});
   return next;
 }
@@ -645,6 +697,7 @@ async function syncAuditLogsAppendOnly(
 }
 
 function recordTouched(prev: any, next: any): boolean {
+  if (prev === next) return false;
   if (!prev) return true;
   return (
     prev.updatedAt !== next.updatedAt ||
@@ -966,9 +1019,13 @@ function sanitizeStaffForResponse(staffItem: any): any {
 
 let pendingDomainSyncKeys = new Set<string>();
 let pendingDomainSyncData: any = null;
+let pendingDomainSyncPrev: any = null;
 let domainSyncRunning = false;
 
-function scheduleDomainCollectionSync(db: Db, data: any, changedKeys?: Set<string>) {
+function scheduleDomainCollectionSync(db: Db, data: any, changedKeys?: Set<string>, previous?: any) {
+  if (!pendingDomainSyncPrev && previous) {
+    pendingDomainSyncPrev = previous;
+  }
   pendingDomainSyncData = data;
   if (changedKeys && changedKeys.size > 0) {
     for (const k of changedKeys) pendingDomainSyncKeys.add(k);
@@ -980,10 +1037,12 @@ function scheduleDomainCollectionSync(db: Db, data: any, changedKeys?: Set<strin
   setImmediate(async () => {
     while (pendingDomainSyncData && pendingDomainSyncKeys.size > 0) {
       const snapData = pendingDomainSyncData;
+      const snapPrev = pendingDomainSyncPrev;
       const snapKeys = new Set(pendingDomainSyncKeys);
       pendingDomainSyncKeys.clear();
+      pendingDomainSyncPrev = null;
       try {
-        await syncAllDomainCollections(db, snapData, snapKeys);
+        await syncAllDomainCollections(db, snapData, snapKeys, snapPrev || undefined);
       } catch (err: any) {
         console.warn("⚠️ Background domain collection sync warning:", err?.message || err);
       }
@@ -1079,8 +1138,13 @@ async function startServer() {
     next();
   });
 
-  // Standard Security & CORS Headers
+  // Standard Security, CORS & Request Correlation Headers
   app.use((req, res, next) => {
+    const incomingReqId = String(req.headers["x-request-id"] || "").trim();
+    const requestId =
+      incomingReqId || `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    (req as any).requestId = requestId;
+    res.setHeader("X-Request-Id", requestId);
     res.setHeader("Set-Cookie", "pms_backend_active=1; Path=/; SameSite=Lax");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "SAMEORIGIN");
@@ -1094,10 +1158,29 @@ async function startServer() {
     );
     res.setHeader(
       "Access-Control-Allow-Headers",
-      "Content-Type, Authorization, x-session-token, x-user-role, x-hotel-id, x-user-name, x-target-hotel-id, x-pms-role, x-pms-hotel-id, x-pms-user"
+      "Content-Type, Authorization, x-request-id, x-idempotency-key, x-session-token, x-user-role, x-hotel-id, x-user-name, x-target-hotel-id, x-pms-role, x-pms-hotel-id, x-pms-user"
     );
+    res.setHeader("Access-Control-Expose-Headers", "X-Request-Id");
     if (req.method === "OPTIONS") {
       return res.sendStatus(204);
+    }
+    const isTrackedHotPath =
+      req.method === "POST" &&
+      (req.path === "/api/auth/login" ||
+        req.path === "/api/billing/stays/checkin" ||
+        req.path === "/api/payments/record" ||
+        req.path === "/api/payments/refund" ||
+        req.path.startsWith("/api/billing/checkout/"));
+    if (isTrackedHotPath) {
+      const startedAt = Date.now();
+      res.on("finish", () => {
+        const ms = Date.now() - startedAt;
+        if (ms >= 800 || res.statusCode >= 400) {
+          console.log(
+            `[API_TRACE] reqId=${requestId} ${req.method} ${req.path} status=${res.statusCode} durationMs=${ms}`
+          );
+        }
+      });
     }
     next();
   });
@@ -2236,13 +2319,27 @@ async function startServer() {
           responseData.auditLogs = responseData.auditLogs.slice(0, 250);
         }
         const slimResponseData = offloadDataUrisToMediaUrls(responseData);
-        res.setHeader("Content-Type", "application/json; charset=utf-8");
-        res.setHeader("Cache-Control", "no-store");
-        return res.json({
+        const payloadJson = JSON.stringify({
           success: true,
           data: slimResponseData,
           updatedAt: doc.updatedAt,
         });
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store");
+        if (
+          payloadJson.length > 8192 &&
+          String(req.headers["accept-encoding"] || "").includes("gzip")
+        ) {
+          return zlib.gzip(Buffer.from(payloadJson, "utf8"), { level: 5 }, (gzErr, gzBuf) => {
+            if (gzErr || !gzBuf) {
+              return res.send(payloadJson);
+            }
+            res.setHeader("Content-Encoding", "gzip");
+            res.setHeader("Vary", "Accept-Encoding");
+            return res.send(gzBuf);
+          });
+        }
+        return res.send(payloadJson);
       }
 
       return res.json({
@@ -4903,8 +5000,8 @@ async function startServer() {
           updatedAt: updatedAtIso,
         };
 
-        // 2. Coalesce & sync modified domain collections in MongoDB Atlas asynchronously (<5ms HTTP response)
-        scheduleDomainCollectionSync(db, mergedStateData, changedKeys);
+        // 2. Coalesce & sync ONLY touched domain documents in MongoDB Atlas asynchronously (<5ms HTTP response)
+        scheduleDomainCollectionSync(db, mergedStateData, changedKeys, prevData);
 
         // 3. Broadcast any newly added notifications over SSE to authorized clients
         const newlySyncedNotifs = incomingNotifs.filter(
@@ -6788,7 +6885,11 @@ async function startServer() {
       expiresAt,
     };
     activeSessions.set(token, sessionObj);
-    await persistSessionToMongo(token, sessionObj);
+    // Persist session to MongoDB asynchronously so login never blocks on an Atlas RTT
+    // while activeSessions in RAM serves immediate post-login requests in <1ms.
+    void persistSessionToMongo(token, sessionObj).catch((err: any) => {
+      console.warn("⚠️ Background session persist warning:", err?.message || err);
+    });
 
     if (recordAuditLog !== false) {
       // Fire-and-forget: writing the audit log rewrites the whole state document, which is slow on
@@ -6813,45 +6914,8 @@ async function startServer() {
       }).catch(() => {});
     }
 
-    // The hotel logo (large base64) was skipped in the fast lookup above: fetch only the matched hotel's logo
-    if (matchedHotel && !matchedHotel.logoUrl) {
-      try {
-        const logoDb = await getMongoDatabase();
-        const logoDocs: any[] = await Promise.race([
-          logoDb
-            .collection("pms_app_state")
-            .aggregate([
-              { $match: { _id: "FULL_PMS_BACKUP" as any } },
-              {
-                $project: {
-                  _id: 0,
-                  logo: {
-                    $arrayElemAt: [
-                      {
-                        $map: {
-                          input: {
-                            $filter: {
-                              input: { $ifNull: ["$data.hotels", []] },
-                              as: "h",
-                              cond: { $eq: ["$$h.id", matchedHotel.id] },
-                            },
-                          },
-                          as: "m",
-                          in: "$$m.logoUrl",
-                        },
-                      },
-                      0,
-                    ],
-                  },
-                },
-              },
-            ])
-            .toArray(),
-          new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 6000)),
-        ]);
-        if (logoDocs[0]?.logo) matchedHotel = { ...matchedHotel, logoUrl: logoDocs[0].logo };
-      } catch {}
-    }
+    // Logo is already present on matchedHotel from memStateDoc (or loaded immediately by /api/db/state);
+    // never run a blocking 6-second Atlas $aggregate pipeline on the login critical path.
 
     return res.json({
       success: true,
@@ -15142,9 +15206,13 @@ An error occurred while connecting to the Gemini engines: *"${err.message}"*.
   setTimeout(() => void runScheduledDailySalesReports(), 20_000);
   setInterval(() => void runScheduledDailySalesReports(), 60 * 1000);
 
-  app.listen(PORT, "0.0.0.0", () => {
+  const httpServer = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
+  // Keep Node HTTP keepAliveTimeout strictly above Apache/Nginx reverse-proxy idle timeout (default Node 5s causes 502 races)
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 120_000;
 }
 
 startServer();

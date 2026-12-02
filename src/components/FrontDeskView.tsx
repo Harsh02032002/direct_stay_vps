@@ -1590,6 +1590,7 @@ export default function FrontDeskView({
         publishAuthoritativeStatePatch({
           hotelId: finalizedGuest.hotelId || hotelSettings?.id || selectedHotelId,
           stateRevision: authRes.stateRevision,
+          mergeMode: authRes.mergeMode,
           rooms: authRes.rooms,
           bookings: authRes.bookings,
           checkins: authRes.checkins,
@@ -2336,6 +2337,7 @@ export default function FrontDeskView({
         publishAuthoritativeStatePatch({
           hotelId: targetHotelId,
           stateRevision: authRes.stateRevision,
+          mergeMode: authRes.mergeMode,
           checkins: authRes.checkins,
           bookings: authRes.bookings,
           rooms: authRes.rooms,
@@ -3211,6 +3213,7 @@ export default function FrontDeskView({
           publishAuthoritativeStatePatch({
             hotelId: reviseHotelId,
             stateRevision: saved?.stateRevision,
+            mergeMode: saved?.mergeMode,
             invoices: saved?.invoices,
             checkins: saved?.checkins,
             bookings: saved?.bookings,

@@ -119,6 +119,29 @@ const n = (v: unknown, fallback = 0): number => {
   return Number.isFinite(x) ? x : fallback;
 };
 
+/** Returns only hotel-scoped records that were added or modified in this mutation (keeps HTTP responses ~3 KB vs 3 MB). */
+function diffChangedHotelItems(
+  prevList: AnyRec[],
+  nextList: AnyRec[],
+  hotelId: string
+): AnyRec[] {
+  const prevById = new Map<string, AnyRec>();
+  for (const item of prevList || []) {
+    if (item?.id && (item.hotelId || 'hotel-1') === hotelId) {
+      prevById.set(String(item.id), item);
+    }
+  }
+  const out: AnyRec[] = [];
+  for (const item of nextList || []) {
+    if (!item?.id || (item.hotelId || 'hotel-1') !== hotelId) continue;
+    const prev = prevById.get(String(item.id));
+    if (!prev || prev !== item) {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
 const normRoomList = (v: unknown): string[] =>
   Array.from(
     new Set(
@@ -1989,18 +2012,19 @@ export async function executeAuthoritativeCheckoutFinalize(
               status: 200,
               body: {
                 success: true,
+                mergeMode: 'upsert',
                 stateRevision: ctx.revision,
                 bill,
                 invoice: mainInvoice,
                 foodInvoice,
                 checkin: updatedCheckin,
                 booking: updatedBooking,
-                invoices: (stateData.invoices as AnyRec[]).filter((i) => i && (i.hotelId || 'hotel-1') === hotelId),
-                checkins: (stateData.checkins as AnyRec[]).filter((c) => c && (c.hotelId || 'hotel-1') === hotelId),
-                bookings: (stateData.bookings as AnyRec[]).filter((b) => b && (b.hotelId || 'hotel-1') === hotelId),
-                rooms: (stateData.rooms as AnyRec[]).filter((r) => r && (r.hotelId || 'hotel-1') === hotelId),
-                vouchers: (Array.isArray(stateData.vouchers) ? stateData.vouchers : []).filter((v: AnyRec) => v && (v.hotelId || 'hotel-1') === hotelId),
-                auditLogs: (stateData.auditLogs as AnyRec[]).filter((a) => a && (a.hotelId || 'hotel-1') === hotelId),
+                invoices: diffChangedHotelItems(invoicesList, stateData.invoices as AnyRec[], hotelId),
+                checkins: diffChangedHotelItems(checkinsList, stateData.checkins as AnyRec[], hotelId),
+                bookings: diffChangedHotelItems(bookingsList, stateData.bookings as AnyRec[], hotelId),
+                rooms: diffChangedHotelItems(roomsList, stateData.rooms as AnyRec[], hotelId),
+                vouchers: diffChangedHotelItems(vouchersList, (stateData.vouchers as AnyRec[]) || [], hotelId),
+                auditLogs: [auditEntry],
               },
             },
           };
@@ -2742,16 +2766,17 @@ export async function executeAuthoritativeCheckoutRevise(
               status: 200,
               body: {
                 success: true,
+                mergeMode: 'upsert',
                 stateRevision: ctx.revision,
                 bill: finalBill,
                 invoice: revisedInvoice,
                 supersededInvoiceNumbers: prevActivePrimaries.map((i) => i.invoiceNumber).filter(Boolean),
                 checkin: updatedCheckin,
                 booking: updatedBooking,
-                invoices: (stateData.invoices as AnyRec[]).filter((i) => i && (i.hotelId || 'hotel-1') === hotelId),
-                checkins: (stateData.checkins as AnyRec[]).filter((c) => c && (c.hotelId || 'hotel-1') === hotelId),
-                bookings: (stateData.bookings as AnyRec[]).filter((b) => b && (b.hotelId || 'hotel-1') === hotelId),
-                auditLogs: (stateData.auditLogs as AnyRec[]).filter((a) => a && (a.hotelId || 'hotel-1') === hotelId),
+                invoices: diffChangedHotelItems(invoicesList, stateData.invoices as AnyRec[], hotelId),
+                checkins: diffChangedHotelItems(checkinsList, stateData.checkins as AnyRec[], hotelId),
+                bookings: diffChangedHotelItems(bookingsList, stateData.bookings as AnyRec[], hotelId),
+                auditLogs: [auditEntry],
               },
             },
           };
@@ -3276,17 +3301,18 @@ export async function executeAuthoritativeInvoiceReissue(
                 status: 200,
                 body: {
                   success: true,
+                  mergeMode: 'upsert',
                   stateRevision: ctx.revision,
                   invoice: newInvoice,
                   created: [newInvoice],
                   supersededIds: Array.from(supersededSet),
                   supersededNumbers: oldNums,
                   summary: `Generated Invoice ${alloc.invoiceNumber}${oldNums ? ` (Superseded ${oldNums})` : ''}`,
-                  invoices: (stateData.invoices as AnyRec[]).filter((i) => i && (i.hotelId || 'hotel-1') === hotelId),
-                  bookings: (stateData.bookings as AnyRec[]).filter((b) => b && (b.hotelId || 'hotel-1') === hotelId),
-                  checkins: (stateData.checkins as AnyRec[]).filter((c) => c && (c.hotelId || 'hotel-1') === hotelId),
-                  vouchers: (Array.isArray(stateData.vouchers) ? stateData.vouchers : []).filter((v: AnyRec) => v && (v.hotelId || 'hotel-1') === hotelId),
-                  auditLogs: (stateData.auditLogs as AnyRec[]).filter((a) => a && (a.hotelId || 'hotel-1') === hotelId),
+                  invoices: diffChangedHotelItems(invoicesList, stateData.invoices as AnyRec[], hotelId),
+                  bookings: diffChangedHotelItems(bookingsList, stateData.bookings as AnyRec[], hotelId),
+                  checkins: diffChangedHotelItems(checkinsList, stateData.checkins as AnyRec[], hotelId),
+                  vouchers: diffChangedHotelItems(vouchersList, (stateData.vouchers as AnyRec[]) || [], hotelId),
+                  auditLogs: [auditEntry],
                 },
               },
             };
@@ -3767,14 +3793,15 @@ export async function executeAuthoritativeInvoiceReissue(
               status: 200,
               body: {
                 success: true,
+                mergeMode: 'upsert',
                 stateRevision: ctx.revision,
                 created,
                 supersededIds: Array.from(supersedeIds),
                 summary,
-                invoices: (stateData.invoices as AnyRec[]).filter((i) => i && (i.hotelId || 'hotel-1') === hotelId),
-                bookings: (stateData.bookings as AnyRec[]).filter((b) => b && (b.hotelId || 'hotel-1') === hotelId),
-                checkins: (stateData.checkins as AnyRec[]).filter((c) => c && (c.hotelId || 'hotel-1') === hotelId),
-                auditLogs: (stateData.auditLogs as AnyRec[]).filter((a) => a && (a.hotelId || 'hotel-1') === hotelId),
+                invoices: diffChangedHotelItems(invoicesList, stateData.invoices as AnyRec[], hotelId),
+                bookings: diffChangedHotelItems(bookingsList, stateData.bookings as AnyRec[], hotelId),
+                checkins: diffChangedHotelItems(checkinsList, stateData.checkins as AnyRec[], hotelId),
+                auditLogs: [auditEntry],
               },
             },
           };

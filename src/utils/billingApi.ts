@@ -28,6 +28,11 @@ export interface AuthoritativeStatePatchEvent {
 export const AUTHORITATIVE_STATE_PATCH_EVENT = 'pms-authoritative-state-patch';
 
 let clientKnownStateRevision = 0;
+let authoritativePatchSeq = 0;
+
+export function getAuthoritativePatchSeq(): number {
+  return authoritativePatchSeq;
+}
 
 export function getClientKnownStateRevision(): number {
   return clientKnownStateRevision;
@@ -88,6 +93,7 @@ export class AuthoritativeApiError extends Error {
 /** Dispatches server-persisted state into pmsMemoryCache (skipping /api/db/sync) & notifies App root. */
 export function publishAuthoritativeStatePatch(patch: AuthoritativeStatePatchEvent): void {
   if (!patch) return;
+  authoritativePatchSeq += 1;
   if (patch.stateRevision !== undefined) {
     setClientKnownStateRevision(patch.stateRevision);
   }
@@ -166,6 +172,9 @@ export async function callAuthoritativeBillingApi<T = any>(
   }
 
   if (!res.ok || data?.success === false) {
+    if (res.status === 409 && data?.latestRevision !== undefined && Number.isFinite(Number(data.latestRevision))) {
+      setClientKnownStateRevision(Number(data.latestRevision));
+    }
     throw new AuthoritativeApiError(
       data?.error || data?.blockedReason || `Request failed (${res.status})`,
       res.status,
@@ -196,6 +205,9 @@ export async function fetchAuthoritativeBillingApi<T = any>(endpoint: string): P
     data = null;
   }
   if (!res.ok || data?.success === false) {
+    if (res.status === 409 && data?.latestRevision !== undefined && Number.isFinite(Number(data.latestRevision))) {
+      setClientKnownStateRevision(Number(data.latestRevision));
+    }
     throw new AuthoritativeApiError(
       data?.error || data?.blockedReason || `Request failed (${res.status})`,
       res.status,

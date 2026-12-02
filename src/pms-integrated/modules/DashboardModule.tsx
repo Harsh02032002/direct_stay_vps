@@ -29,7 +29,11 @@ import {
 } from 'lucide-react';
 import { BookingRecord, HousekeepingTask, RoomAsset, RoomBlockRecord } from '../types';
 import { getTodayIst, formatDdmmyyyy } from '../../utils/reportingDates';
-import { fetchAuthoritativeBillingApi, hasAuthSessionToken } from '../../utils/billingApi';
+import {
+  fetchAuthoritativeBillingApi,
+  hasAuthSessionToken,
+  subscribeAuthoritativeStatePatch,
+} from '../../utils/billingApi';
 import { formatCurrency } from '../utils/formatters';
 import type { Booking, GuestCheckIn, Invoice, PosOrder, Room } from '../../types';
 import {
@@ -209,6 +213,13 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
   const [serverDay, setServerDay] = useState<any>(null);
   const [serverYesterday, setServerYesterday] = useState<any>(null);
   const [dashboardFinanceNote, setDashboardFinanceNote] = useState('');
+  const [dashReload, setDashReload] = useState(0);
+
+  useEffect(() => {
+    return subscribeAuthoritativeStatePatch(() => {
+      setDashReload((c) => c + 1);
+    });
+  }, []);
   const dashboardHotelId = String(
     (typeof window !== 'undefined' &&
     (window.sessionStorage.getItem('pms_role') || window.localStorage.getItem('pms_role')) !== 'SuperAdmin'
@@ -243,7 +254,7 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedDate, dashboardHotelId]);
+  }, [selectedDate, dashboardHotelId, dashReload]);
 
   const buildServerDelta = (todayVal: number, yesterdayVal: number): KpiDeltaSummary => {
     const t = Math.round(todayVal);

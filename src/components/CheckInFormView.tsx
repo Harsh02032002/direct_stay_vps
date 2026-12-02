@@ -3647,12 +3647,15 @@ export default function CheckInFormView({
 
   const handleSaveCheckIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isViewOnly) return;
+    if (isViewOnly || isSubmittingAction) return;
     // If new booking has a future arrival date, save as Confirmed Advance Booking (never occupy room early!)
     if (!editingCheckIn && isFutureAdvanceArrival && effectiveMode !== 'walkin') {
       await handleCreateReservationAction('Confirmed', 'Advance Booking Confirmed');
       return;
     }
+
+    setIsSubmittingAction(true);
+    try {
 
     if (!guestName.trim() || !mobile.trim()) {
       showToast('Missing primary guest attributes: Guest Name and Mobile are required.', 'warning');
@@ -5195,6 +5198,9 @@ export default function CheckInFormView({
     setWalkInBookingSource('Walk-in');
     setWalkInBookingStatus('Confirmed');
     setWalkInIdSeed(Number(String(Date.now()).slice(-6)));
+    } finally {
+      setIsSubmittingAction(false);
+    }
   };
 
   const handlePrintOfficialGrc = async (targetCheckIn?: GuestCheckIn | null) => {
@@ -8489,7 +8495,9 @@ export default function CheckInFormView({
                         className="px-4 py-1.5 rounded-lg bg-[#C49A3A] hover:bg-[#A8812B] text-white border border-[#A8812B] text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50"
                       >
                         <FileCheck className="w-3.5 h-3.5" />
-                        {editingCheckIn
+                        {isSubmittingAction
+                          ? 'Saving Check-In...'
+                          : editingCheckIn
                           ? 'Update Stay'
                           : isFutureAdvanceArrival
                           ? 'Confirm Advance Booking'
@@ -12024,7 +12032,9 @@ export default function CheckInFormView({
                             className="w-full py-3 rounded-xl bg-[#C49A3A] hover:bg-[#A8812B] text-white border border-[#A8812B] text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 shadow-sm cursor-pointer disabled:opacity-50"
                           >
                             <FileCheck className="w-4 h-4 text-white" />
-                            {editingCheckIn
+                            {isSubmittingAction
+                              ? 'Saving Check-In...'
+                              : editingCheckIn
                               ? `Update Stay Details (${editingCheckIn.id})`
                               : isFutureAdvanceArrival
                               ? 'Confirm Advance Booking'
@@ -12097,7 +12107,7 @@ export default function CheckInFormView({
                     disabled={isSubmittingAction}
                     className="px-4 py-2 rounded-xl bg-[#F6E9C8] text-[#8B691E] border border-[#C49A3A]/50 border border-[#C49A3A] text-xs font-extrabold cursor-pointer disabled:opacity-50"
                   >
-                    {editingCheckIn ? 'Update Stay' : isFutureAdvanceArrival ? 'Confirm Advance Booking' : 'Reserve & Check-In'}
+                    {isSubmittingAction ? 'Saving...' : editingCheckIn ? 'Update Stay' : isFutureAdvanceArrival ? 'Confirm Advance Booking' : 'Reserve & Check-In'}
                   </button>
                 )}
               </div>

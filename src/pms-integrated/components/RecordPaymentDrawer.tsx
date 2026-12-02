@@ -20,7 +20,7 @@ interface RecordPaymentDrawerProps {
     dateStr: string,
     completeCheckout?: boolean,
     splitEntries?: SplitPaymentEntry[]
-  ) => void;
+  ) => Promise<void> | void;
 }
 
 export default function RecordPaymentDrawer({
@@ -49,10 +49,12 @@ export default function RecordPaymentDrawer({
   ]);
   const [paymentDate, setPaymentDate] = useState<string>(getFormattedNow);
   const [transactionId, setTransactionId] = useState<string>('');
+  const [isSaving, setIsSaving] = useState<boolean>(false);
 
   useEffect(() => {
     if (booking) {
       const initialAmt = Math.min(500, Math.max(0, booking.dueAmount)) || booking.dueAmount;
+      setIsSaving(false);
       setSettleFull(false);
       setAmount(initialAmt);
       setIsHybridMode(false);
@@ -91,7 +93,8 @@ export default function RecordPaymentDrawer({
     }
   };
 
-  const handleSubmit = (completeCheckout = false) => {
+  const handleSubmit = async (completeCheckout = false) => {
+    if (isSaving) return;
     if (isHybridMode) {
       const validSplits: SplitPaymentEntry[] = splitRows
         .map((r) => ({
@@ -103,27 +106,37 @@ export default function RecordPaymentDrawer({
       if (validSplits.length === 0) return;
       const totalSplitAmt = Math.round(validSplits.reduce((s, r) => s + r.amount, 0) * 100) / 100;
       const summaryMethod = validSplits.map((s) => s.method).join(' + ') as PaymentMethod;
-      onSavePayment(
-        booking.id,
-        totalSplitAmt,
-        summaryMethod,
-        transactionId || `HYB-${Date.now().toString().slice(-4)}`,
-        paymentDate,
-        completeCheckout,
-        validSplits
-      );
+      setIsSaving(true);
+      try {
+        await onSavePayment(
+          booking.id,
+          totalSplitAmt,
+          summaryMethod,
+          transactionId || `HYB-${Date.now().toString().slice(-4)}`,
+          paymentDate,
+          completeCheckout,
+          validSplits
+        );
+      } finally {
+        setIsSaving(false);
+      }
       return;
     }
     if (amount <= 0) return;
     const effectiveMethod = (isCustomMode && customModeName.trim() ? customModeName.trim() : paymentMethod) as PaymentMethod;
-    onSavePayment(
-      booking.id,
-      Number(amount),
-      effectiveMethod,
-      transactionId || `CASH-${Date.now().toString().slice(-4)}`,
-      paymentDate,
-      completeCheckout
-    );
+    setIsSaving(true);
+    try {
+      await onSavePayment(
+        booking.id,
+        Number(amount),
+        effectiveMethod,
+        transactionId || `CASH-${Date.now().toString().slice(-4)}`,
+        paymentDate,
+        completeCheckout
+      );
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   return (
@@ -342,19 +355,21 @@ export default function RecordPaymentDrawer({
         <div className="space-y-2.5 pt-4 border-t border-slate-200">
           <button
             type="button"
+            disabled={isSaving}
             onClick={() => handleSubmit(false)}
-            className="w-full py-2.5 bg-[#1E3A8A] hover:bg-[#172554] text-white text-xs font-bold uppercase tracking-wider rounded-xl shadow-md cursor-pointer"
+            className="w-full py-2.5 bg-[#1E3A8A] hover:bg-[#172554] text-white text-xs font-bold uppercase tracking-wider rounded-xl shadow-md cursor-pointer disabled:opacity-60 disabled:cursor-wait"
           >
-            Save Payment
+            {isSaving ? 'Saving Payment...' : 'Save Payment'}
           </button>
           {booking.isCheckedIn && !booking.isCheckedOut && (
             <button
               type="button"
+              disabled={isSaving}
               onClick={() => handleSubmit(true)}
-              className="w-full py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold uppercase tracking-wider rounded-xl shadow-md flex items-center justify-center gap-1.5 cursor-pointer"
+              className="w-full py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold uppercase tracking-wider rounded-xl shadow-md flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
             >
               <CheckCircle2 className="w-4 h-4" />
-              <span>Pay and Complete Booking (Checkout)</span>
+              <span>{isSaving ? 'Processing...' : 'Pay and Complete Booking (Checkout)'}</span>
             </button>
           )}
         </div>

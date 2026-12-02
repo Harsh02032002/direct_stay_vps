@@ -538,8 +538,9 @@ export async function executeAuthoritativePaymentRecord(
           sourceId: targetInv ? targetInv.id : stayKey,
         }));
         const existingVchIds = new Set(vouchersList.map((v) => String(v?.id || '')).filter(Boolean));
+        const addedVouchers = newVouchers.filter((v) => !existingVchIds.has(v.id));
         stateData.vouchers = [
-          ...newVouchers.filter((v) => !existingVchIds.has(v.id)),
+          ...addedVouchers,
           ...vouchersList,
         ];
 
@@ -576,6 +577,7 @@ export async function executeAuthoritativePaymentRecord(
             status: 200,
             body: {
               success: true,
+              mergeMode: 'upsert',
               stateRevision: ctx.revision,
               recordedTotal: totalNew,
               entries: newPaymentItems,
@@ -583,11 +585,11 @@ export async function executeAuthoritativePaymentRecord(
               booking: updatedBooking,
               checkin: updatedCheckin,
               invoice: updatedInv,
-              bookings: (stateData.bookings as AnyRec[]).filter((b) => b && (b.hotelId || 'hotel-1') === hotelId),
-              checkins: (stateData.checkins as AnyRec[]).filter((c) => c && (c.hotelId || 'hotel-1') === hotelId),
-              invoices: (stateData.invoices as AnyRec[]).filter((i) => i && (i.hotelId || 'hotel-1') === hotelId),
-              vouchers: (stateData.vouchers as AnyRec[]).filter((v) => v && (v.hotelId || 'hotel-1') === hotelId),
-              auditLogs: (stateData.auditLogs as AnyRec[]).filter((a) => a && (a.hotelId || 'hotel-1') === hotelId),
+              bookings: updatedBooking ? [updatedBooking] : [],
+              checkins: updatedCheckin ? [updatedCheckin] : [],
+              invoices: updatedInv ? [updatedInv] : [],
+              vouchers: addedVouchers,
+              auditLogs: [auditEntry],
             },
           },
         };
@@ -797,15 +799,16 @@ export async function executeAuthoritativePaymentRefund(
             status: 200,
             body: {
               success: true,
+              mergeMode: 'upsert',
               stateRevision: ctx.revision,
               refund: refEntry,
               ledgerEntry: ledgerDoc,
               booking: updatedBooking,
               checkin: updatedCheckin,
-              bookings: (stateData.bookings as AnyRec[]).filter((b) => b && (b.hotelId || 'hotel-1') === hotelId),
-              checkins: (stateData.checkins as AnyRec[]).filter((c) => c && (c.hotelId || 'hotel-1') === hotelId),
-              vouchers: (stateData.vouchers as AnyRec[]).filter((v) => v && (v.hotelId || 'hotel-1') === hotelId),
-              auditLogs: (stateData.auditLogs as AnyRec[]).filter((a) => a && (a.hotelId || 'hotel-1') === hotelId),
+              bookings: updatedBooking ? [updatedBooking] : [],
+              checkins: updatedCheckin ? [updatedCheckin] : [],
+              vouchers: [refVoucher],
+              auditLogs: [auditEntry],
             },
           },
         };
@@ -1207,21 +1210,54 @@ export async function executeAuthoritativeUndoCheckout(
         };
         stateData.auditLogs = [auditEntry, ...(Array.isArray(stateData.auditLogs) ? stateData.auditLogs : [])];
 
+        const stayIdSet = new Set(
+          [guest.id, guest.bookingId, matchedUndoBooking?.id, stayId].filter(Boolean).map(String)
+        );
+        const removedDraftInvoice = Boolean(
+          !creditNoteInvoice && snap && !snap.hadInvoice && snap.finalInvoiceId
+        );
+        const stayInvoicesAfterUndo = (stateData.invoices as AnyRec[]).filter(
+          (i) =>
+            i &&
+            (i.hotelId || 'hotel-1') === hotelId &&
+            (stayIdSet.has(String(i.bookingId || '')) ||
+              (creditNoteInvoice && i.id === creditNoteInvoice.id) ||
+              (targetCheckoutInv && i.id === targetCheckoutInv.id) ||
+              (snap?.invoice && i.id === snap.invoice.id))
+        );
+        const changedRoomsAfterUndo = (stateData.rooms as AnyRec[]).filter(
+          (r) =>
+            r &&
+            (r.hotelId || 'hotel-1') === hotelId &&
+            stayRoomNumbers.includes(String(r.number))
+        );
+
         return {
           result: {
             status: 200,
             body: {
               success: true,
+              mergeMode: removedDraftInvoice ? 'replace' : 'upsert',
               stateRevision: ctx.revision,
               checkin: restoredGuest,
               booking: updatedBooking,
               creditNote: creditNoteInvoice,
               retainedTotal: totalRetained,
-              checkins: (stateData.checkins as AnyRec[]).filter((c) => c && (c.hotelId || 'hotel-1') === hotelId),
-              bookings: (stateData.bookings as AnyRec[]).filter((b) => b && (b.hotelId || 'hotel-1') === hotelId),
-              rooms: (stateData.rooms as AnyRec[]).filter((r) => r && (r.hotelId || 'hotel-1') === hotelId),
-              invoices: (stateData.invoices as AnyRec[]).filter((i) => i && (i.hotelId || 'hotel-1') === hotelId),
-              auditLogs: (stateData.auditLogs as AnyRec[]).filter((a) => a && (a.hotelId || 'hotel-1') === hotelId),
+              checkins: removedDraftInvoice
+                ? (stateData.checkins as AnyRec[]).filter((c) => c && (c.hotelId || 'hotel-1') === hotelId)
+                : [restoredGuest],
+              bookings: removedDraftInvoice
+                ? (stateData.bookings as AnyRec[]).filter((b) => b && (b.hotelId || 'hotel-1') === hotelId)
+                : updatedBooking
+                ? [updatedBooking]
+                : [],
+              rooms: removedDraftInvoice
+                ? (stateData.rooms as AnyRec[]).filter((r) => r && (r.hotelId || 'hotel-1') === hotelId)
+                : changedRoomsAfterUndo,
+              invoices: removedDraftInvoice
+                ? (stateData.invoices as AnyRec[]).filter((i) => i && (i.hotelId || 'hotel-1') === hotelId)
+                : stayInvoicesAfterUndo,
+              auditLogs: [auditEntry],
             },
           },
         };
