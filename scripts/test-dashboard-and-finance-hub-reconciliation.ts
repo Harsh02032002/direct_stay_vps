@@ -412,8 +412,53 @@ async function run() {
   assert.equal(today.totalPendingBalanceDue, 0);
   assert.equal(today.allDatesPendingBalanceDue, 210);
   assert.equal(today.allDatesPendingCount, 3);
+  assert.equal(today.allDatesPendingDueItems.length, 3);
+  assert.equal(today.allDatesPendingDueItems[0].dueAmount, 100);
+  assert.equal(today.allDatesPendingDueItems[0].stayStatus, 'In-House');
   assert.equal(today.activeInHousePendingDue, 100);
   assert.equal(today.activeInHousePendingCount, 1);
+
+  // Back-dated checked-out Nov stay with extraCharge/POS stamped on Dec 1 must NOT inflate Dec 1 Dashboard F&B revenue
+  const backFoodState = {
+    ...stateDoc,
+    data: {
+      ...stateDoc.data,
+      _stateRevision: 102,
+      posOrders: [
+        ...stateDoc.data.posOrders,
+        {
+          id: 'POS-NOV-LATE-ENTRY',
+          hotelId,
+          orderNumber: 'POS-99999',
+          bookingId: 'BKG-BACK-PAID',
+          roomNumber: '103',
+          guestName: 'PAID NOV GUEST',
+          subtotal: 500,
+          taxAmount: 0,
+          grandTotal: 500,
+          paymentMethod: 'Room Charge',
+          paymentStatus: 'Unpaid',
+          status: 'KOT Sent',
+          date: '2026-12-01',
+          createdAt: '2026-12-01 10:28',
+        },
+      ],
+    },
+  };
+  const memDbBackFood: any = {
+    collection: (name: string) => ({
+      findOne: async () => (name === 'pms_app_state' ? backFoodState : null),
+      find: () => ({ toArray: async () => [] }),
+    }),
+  };
+  const dashCleanYday = await buildAuthoritativeHubSummary(memDbBackFood, {
+    hotelId,
+    date: '2026-12-02',
+    lite: true,
+    includePreviousDay: true,
+  });
+  assert.equal(dashCleanYday.previousDayFinancials.nightlyFnbRevenue, 80, 'Nov checked-out room POS entered on Dec 1 must NOT inflate Dec 1 Dashboard F&B');
+  assert.equal(dashCleanYday.previousDayFinancials.nightlyRevenue, 725, 'Dec 1 Dashboard revenue must remain ₹725 (₹645 Room + ₹80 Walk-in POS)');
 
   console.log('ALL_DASHBOARD_AND_FINANCE_HUB_RECONCILIATION_TESTS_PASSED=OK');
 }

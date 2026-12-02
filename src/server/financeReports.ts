@@ -267,6 +267,25 @@ function computeAuthoritativeNightlyDayKpis(
   let otherRev = 0;
   let occupiedRoomsForAdr = 0;
   const gstIncludedRoomPosIds = new Set<string>();
+  const stayByKey = new Map<string, BookingRecord>();
+  for (const b of hubBookings) {
+    if (b.id) stayByKey.set(String(b.id), b);
+    if (b.bookingNo) stayByKey.set(String(b.bookingNo), b);
+  }
+  const resolveStayEffectiveChargeDate = (rawDate: unknown, stay?: BookingRecord): string => {
+    const d = normYmd(rawDate);
+    if (!stay) return d;
+    const outDate = normYmd(stay.checkOutDate);
+    const inDate = normYmd(stay.checkInDate);
+    const isHistoricalStay =
+      Boolean(stay.isCheckedOut) ||
+      /^checked ?out$/i.test(String(stay.status || '').trim()) ||
+      Boolean((stay as any).isBackDated);
+    if (isHistoricalStay && outDate && d && d > outDate) {
+      return outDate;
+    }
+    return d || outDate || inDate;
+  };
 
   for (const b of hubBookings) {
     if (!isStayCoveringNight(b)) continue;
@@ -295,7 +314,7 @@ function computeAuthoritativeNightlyDayKpis(
           }
           continue;
         }
-        const srvDate = normYmd(srv.dateTime || (srv as any).date);
+        const srvDate = resolveStayEffectiveChargeDate(srv.dateTime || (srv as any).date, b);
         if (srvDate === targetDate) {
           otherRev += (Number(srv.amount) || 0) + (Number(srv.taxAmount) || 0);
         } else if (!srvDate) {
@@ -320,7 +339,8 @@ function computeAuthoritativeNightlyDayKpis(
     ) {
       continue;
     }
-    const ordDate = normYmd(ord?.date || ord?.dateTime || ord?.createdAt);
+    const linkedStay = ord?.bookingId ? stayByKey.get(String(ord.bookingId)) : undefined;
+    const ordDate = resolveStayEffectiveChargeDate(ord?.date || ord?.dateTime || ord?.createdAt, linkedStay);
     if (ordDate !== targetDate) continue;
     const gross = Number(ord.grandTotal ?? ord.totalAmount ?? 0) || 0;
     const ordTax = Number(ord.taxAmount ?? ord.gstAmount ?? 0) || 0;
@@ -341,7 +361,7 @@ function computeAuthoritativeNightlyDayKpis(
       const cleanId = String(srv.id || '').replace(/^EC-POS-/i, '');
       const ordNo = String(srv.orderNumber || '');
       if ((cleanId && countedPosIds.has(cleanId)) || (ordNo && countedPosIds.has(ordNo))) continue;
-      const srvDate = normYmd(srv.dateTime || (srv as any).date);
+      const srvDate = resolveStayEffectiveChargeDate(srv.dateTime || (srv as any).date, b);
       if (srvDate === targetDate) {
         fnbRev += (Number(srv.amount) || 0) + (Number(srv.taxAmount) || 0);
       }

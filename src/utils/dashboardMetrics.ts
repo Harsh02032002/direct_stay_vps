@@ -338,6 +338,19 @@ function computeDayRevenueBreakdown(
   }
 
   // Standalone & Room-Service POS Orders placed on targetIso (excluding Cancelled / Voided / Held)
+  const stayByKey = new Map<string, BookingRecord>();
+  for (const b of bookings) {
+    if (b.id) stayByKey.set(String(b.id), b);
+    if (b.bookingNo) stayByKey.set(String(b.bookingNo), b);
+  }
+  const resolveStayChargeDate = (rawDate: string, stay?: BookingRecord): string => {
+    if (!stay) return rawDate;
+    const outIso = normalizeDatePrefix(stay.checkOutDate);
+    const isHistorical = isCheckedOutBooking(stay) || Boolean((stay as any).isBackDated);
+    if (isHistorical && outIso && rawDate && rawDate > outIso) return outIso;
+    return rawDate;
+  };
+
   let fnbRevenue = 0;
   const countedPosIds = new Set<string>();
   for (const ord of appPosOrders) {
@@ -353,8 +366,10 @@ function computeDayRevenueBreakdown(
     ) {
       continue;
     }
-    const ordDate =
+    const rawOrdDate =
       normalizeDatePrefix(ord.date) || normalizeDatePrefix((ord as any).createdAt);
+    const linkedStay = (ord as any).bookingId ? stayByKey.get(String((ord as any).bookingId)) : undefined;
+    const ordDate = resolveStayChargeDate(rawOrdDate, linkedStay);
     if (ordDate === targetIso) {
       const gross = Number(ord.grandTotal ?? (ord as any).totalAmount ?? 0) || 0;
       const ordTax = Number(ord.taxAmount ?? (ord as any).gstAmount ?? 0) || 0;
@@ -378,7 +393,7 @@ function computeDayRevenueBreakdown(
       const cleanId = String(srv.id || '').replace(/^EC-POS-/i, '');
       const ordNo = String(srv.orderNumber || '');
       if ((cleanId && countedPosIds.has(cleanId)) || (ordNo && countedPosIds.has(ordNo))) continue;
-      const srvDate = normalizeDatePrefix(srv.dateTime);
+      const srvDate = resolveStayChargeDate(normalizeDatePrefix(srv.dateTime), b);
       if (srvDate === targetIso) {
         fnbRevenue += (Number(srv.amount) || 0) + (Number(srv.taxAmount) || 0);
       }

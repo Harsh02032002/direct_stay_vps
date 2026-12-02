@@ -279,6 +279,9 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
   const [authHubStatus, setAuthHubStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [authHubError, setAuthHubError] = useState<string | null>(null);
   const [authReload, setAuthReload] = useState(0);
+  const [pendingDuesModalOpen, setPendingDuesModalOpen] = useState(false);
+  const [pendingDuesFilter, setPendingDuesFilter] = useState<'all' | 'in_house' | 'checked_out'>('all');
+  const [pendingDuesSearch, setPendingDuesSearch] = useState('');
 
   useEffect(() => {
     let cancelled = false;
@@ -288,13 +291,20 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
       setAuthHubError('Authoritative finance totals require an active session.');
       return;
     }
+    const storedRole =
+      typeof window !== 'undefined'
+        ? window.sessionStorage.getItem('pms_role') || window.localStorage.getItem('pms_role') || ''
+        : '';
+    const storedHotelId =
+      typeof window !== 'undefined'
+        ? window.sessionStorage.getItem('pms_hotel_id') || window.localStorage.getItem('pms_hotel_id') || ''
+        : '';
     if (!authHub) setAuthHubStatus('loading');
     const qs = new URLSearchParams();
     const hid =
-      hotelId ||
-      (typeof window !== 'undefined'
-        ? window.sessionStorage.getItem('pms_hotel_id') || window.localStorage.getItem('pms_hotel_id') || ''
-        : '');
+      storedRole && storedRole !== 'SuperAdmin' && storedHotelId
+        ? storedHotelId
+        : hotelId || storedHotelId;
     if (hid) qs.set('hotelId', hid);
     if (fromDate) qs.set('fromDate', fromDate);
     if (toDate) qs.set('toDate', toDate);
@@ -792,6 +802,18 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
     excessPaymentsOnRangeBills: 0,
     allDatesPendingBalanceDue: 0,
     allDatesPendingCount: 0,
+    allDatesPendingDueItems: [] as Array<{
+      id: string;
+      bookingNo: string;
+      customerName: string;
+      dueAmount: number;
+      roomNumbers?: string[];
+      checkInDate?: string;
+      checkOutDate?: string;
+      stayStatus?: 'In-House' | 'Checked Out' | 'Confirmed';
+      billTotal?: number;
+      paidAmount?: number;
+    }>,
     activeInHousePendingDue: 0,
     activeInHousePendingCount: 0,
   };
@@ -802,6 +824,16 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
   const totalOperatingRevenue = financeHubBilling.totalOperatingRevenue;
   const pendingDueBookings = financeHubBilling.pendingDueItems;
   const totalPendingBalanceDue = financeHubBilling.totalPendingBalanceDue;
+  const allDatesPendingDueItems = Array.isArray(financeHubBilling.allDatesPendingDueItems)
+    ? financeHubBilling.allDatesPendingDueItems
+    : pendingDueBookings;
+  const allDatesPendingBalanceDue = Number(financeHubBilling.allDatesPendingBalanceDue ?? totalPendingBalanceDue) || 0;
+  const allDatesPendingCount = Number(financeHubBilling.allDatesPendingCount ?? allDatesPendingDueItems.length) || 0;
+  const activeInHousePendingDue = Number(financeHubBilling.activeInHousePendingDue || 0);
+  const activeInHousePendingCount = Number(financeHubBilling.activeInHousePendingCount || 0);
+  const checkedOutPendingDue = Math.max(0, r2(allDatesPendingBalanceDue - activeInHousePendingDue));
+  const checkedOutPendingCount = Math.max(0, allDatesPendingCount - activeInHousePendingCount);
+  const isDateRangeFiltered = Boolean(fromDate || toDate) && datePreset !== 'all';
 
   // Total Operating Expenses (Paid operational expenses + paid staff claims + direct petty spend)
   // CRITICAL: Owner drawings are excluded, and expenses already deducted from Petty Cash are not double-counted!
@@ -1235,7 +1267,7 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
       <style>body{font-family:Arial,sans-serif;padding:16px;font-size:12px;color:#111}table{width:100%;border-collapse:collapse;margin-top:12px}th{background:#111;color:#fff;padding:6px;text-align:left}</style>
       </head><body>
       <h2 style="margin:0">Hotel Hisaab — Date-Wise Daybook Ledger</h2>
-      <p style="margin:4px 0 10px;color:#555">Total Billing: Rs ${totalBillingGross.toFixed(2)} | Total Received: Rs ${totalHotelCollections.toFixed(2)} | Pending Due: Rs ${totalPendingBalanceDue.toFixed(2)} | Expenses: Rs ${totalOperatingExpenses.toFixed(2)} | Net Balance: Rs ${netReceivedMinusExpenses.toFixed(2)}</p>
+      <p style="margin:4px 0 10px;color:#555">Total Billing: Rs ${totalBillingGross.toFixed(2)} | Total Received: Rs ${totalHotelCollections.toFixed(2)} | Open Pending Dues: Rs ${allDatesPendingBalanceDue.toFixed(2)}${isDateRangeFiltered ? ` (Range bills due: Rs ${totalPendingBalanceDue.toFixed(2)})` : ''} | Expenses: Rs ${totalOperatingExpenses.toFixed(2)} | Net Balance: Rs ${netReceivedMinusExpenses.toFixed(2)}</p>
       <table><thead><tr><th>Date</th><th>Particulars</th><th>Bill / Ref No.</th><th>Mode</th><th style="text-align:right">Money In (+)</th><th style="text-align:right">Money Out (-)</th></tr></thead>
       <tbody>${rowsHtml}
       <tr style="font-weight:700;background:#f8fafc"><td colspan="4" style="padding:6px">TOTAL</td><td style="padding:6px;text-align:right;color:#047857">Rs ${totIn.toFixed(2)}</td><td style="padding:6px;text-align:right;color:#be123c">Rs ${totOut.toFixed(2)}</td></tr>
@@ -2350,20 +2382,44 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
               )}
             </div>
 
-            {/* 3. Pending Balance Due */}
+            {/* 3. Pending Balance Due (Total Open Receivables + Selected-Date Breakdown) */}
             <div className="bg-white p-4 rounded-2xl border border-amber-300 shadow-sm space-y-1.5 flex flex-col justify-between">
-              <div className="text-[11px] font-extrabold uppercase tracking-wider text-amber-800">
-                3. Pending Balance Due
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-amber-800">
+                  3. Pending Balance Due
+                </div>
+                {allDatesPendingCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendingDuesFilter('all');
+                      setPendingDuesSearch('');
+                      setPendingDuesModalOpen(true);
+                    }}
+                    className="text-[10px] font-bold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-300 px-2 py-0.5 rounded-lg transition-colors cursor-pointer"
+                  >
+                    View {allDatesPendingCount} Bills →
+                  </button>
+                )}
               </div>
               <div className="text-xl sm:text-2xl font-serif font-bold text-amber-800">
-                ₹{totalPendingBalanceDue.toLocaleString('en-IN')}
+                ₹{allDatesPendingBalanceDue.toLocaleString('en-IN')}
               </div>
-              <div className="text-[11px] text-slate-500 leading-snug">
-                <strong>{pendingDueBookings.length}</strong> Guest / Room bill(s) remaining to collect in this range
-                {(financeHubBilling.allDatesPendingBalanceDue > 0 || financeHubBilling.activeInHousePendingDue > 0) && (
-                  <div className="mt-1">
-                    All-time open due: ₹{financeHubBilling.allDatesPendingBalanceDue.toLocaleString('en-IN')} ({financeHubBilling.allDatesPendingCount} bills)
-                    {' · '}In-house: ₹{financeHubBilling.activeInHousePendingDue.toLocaleString('en-IN')}
+              <div className="text-[11px] text-slate-600 leading-snug space-y-0.5">
+                <div>
+                  <strong>{allDatesPendingCount}</strong> Total Open Guest / Room bill(s) to collect
+                </div>
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[10px] font-bold">
+                    In-House ({activeInHousePendingCount}): ₹{activeInHousePendingDue.toLocaleString('en-IN')}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 text-[10px] font-bold">
+                    Checked-Out ({checkedOutPendingCount}): ₹{checkedOutPendingDue.toLocaleString('en-IN')}
+                  </span>
+                </div>
+                {isDateRangeFiltered && (
+                  <div className="text-[10px] text-slate-500 pt-0.5">
+                    From selected dates: <strong>₹{totalPendingBalanceDue.toLocaleString('en-IN')}</strong> ({pendingDueBookings.length} bill{pendingDueBookings.length === 1 ? '' : 's'})
                   </div>
                 )}
               </div>
@@ -4975,6 +5031,160 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
           </div>
         </div>
       )}
+
+      {/* Pending Balance Due Breakdown Modal */}
+      {pendingDuesModalOpen && (() => {
+        const q = pendingDuesSearch.trim().toLowerCase();
+        const modalItems = allDatesPendingDueItems.filter((item: any) => {
+          const isIn = item.stayStatus === 'In-House';
+          if (pendingDuesFilter === 'in_house' && !isIn) return false;
+          if (pendingDuesFilter === 'checked_out' && isIn) return false;
+          if (!q) return true;
+          const roomStr = Array.isArray(item.roomNumbers) ? item.roomNumbers.join(', ') : '';
+          return (
+            String(item.customerName || '').toLowerCase().includes(q) ||
+            String(item.bookingNo || '').toLowerCase().includes(q) ||
+            roomStr.toLowerCase().includes(q)
+          );
+        });
+        const filteredTotalDue = r2(modalItems.reduce((s: number, it: any) => s + (Number(it.dueAmount) || 0), 0));
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5">
+            <div className="bg-white rounded-2xl border border-amber-200 shadow-2xl w-full max-w-4xl max-h-[86vh] flex flex-col overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 bg-amber-50/70">
+                <div>
+                  <h3 className="text-base sm:text-lg font-serif font-bold text-slate-900">
+                    Open Pending Balance Due ({allDatesPendingCount} Bills · ₹{allDatesPendingBalanceDue.toLocaleString('en-IN')})
+                  </h3>
+                  <p className="text-xs text-slate-600">
+                    In-House: ₹{activeInHousePendingDue.toLocaleString('en-IN')} ({activeInHousePendingCount}) • Checked-Out: ₹{checkedOutPendingDue.toLocaleString('en-IN')} ({checkedOutPendingCount})
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPendingDuesModalOpen(false)}
+                  className="px-3 py-1.5 rounded-xl bg-white border border-slate-300 text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  Close ✕
+                </button>
+              </div>
+              <div className="px-5 py-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 bg-white">
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPendingDuesFilter('all')}
+                    className={`px-3 py-1 rounded-xl text-xs font-bold border cursor-pointer ${
+                      pendingDuesFilter === 'all'
+                        ? 'bg-amber-700 text-white border-amber-700'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    All ({allDatesPendingCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingDuesFilter('in_house')}
+                    className={`px-3 py-1 rounded-xl text-xs font-bold border cursor-pointer ${
+                      pendingDuesFilter === 'in_house'
+                        ? 'bg-amber-700 text-white border-amber-700'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    In-House ({activeInHousePendingCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingDuesFilter('checked_out')}
+                    className={`px-3 py-1 rounded-xl text-xs font-bold border cursor-pointer ${
+                      pendingDuesFilter === 'checked_out'
+                        ? 'bg-amber-700 text-white border-amber-700'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    Checked-Out ({checkedOutPendingCount})
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={pendingDuesSearch}
+                  onChange={(e) => setPendingDuesSearch(e.target.value)}
+                  placeholder="Search guest, booking no, room..."
+                  className="px-3 py-1.5 text-xs border border-slate-200 rounded-xl w-full sm:w-64"
+                />
+              </div>
+              <div className="overflow-y-auto flex-1">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[10px] uppercase tracking-wider text-slate-500 sticky top-0">
+                    <tr>
+                      <th className="px-4 py-2.5">Guest &amp; Booking</th>
+                      <th className="px-3 py-2.5">Room</th>
+                      <th className="px-3 py-2.5">Stay Dates</th>
+                      <th className="px-3 py-2.5">Status</th>
+                      <th className="px-3 py-2.5 text-right">Bill Total</th>
+                      <th className="px-3 py-2.5 text-right">Paid</th>
+                      <th className="px-4 py-2.5 text-right">Pending Due</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {modalItems.map((it: any) => (
+                      <tr key={it.id} className="hover:bg-amber-50/40">
+                        <td className="px-4 py-2.5">
+                          <div className="font-bold text-slate-900">{it.customerName}</div>
+                          <div className="text-[10px] font-mono text-slate-500">{it.bookingNo}</div>
+                        </td>
+                        <td className="px-3 py-2.5 font-semibold text-slate-700">
+                          {Array.isArray(it.roomNumbers) && it.roomNumbers.length > 0 ? it.roomNumbers.join(', ') : '—'}
+                        </td>
+                        <td className="px-3 py-2.5 text-slate-600 whitespace-nowrap">
+                          {it.checkInDate ? formatDdmmyyyy(it.checkInDate) : '—'}
+                          {it.checkOutDate ? ` → ${formatDdmmyyyy(it.checkOutDate)}` : ''}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                              it.stayStatus === 'In-House'
+                                ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                : 'bg-slate-100 text-slate-700 border border-slate-200'
+                            }`}
+                          >
+                            {it.stayStatus || 'Checked Out'}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono text-slate-700">
+                          ₹{Number(it.billTotal ?? it.dueAmount).toLocaleString('en-IN')}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono text-emerald-700">
+                          ₹{Number(it.paidAmount ?? 0).toLocaleString('en-IN')}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono font-extrabold text-amber-800">
+                          ₹{Number(it.dueAmount || 0).toLocaleString('en-IN')}
+                        </td>
+                      </tr>
+                    ))}
+                    {modalItems.length === 0 && (
+                      <tr>
+                        <td colSpan={7} className="px-4 py-8 text-center text-slate-400">
+                          No matching pending bills found.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                  <tfoot className="bg-amber-50/80 border-t border-amber-200 font-bold text-slate-900 sticky bottom-0">
+                    <tr>
+                      <td colSpan={6} className="px-4 py-2.5 text-right">
+                        Showing {modalItems.length} bill(s) Total Pending Due:
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono font-extrabold text-amber-900">
+                        ₹{filteredTotalDue.toLocaleString('en-IN')}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

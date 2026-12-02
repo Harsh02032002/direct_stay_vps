@@ -15,6 +15,12 @@ export interface FinanceHubPendingItem {
   bookingNo: string;
   customerName: string;
   dueAmount: number;
+  roomNumbers?: string[];
+  checkInDate?: string;
+  checkOutDate?: string;
+  stayStatus?: 'In-House' | 'Checked Out' | 'Confirmed';
+  billTotal?: number;
+  paidAmount?: number;
 }
 
 export interface FinanceHubBillingSummary {
@@ -49,6 +55,7 @@ export interface FinanceHubBillingSummary {
   excessPaymentsOnRangeBills: number;
   allDatesPendingBalanceDue: number;
   allDatesPendingCount: number;
+  allDatesPendingDueItems: FinanceHubPendingItem[];
   activeInHousePendingDue: number;
   activeInHousePendingCount: number;
 }
@@ -227,6 +234,7 @@ export function computeFinanceHubBillingSummary(params: {
   let outputSgst = 0;
 
   const pendingDueItems: FinanceHubPendingItem[] = [];
+  const allDatesPendingDueItems: FinanceHubPendingItem[] = [];
 
   let receivedInRangeForRangeBills = 0;
   let priorPeriodPaymentsApplied = 0;
@@ -251,6 +259,13 @@ export function computeFinanceHubBillingSummary(params: {
     if (totalDue > 0) {
       allDatesPendingBalanceDue = r2(allDatesPendingBalanceDue + totalDue);
       allDatesPendingCount++;
+      allDatesPendingDueItems.push({
+        ...guest,
+        dueAmount: totalDue,
+        billTotal: gross,
+        paidAmount: paid,
+        stayStatus: activeInHouse ? 'In-House' : guest.stayStatus || 'Checked Out',
+      });
       if (activeInHouse) {
         activeInHousePendingDue = r2(activeInHousePendingDue + totalDue);
         activeInHousePendingCount++;
@@ -316,11 +331,23 @@ export function computeFinanceHubBillingSummary(params: {
     const payments = canonical.length > 0
       ? canonical
       : group.map((inv, i) => ({ amount: resolveInvoiceBillingParts(inv).amountPaid, date: bills[i].date }));
+    const isInHouse = Boolean(booking?.isCheckedIn && !booking.isCheckedOut);
+    const isCheckedOut = Boolean(booking?.isCheckedOut || /^checked ?out$/i.test(String(booking?.status || '')));
+    const rawInvRoom = (first as any).roomNumber;
+    const invRooms = Array.isArray(first.roomNumbers) && first.roomNumbers.length > 0
+      ? first.roomNumbers.map((s) => String(s || '').trim()).filter(Boolean)
+      : rawInvRoom
+      ? String(rawInvRoom).split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
     recordGroup(bills, payments, {
       id: booking?.id || first.bookingId || first.id,
       bookingNo: booking?.bookingNo || first.bookingNo || first.invoiceNumber,
       customerName: booking?.customerName || first.customerName || 'Guest',
-    }, Boolean(booking?.isCheckedIn && !booking.isCheckedOut));
+      roomNumbers: booking?.roomNumbers?.length ? booking.roomNumbers : invRooms,
+      checkInDate: normalizePaymentDateYmd(booking?.checkInDate || first.checkInDateTime) || undefined,
+      checkOutDate: normalizePaymentDateYmd(booking?.checkOutDate || first.checkOutDateTime) || undefined,
+      stayStatus: isInHouse ? 'In-House' : isCheckedOut ? 'Checked Out' : 'Checked Out',
+    }, isInHouse);
   };
 
   bookings.forEach((b) => {
@@ -370,13 +397,19 @@ export function computeFinanceHubBillingSummary(params: {
       bookingHasFoodInServices || !excludedFoodIds.has(payment.id)
     );
     const gross = r2(preTax + tax);
+    const isInHouse = Boolean(b.isCheckedIn && !b.isCheckedOut);
+    const isCheckedOut = Boolean(b.isCheckedOut || /^checked ?out$/i.test(String(b.status || '')));
     recordGroup([{ gross, date: billDate }], canonical.length ? canonical : [
       { amount: Number(b.amountPaid) || 0, date: billDate },
     ], {
       id: b.id,
       bookingNo: b.bookingNo || b.id,
       customerName: b.customerName || 'Guest',
-    }, Boolean(b.isCheckedIn && !b.isCheckedOut));
+      roomNumbers: Array.isArray(b.roomNumbers) ? b.roomNumbers : [],
+      checkInDate: normalizePaymentDateYmd(b.checkInDate) || undefined,
+      checkOutDate: normalizePaymentDateYmd(b.checkOutDate) || undefined,
+      stayStatus: isInHouse ? 'In-House' : isCheckedOut ? 'Checked Out' : 'Confirmed',
+    }, isInHouse);
   });
 
   const orphanStayGroups = new Map<string, InvoiceRecord[]>();
@@ -511,6 +544,7 @@ export function computeFinanceHubBillingSummary(params: {
     excessPaymentsOnRangeBills: r2(excessPaymentsOnRangeBills),
     allDatesPendingBalanceDue,
     allDatesPendingCount,
+    allDatesPendingDueItems: allDatesPendingDueItems.sort((a, b) => b.dueAmount - a.dueAmount),
     activeInHousePendingDue,
     activeInHousePendingCount,
   };

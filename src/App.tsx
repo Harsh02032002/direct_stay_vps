@@ -863,9 +863,22 @@ export default function App() {
     if (Array.isArray(data.hotels)) {
       setHotels(data.hotels);
       if (data.hotels.length > 0) {
-        setSelectedHotelId(prev =>
-          data.hotels.some((h: Hotel) => h.id === prev) ? prev : data.hotels[0].id
-        );
+        setSelectedHotelId(prev => {
+          const savedRole =
+            typeof window !== 'undefined'
+              ? sessionStorage.getItem('pms_role') || localStorage.getItem('pms_role') || ''
+              : '';
+          const savedHotelId =
+            typeof window !== 'undefined'
+              ? sessionStorage.getItem('pms_hotel_id') || localStorage.getItem('pms_hotel_id') || ''
+              : '';
+          if (data.hotels.some((h: Hotel) => h.id === prev)) return prev;
+          if (savedHotelId && data.hotels.some((h: Hotel) => h.id === savedHotelId)) return savedHotelId;
+          // Never overwrite an authenticated tenant's hotelId with local seed's hotel-1 before server hydration completes
+          if (!fromServer && prev) return prev;
+          if (!fromServer && savedRole && savedRole !== 'SuperAdmin' && savedHotelId) return savedHotelId;
+          return data.hotels[0].id;
+        });
       }
     }
     if (Array.isArray(data.packages) && data.packages.length > 0) setPackages(data.packages);

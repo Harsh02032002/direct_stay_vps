@@ -1549,7 +1549,10 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       try {
         const token = sessionStorage.getItem('pms_session_token') || localStorage.getItem('pms_session_token') || '';
         const role = sessionStorage.getItem('pms_role') || localStorage.getItem('pms_role') || currentRole || 'Admin';
-        if (!token) return;
+        const storedHotelId = sessionStorage.getItem('pms_hotel_id') || localStorage.getItem('pms_hotel_id') || '';
+        if (!token || !selectedHotelId) return;
+        // Prevent transient 403 cross-hotel calls before App finishes hydrating tenant selectedHotelId
+        if (role !== 'SuperAdmin' && storedHotelId && selectedHotelId !== storedHotelId) return;
         const headers: Record<string, string> = {
           'x-session-token': token,
           'x-user-role': role,

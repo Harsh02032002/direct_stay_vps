@@ -209,7 +209,15 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
   const [serverDay, setServerDay] = useState<any>(null);
   const [serverYesterday, setServerYesterday] = useState<any>(null);
   const [dashboardFinanceNote, setDashboardFinanceNote] = useState('');
-  const dashboardHotelId = String(hotelSettings?.id || hotelSettings?.hotelId || '');
+  const dashboardHotelId = String(
+    (typeof window !== 'undefined' &&
+    (window.sessionStorage.getItem('pms_role') || window.localStorage.getItem('pms_role')) !== 'SuperAdmin'
+      ? window.sessionStorage.getItem('pms_hotel_id') || window.localStorage.getItem('pms_hotel_id') || ''
+      : '') ||
+      hotelSettings?.id ||
+      hotelSettings?.hotelId ||
+      ''
+  );
 
   useEffect(() => {
     let cancelled = false;
