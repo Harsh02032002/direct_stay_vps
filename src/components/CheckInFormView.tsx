@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { readFileAsCompressedDataUrl } from '../utils/imageCompression';
 import { fetchCustomGuests, getCachedCustomGuests } from '../utils/customGuestsApi';
+import { saveGuestIdToProfile } from '../utils/guestIdProfile';
 import { Booking, GuestCheckIn, Room, RoomCategory, UserRole, Staff, BookedRoom, SecondaryGuest, HotelSettings, PaymentRecord, CFormData, WaterBottleRecord, AllocatedGuestService, ExtraCharge, Invoice, TravelAgent, MealPlanType, PaymentMethod, BookingSource, BookingStatus, InventoryProduct, InventoryStockMovement, PosOrder } from '../types';
 import { 
   Contact, Printer, Check, Receipt, RefreshCw, FileCheck, Users, 
@@ -530,6 +531,10 @@ export default function CheckInFormView({
   const [durationOfStayInIndia, setDurationOfStayInIndia] = useState('');
   const [idProofFileName, setIdProofFileName] = useState('');
   const [idProofFileData, setIdProofFileData] = useState('');
+  // Back side of the ID (e.g. Aadhaar address side) and a free-text name for custom IDs (ID type "Other")
+  const [idProofBackFileName, setIdProofBackFileName] = useState('');
+  const [idProofBackFileData, setIdProofBackFileData] = useState('');
+  const [idTypeLabel, setIdTypeLabel] = useState('');
   // Registered guest profiles now come from /api/custom-guests (cached for the guest search below)
   const customGuestsHotelId = String((hotelSettings as any)?.id || '');
   useEffect(() => {
@@ -2618,6 +2623,9 @@ export default function CheckInFormView({
     }
     setIdProofFileName('');
     setIdProofFileData('');
+    setIdProofBackFileName('');
+    setIdProofBackFileData('');
+    setIdTypeLabel('');
 
     const primaryRoomNum =
       String(b.bookedRooms?.[0]?.roomNumber || parsedCsvRoomNumbers[0] || b.roomNumber || '').trim();
@@ -2821,6 +2829,9 @@ export default function CheckInFormView({
     setIdNumber(c.idNumber || c.aadhaarNumber || c.passportNumber || '');
     setIdProofFileName(c.idProofFileName || '');
     setIdProofFileData(c.idProofFileData || '');
+    setIdProofBackFileName((c as any).idProofBackFileName || '');
+    setIdProofBackFileData((c as any).idProofBackFileData || '');
+    setIdTypeLabel((c as any).idTypeLabel || '');
     setSecondaryGuests(c.secondaryGuests || []);
     setSelectedServiceIds((c.allocatedServices || []).filter(s => String(s.id).startsWith('ALLOC-CHK-')).map(s => String(s.serviceId)));
     setSelectedRoomNumber(c.roomNumber || '');
@@ -3094,6 +3105,9 @@ export default function CheckInFormView({
     setGstNumber('');
     setIdProofFileName('');
     setIdProofFileData('');
+    setIdProofBackFileName('');
+    setIdProofBackFileData('');
+    setIdTypeLabel('');
     setIdType('Aadhaar');
     setIdNumber('');
     setSecondaryGuests([]);
@@ -3625,6 +3639,27 @@ export default function CheckInFormView({
         resolvedLabel,
         `${resolvedLabel} #${newResId} for ${guestName.trim()} (${allocatedRoomNumbers.join(', ') || 'Room TBD'}, ${formatDdmmyyyy(checkInDate)} → ${formatDdmmyyyy(checkOutDate)}, ₹${finalAmount}).`
       );
+
+      // Save the guest's ID (type, number, front/back photos) into their Guest Profile for next time
+      void saveGuestIdToProfile(customGuestsHotelId, {
+        name: guestName,
+        mobile,
+        email: emailAddress,
+        nationality,
+        address,
+        city,
+        state,
+        country,
+        companyName,
+        gstNumber,
+        idType,
+        idTypeLabel,
+        idNumber,
+        idProofFileName,
+        idProofFileData,
+        idProofBackFileName,
+        idProofBackFileData,
+      });
 
       setInlineBookingSuccess({
         id: newResId,
@@ -4256,6 +4291,9 @@ export default function CheckInFormView({
       commissionAmount: selectedAgentId ? computedAgentCommission : undefined,
       idProofFileName: idProofFileName || undefined,
       idProofFileData: idProofFileData || undefined,
+      idProofBackFileName: idProofBackFileName || undefined,
+      idProofBackFileData: idProofBackFileData || undefined,
+      idTypeLabel: idType === 'Other' ? idTypeLabel.trim() || undefined : undefined,
       depositBalance: editingCheckIn ? editingCheckIn.depositBalance : 0,
       payments: isNcStay ? [] : initialPayments,
       extraCharges: isNcStay ? [] : [...preservedExtraCharges, ...stayServiceExtraCharges],
@@ -5079,6 +5117,27 @@ export default function CheckInFormView({
       showToast(`Walk-In Guest ${guestName} directly checked in to Room ${primaryRoom}!`, 'success');
     }
 
+    // Save the guest's ID (type, number, front/back photos) into their Guest Profile for next time
+    void saveGuestIdToProfile(customGuestsHotelId, {
+      name: guestName,
+      mobile,
+      email: emailAddress,
+      nationality,
+      address,
+      city,
+      state,
+      country,
+      companyName,
+      gstNumber,
+      idType,
+      idTypeLabel,
+      idNumber,
+      idProofFileName,
+      idProofFileData,
+      idProofBackFileName,
+      idProofBackFileData,
+    });
+
     // Set printable card active & inline confirmation after backend check
     setActivePrintDocument(authoritativeCheckInResult);
     setInlineBookingSuccess({
@@ -5133,6 +5192,9 @@ export default function CheckInFormView({
     setGstNumber('');
     setIdProofFileName('');
     setIdProofFileData('');
+    setIdProofBackFileName('');
+    setIdProofBackFileData('');
+    setIdTypeLabel('');
     setIdType('Aadhaar');
     setIdNumber('');
     setSecondaryGuests([]);
@@ -10505,8 +10567,13 @@ export default function CheckInFormView({
                                 city: rg.city || '',
                                 state: rg.state || '',
                                 country: rg.nationality || 'India',
-                                idType: rg.passportNumber ? 'Passport' : 'Aadhaar',
-                                idNumber: rg.aadhaarNumber || rg.passportNumber || '',
+                                idType: rg.idType || (rg.passportNumber ? 'Passport' : rg.panNumber && !rg.aadhaarNumber ? 'PAN' : 'Aadhaar'),
+                                idNumber: rg.idNumber || rg.aadhaarNumber || rg.passportNumber || rg.panNumber || '',
+                                idTypeLabel: rg.idTypeLabel || '',
+                                idFront: rg.idProofFileData || '',
+                                idFrontName: rg.idProofFileName || '',
+                                idBack: rg.idProofBackFileData || '',
+                                idBackName: rg.idProofBackFileName || '',
                                 companyName: rg.companyName || '',
                                 gstNumber: rg.gstNumber || '',
                               })),
@@ -10521,6 +10588,11 @@ export default function CheckInFormView({
                                 country: c.country || 'India',
                                 idType: c.idType || 'Aadhaar',
                                 idNumber: c.idNumber || c.aadhaarNumber || c.passportNumber || '',
+                                idTypeLabel: (c as any).idTypeLabel || '',
+                                idFront: c.idProofFileData || '',
+                                idFrontName: c.idProofFileName || '',
+                                idBack: (c as any).idProofBackFileData || '',
+                                idBackName: (c as any).idProofBackFileName || '',
                                 companyName: c.companyName || '',
                                 gstNumber: c.gstNumber || '',
                               })),
@@ -10535,6 +10607,11 @@ export default function CheckInFormView({
                                 country: 'India',
                                 idType: b.passportNumber ? 'Passport' : 'Aadhaar',
                                 idNumber: b.aadhaarNumber || b.passportNumber || '',
+                                idTypeLabel: '',
+                                idFront: '',
+                                idFrontName: '',
+                                idBack: '',
+                                idBackName: '',
                                 companyName: b.companyName || '',
                                 gstNumber: b.gstNumber || '',
                               })),
@@ -10568,6 +10645,16 @@ export default function CheckInFormView({
                                       if (m.idNumber) {
                                         setIdType(m.idType);
                                         setIdNumber(m.idNumber);
+                                        setIdTypeLabel(m.idTypeLabel || '');
+                                      }
+                                      // Reuse the ID photos saved in the guest's profile / last stay
+                                      if (m.idFront) {
+                                        setIdProofFileData(m.idFront);
+                                        setIdProofFileName(m.idFrontName || 'Saved ID (front)');
+                                      }
+                                      if (m.idBack) {
+                                        setIdProofBackFileData(m.idBack);
+                                        setIdProofBackFileName(m.idBackName || 'Saved ID (back)');
                                       }
                                       setGuestSearchTerm('');
                                       showToast(`Auto-filled guest profile: ${m.name}`, 'success');
@@ -10756,11 +10843,21 @@ export default function CheckInFormView({
                           className="w-full px-3 py-2 border border-[#DCE3EC] rounded-xl text-xs font-bold bg-white"
                         >
                           <option value="Aadhaar">Aadhaar Card</option>
+                          <option value="PAN">PAN Card</option>
                           <option value="Passport">Passport</option>
                           <option value="Driving License">Driving Licence</option>
                           <option value="Voter ID">Voter ID</option>
-                          <option value="Other">Other Gov ID</option>
+                          <option value="Other">Other / Custom ID</option>
                         </select>
+                        {idType === 'Other' && (
+                          <input
+                            type="text"
+                            value={idTypeLabel}
+                            onChange={e => setIdTypeLabel(e.target.value)}
+                            placeholder="ID name (e.g. Company ID, Ration Card)"
+                            className="w-full mt-1 px-3 py-1.5 border border-[#DCE3EC] rounded-xl text-[11px] bg-white"
+                          />
+                        )}
                       </div>
                       <div className="space-y-1">
                         <label className="text-xs font-bold text-[#263449] block">ID Number / Ref</label>
@@ -10802,6 +10899,93 @@ export default function CheckInFormView({
                           className="w-full px-3 py-2 border border-[#DCE3EC] rounded-xl text-xs font-mono bg-white"
                         />
                       </div>
+                    </div>
+
+                    {/* Row 4b: ID proof photos (front / back) — saved with the stay and in the guest's profile */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      {([
+                        {
+                          side: 'front' as const,
+                          label: idType === 'Aadhaar' ? 'Aadhaar Front (Photo side)' : 'ID Photo (Front)',
+                          name: idProofFileName,
+                          data: idProofFileData,
+                          setName: setIdProofFileName,
+                          setData: setIdProofFileData,
+                        },
+                        {
+                          side: 'back' as const,
+                          label: idType === 'Aadhaar' ? 'Aadhaar Back (Address side)' : 'ID Photo (Back, optional)',
+                          name: idProofBackFileName,
+                          data: idProofBackFileData,
+                          setName: setIdProofBackFileName,
+                          setData: setIdProofBackFileData,
+                        },
+                      ]).map(slot => {
+                        const inputId = `guest-id-photo-${slot.side}`;
+                        const isImage = slot.data.startsWith('data:image') || slot.data.startsWith('/api/media/');
+                        return (
+                          <div key={slot.side} className="space-y-1">
+                            <label className="text-xs font-bold text-[#263449] block">{slot.label}</label>
+                            <input
+                              id={inputId}
+                              type="file"
+                              accept="image/*,.pdf"
+                              className="hidden"
+                              onChange={e => {
+                                const file = e.target.files?.[0];
+                                e.target.value = '';
+                                if (!file) return;
+                                slot.setName(file.name);
+                                void readFileAsCompressedDataUrl(file)
+                                  .then(dataUrl => {
+                                    slot.setData(dataUrl);
+                                    showToast(`ID ${slot.side} attached: ${file.name}`, 'success');
+                                  })
+                                  .catch(() => showToast('Could not read this file. Please try another photo.', 'error'));
+                              }}
+                            />
+                            {slot.data ? (
+                              <div className="flex items-center gap-3 p-2 border border-emerald-300 bg-emerald-50/60 rounded-xl">
+                                {isImage ? (
+                                  <img src={slot.data} alt={slot.label} className="w-20 h-14 object-cover rounded-lg border border-emerald-200 bg-white" />
+                                ) : (
+                                  <div className="w-20 h-14 rounded-lg border border-emerald-200 bg-white flex items-center justify-center text-[10px] font-bold text-emerald-800">PDF</div>
+                                )}
+                                <div className="flex-1 min-w-0">
+                                  <div className="text-[11px] font-bold text-emerald-800 truncate">{slot.name || 'ID attached'}</div>
+                                  <div className="flex gap-2 mt-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => document.getElementById(inputId)?.click()}
+                                      className="text-[10px] font-bold text-[#263449] underline cursor-pointer"
+                                    >
+                                      Replace
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        slot.setName('');
+                                        slot.setData('');
+                                      }}
+                                      className="text-[10px] font-bold text-rose-700 underline cursor-pointer"
+                                    >
+                                      Remove
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => document.getElementById(inputId)?.click()}
+                                className="w-full px-3 py-3 border-2 border-dashed border-[#DCE3EC] hover:border-[#C49A3A] rounded-xl text-[11px] font-bold text-[#263449] bg-white hover:bg-[#FDF8ED] cursor-pointer"
+                              >
+                                📷 Take photo / Upload ID ({slot.side === 'front' ? 'front' : 'back'})
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
 
                     {/* Row 5: Coming From | Going To | Tour Number */}
@@ -10846,6 +11030,9 @@ export default function CheckInFormView({
                           onClick={() => {
                             setIdProofFileName('');
                             setIdProofFileData('');
+                            setIdProofBackFileName('');
+                            setIdProofBackFileData('');
+                            setIdTypeLabel('');
                           }}
                           className="text-slate-600 hover:underline font-bold cursor-pointer"
                         >

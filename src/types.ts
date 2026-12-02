@@ -616,6 +616,9 @@ export interface GuestCheckIn {
   depositBalance?: number;
   idProofFileName?: string;
   idProofFileData?: string;
+  idProofBackFileName?: string;
+  idProofBackFileData?: string;
+  idTypeLabel?: string;
 
   // Price Override & Occupancy Charges Tracking
   originalRate?: number;

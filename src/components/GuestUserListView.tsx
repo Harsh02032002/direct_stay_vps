@@ -11,6 +11,7 @@ import { showToast } from '../utils/toast';
 import { getPmsData, savePmsData } from '../utils/dummyData';
 import { syncAllToSupabase } from '../utils/supabaseClient';
 import { fetchCustomGuests, syncCustomGuestDiff } from '../utils/customGuestsApi';
+import { findGuestIdImages } from '../utils/guestIdProfile';
 
 export interface RegisteredGuest {
   id: string;
@@ -1620,6 +1621,48 @@ export default function GuestUserListView({
                     <span className="font-mono font-bold text-luxury-brown-900">{selectedGuestForDetails.passportNumber || 'N/A'}</span>
                   </div>
                 </div>
+                {(() => {
+                  // ID saved in the guest's profile (from Check-In / Reservation), else from their latest stay
+                  const idInfo = findGuestIdImages(selectedGuestForDetails.mobile, customGuests as any[], checkins as any[]);
+                  const idTypeName =
+                    idInfo.idType === 'Other' ? idInfo.idTypeLabel || 'Custom ID' : idInfo.idType === 'PAN' ? 'PAN Card' : idInfo.idType;
+                  if (!idInfo.front && !idInfo.back && !idInfo.idNumber) return null;
+                  return (
+                    <div className="pt-2 border-t border-luxury-brown-100 space-y-2">
+                      {idInfo.idNumber && (
+                        <div>
+                          <span className="text-luxury-brown-400 block text-[10px]">{idTypeName || 'ID'} Number</span>
+                          <span className="font-mono font-bold text-luxury-brown-900">{idInfo.idNumber}</span>
+                        </div>
+                      )}
+                      {(idInfo.front || idInfo.back) && (
+                        <div className="grid grid-cols-2 gap-2">
+                          {[
+                            { label: 'ID Front', src: idInfo.front },
+                            { label: 'ID Back', src: idInfo.back },
+                          ]
+                            .filter((x) => x.src)
+                            .map((x) => (
+                              <a key={x.label} href={x.src} target="_blank" rel="noreferrer" className="block">
+                                <span className="text-luxury-brown-400 block text-[10px] mb-1">{x.label}</span>
+                                {String(x.src).startsWith('data:application/pdf') ? (
+                                  <span className="block px-2 py-3 text-center rounded-lg border border-luxury-brown-200 bg-white font-bold">
+                                    Open PDF
+                                  </span>
+                                ) : (
+                                  <img
+                                    src={x.src}
+                                    alt={x.label}
+                                    className="w-full h-24 object-cover rounded-lg border border-luxury-brown-200 bg-white"
+                                  />
+                                )}
+                              </a>
+                            ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
                 {selectedGuestForDetails.address && (
                   <div className="pt-2 border-t border-luxury-brown-100">
                     <span className="text-luxury-brown-400 block text-[10px]">Permanent Address</span>
