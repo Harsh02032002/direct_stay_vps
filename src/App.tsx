@@ -46,7 +46,6 @@ import CashHandoverView from './components/CashHandoverView';
 import StaffManagementView from './components/StaffManagementView';
 import GuestUserListView from './components/GuestUserListView';
 import AuditLogsView from './components/AuditLogsView';
-import OtaManagerView from './components/OtaManagerView';
 import SuperAdminHub from './components/SuperAdminHub';
 import HotelOwnerView, { type HotelOwnerSubTab } from './components/HotelOwnerView';
 import ProfileSettingsView from './components/ProfileSettingsView';
@@ -4258,18 +4257,6 @@ export default function App() {
           <AuditLogsView
             auditLogs={currentRole === 'SuperAdmin' ? rawAuditLogs : auditLogs}
             hotelName={currentRole === 'SuperAdmin' ? 'All SaaS Properties' : hotelSettings.name}
-          />
-        );
-      case 'otaManager':
-        return (
-          <OtaManagerView
-            bookings={bookings}
-            rooms={rooms}
-            currentRole={currentRole}
-            selectedHotelId={selectedHotelId}
-            onUpdateBookings={handleUpdateBookings}
-            onUpdateRooms={handleUpdateRooms}
-            onAddAuditLog={handleAddAuditLogDirectly}
           />
         );
       case 'finance':

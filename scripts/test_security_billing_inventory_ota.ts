@@ -350,15 +350,14 @@ async function runTests() {
   });
 
   // ---------------------------------------------------------------------------
-  // 4. PRIORITY 4 — OTA SIMULATION / SANDBOX MODE & HOTEL SCOPING
+  // 4. PRIORITY 4 — LIVE OTA CHANNEL MANAGER MODULE & HOTEL SCOPING
   // ---------------------------------------------------------------------------
-  const otaCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/OtaManagerView.tsx'), 'utf8');
+  const otaCode = fs.readFileSync(path.resolve(process.cwd(), 'src/pms-integrated/modules/OtaManagerModule.tsx'), 'utf8');
 
-  check('4.1 OtaManagerView clearly labels Simulation / Sandbox Mode, uses "Simulated (Sandbox)" status, keeps unconfigured providers Disconnected, and scopes state by selectedHotelId', () => {
-    assert(otaCode.includes('OTA Simulation / Sandbox Environment'), 'OtaManagerView missing Simulation / Sandbox disclosure banner');
-    assert(otaCode.includes("status: 'Simulated (Sandbox)' | 'Disconnected' | 'Pending'"), 'OtaManagerView status type still uses fake Connected status');
-    assert(!otaCode.includes("status === 'Connected'"), 'OtaManagerView still contains fake status === Connected check');
-    assert(otaCode.includes('hotelSandboxMap[selectedHotelId]'), 'OtaManagerView sandbox state is not scoped by selectedHotelId');
+  check('4.1 Live OtaManagerModule scopes channel operations by selectedHotelId and integrates AiosellChannelPanel', () => {
+    assert(otaCode.includes('selectedHotelId'), 'OtaManagerModule missing selectedHotelId tenant scoping');
+    assert(otaCode.includes('AiosellChannelPanel'), 'OtaManagerModule missing AiosellChannelPanel integration');
+    assert(otaCode.includes('onToggleChannelConnection'), 'OtaManagerModule missing explicit channel connection toggle');
   });
 
   console.log('\n================================================================');
