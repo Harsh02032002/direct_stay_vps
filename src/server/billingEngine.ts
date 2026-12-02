@@ -640,10 +640,18 @@ export function computeAuthoritativePosBill(params: {
       );
 
     let catalogUnitPrice = 0;
+    const rawVariantName =
+      rawLine.variantName !== undefined && rawLine.variantName !== null && String(rawLine.variantName).trim() !== ''
+        ? String(rawLine.variantName)
+        : rawLine.variant !== undefined && rawLine.variant !== null && String(rawLine.variant).trim() !== ''
+        ? String(rawLine.variant)
+        : rawLine.selectedVariant !== undefined && rawLine.selectedVariant !== null && String(rawLine.selectedVariant).trim() !== ''
+        ? String(rawLine.selectedVariant)
+        : undefined;
     if (menuItem) {
       const variants: AnyRec[] = Array.isArray(menuItem.variants) ? menuItem.variants : [];
-      const matchedVariant = rawLine.variantName
-        ? variants.find((v) => String(v?.name || '').trim().toLowerCase() === String(rawLine.variantName).trim().toLowerCase())
+      const matchedVariant = rawVariantName
+        ? variants.find((v) => String(v?.name || '').trim().toLowerCase() === rawVariantName.trim().toLowerCase())
         : null;
       if (matchedVariant && matchedVariant.price !== undefined && matchedVariant.price !== null && Number(matchedVariant.price) === 0) {
         const addonExtra = getConfiguredMenuUnitPrice(
@@ -655,17 +663,24 @@ export function computeAuthoritativePosBill(params: {
       } else {
         catalogUnitPrice = getConfiguredMenuUnitPrice(
           menuItem as any,
-          rawLine.variantName,
+          rawVariantName,
           Array.isArray(rawLine.addons) ? rawLine.addons : undefined
         ).configuredUnitPrice;
       }
     }
 
-    const clientUnitPrice = r2(rawLine.unitPrice ?? rawLine.price ?? catalogUnitPrice);
+    const rawClientPrice =
+      rawLine.unitPrice !== undefined && rawLine.unitPrice !== null && rawLine.unitPrice !== ''
+        ? rawLine.unitPrice
+        : rawLine.price !== undefined && rawLine.price !== null && rawLine.price !== ''
+        ? rawLine.price
+        : undefined;
+    const hasValidClientPrice = rawClientPrice !== undefined && Number.isFinite(Number(rawClientPrice));
+    const clientUnitPrice = hasValidClientPrice ? r2(rawClientPrice) : catalogUnitPrice;
     const effectiveUnitPrice =
       menuItem && !params.allowManualPriceOverride
         ? catalogUnitPrice
-        : rawLine.unitPrice !== undefined && Number.isFinite(Number(rawLine.unitPrice))
+        : hasValidClientPrice
         ? Math.max(0, clientUnitPrice)
         : catalogUnitPrice;
 
@@ -684,7 +699,7 @@ export function computeAuthoritativePosBill(params: {
     lineDetails.push({
       itemId: menuItem?.id || rawLine.itemId,
       itemName: String(menuItem?.name || rawLine.itemName || rawLine.name || `Item #${idx + 1}`),
-      variantName: rawLine.variantName,
+      variantName: rawVariantName,
       quantity: qty,
       catalogUnitPrice,
       unitPrice: effectiveUnitPrice,

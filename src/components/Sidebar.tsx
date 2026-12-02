@@ -53,7 +53,9 @@ import {
   DIRECTSTAY_PMS_SIDEBAR_TREE,
   SidebarMenuNode,
   SidebarNavTarget,
+  buildSidebarSubNavSections,
   filterSidebarTreeByAllowedTabs,
+  getFirstSidebarLeafNode,
   isSidebarBranchActive,
   isSidebarLeafActive,
 } from '../utils/sidebarNavigation';
@@ -209,11 +211,13 @@ export default function Sidebar({
 }: SidebarProps) {
   const [rbacMatrix] = useRbacMatrix();
   const [isCollapsed, setIsCollapsed] = useState(false);
+  const [isSubPanelCollapsed, setIsSubPanelCollapsed] = useState(false);
+  const [selectedPanelModuleId, setSelectedPanelModuleId] = useState<string | null>(null);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [hotelPickerOpen, setHotelPickerOpen] = useState(false);
   const [lastSelectedSidebarId, setLastSelectedSidebarId] = useState<string | null>(null);
 
-  // Track expanded collapsible branches (top-level & nested inside Front Office)
+  // Track expanded collapsible branches (used in mobile slide-over drawer)
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({
     'front-office': true,
     'fo-availability': false,
@@ -329,23 +333,73 @@ export default function Sidebar({
     ]
   );
 
-  // Automatically open parent branch when active route changes
+  // Automatically sync active parent branch (both for desktop Sub-Nav Panel and mobile drawer)
   useEffect(() => {
     const nextExpanded: Record<string, boolean> = {};
+    let matchedTopBranchId: string | null = null;
+    let matchedTopLeafId: string | null = null;
+
+    // Prefer keeping the currently selected parent module if it still matches the active route
+    const currentSelectedNode = selectedPanelModuleId
+      ? visiblePmsTree.find((n) => n.id === selectedPanelModuleId)
+      : null;
+    if (
+      currentSelectedNode?.children?.length &&
+      isSidebarBranchActive(currentSelectedNode, navSnapshot)
+    ) {
+      matchedTopBranchId = currentSelectedNode.id;
+    }
+
     for (const topNode of visiblePmsTree) {
       if (topNode.children?.length && isSidebarBranchActive(topNode, navSnapshot)) {
+        if (!matchedTopBranchId) matchedTopBranchId = topNode.id;
         nextExpanded[topNode.id] = true;
         for (const child of topNode.children) {
           if (child.children?.length && isSidebarBranchActive(child, navSnapshot)) {
             nextExpanded[child.id] = true;
           }
         }
+      } else if (!topNode.children?.length && isSidebarLeafActive(topNode, navSnapshot)) {
+        matchedTopLeafId = topNode.id;
       }
     }
+
     if (Object.keys(nextExpanded).length > 0) {
       setExpandedIds((prev) => ({ ...prev, ...nextExpanded }));
     }
-  }, [activeTab, frontDeskSubTab, roomSubTab, housekeepingSubTab, otaSubTab, reportsSubTab, financeSubTab, staffSubTab, invoiceSubTab, profileSection]);
+
+    if (matchedTopBranchId) {
+      setSelectedPanelModuleId(matchedTopBranchId);
+    } else if (matchedTopLeafId) {
+      setSelectedPanelModuleId(null);
+    }
+  }, [activeTab, frontDeskSubTab, roomSubTab, housekeepingSubTab, otaSubTab, reportsSubTab, financeSubTab, staffSubTab, invoiceSubTab, inventorySubTab, profileSection, lastSelectedSidebarId, visiblePmsTree]);
+
+  const activePanelModule = useMemo(() => {
+    if (!selectedPanelModuleId) return null;
+    const found = visiblePmsTree.find(
+      (n) => n.id === selectedPanelModuleId && Boolean(n.children && n.children.length > 0)
+    );
+    return found || null;
+  }, [selectedPanelModuleId, visiblePmsTree]);
+
+  const subNavSections = useMemo(
+    () => (activePanelModule ? buildSidebarSubNavSections(activePanelModule) : []),
+    [activePanelModule]
+  );
+
+  // Strictly resolve a single highlighted top-level node on the dark primary rail
+  const activePrimaryNodeId = useMemo(() => {
+    if (activePanelModule) return activePanelModule.id;
+    const directLeaf = visiblePmsTree.find(
+      (n) => !n.children?.length && isSidebarLeafActive(n, navSnapshot)
+    );
+    if (directLeaf) return directLeaf.id;
+    const branch = visiblePmsTree.find(
+      (n) => Boolean(n.children?.length) && isSidebarBranchActive(n, navSnapshot)
+    );
+    return branch?.id || null;
+  }, [activePanelModule, visiblePmsTree, navSnapshot]);
 
   const activeHotel = hotels.find((h) => h.id === selectedHotelId) || hotels[0];
   const hotelCitySnippet = useMemo(() => {
@@ -573,8 +627,77 @@ export default function Sidebar({
   }
 
   // ============================================================================
-  // 2. REDESIGNED DIRECTSTAY PMS SIDEBAR (EXACT RETROD STRUCTURE + DIRECTSTAY THEME)
+  // 2. DIRECTSTAY PMS DUAL-SIDEBAR (DARK ESPRESSO RAIL + WHITE SUB-NAV PANEL)
   // ============================================================================
+  const handlePrimaryModuleClick = (node: SidebarMenuNode) => {
+    const hasChildren = Boolean(node.children && node.children.length > 0);
+    if (hasChildren) {
+      // Re-clicking the currently selected parent module toggles the white Sub-Nav Panel open/closed
+      if (selectedPanelModuleId === node.id) {
+        setIsSubPanelCollapsed((prev) => !prev);
+        return;
+      }
+      setSelectedPanelModuleId(node.id);
+      setIsSubPanelCollapsed(false);
+      // If user is not already inside this module, land cleanly on its primary sub-page
+      if (!isSidebarBranchActive(node, navSnapshot)) {
+        const firstLeaf = getFirstSidebarLeafNode(node);
+        if (firstLeaf?.target) {
+          applyNavigationTarget(firstLeaf.id, firstLeaf.target);
+        }
+      }
+      return;
+    }
+
+    if (node.target) {
+      // Standalone POS opens in a new browser tab without closing the current PMS panel
+      if (!node.target.openInNewTab) {
+        setSelectedPanelModuleId(null);
+      }
+      applyNavigationTarget(node.id, node.target);
+    }
+  };
+
+  const renderPrimaryRailNode = (node: SidebarMenuNode): React.ReactNode => {
+    const hasChildren = Boolean(node.children && node.children.length > 0);
+    const isActive = activePrimaryNodeId === node.id;
+
+    return (
+      <button
+        key={node.id}
+        type="button"
+        onClick={() => handlePrimaryModuleClick(node)}
+        title={isCollapsed ? node.label : undefined}
+        data-testid={`primary-nav-${node.id}`}
+        className={`group w-full flex items-center ${
+          isCollapsed ? 'justify-center px-2 py-2.5' : 'justify-between px-3 py-2.5'
+        } rounded-xl text-[13px] transition-all cursor-pointer ${
+          isActive
+            ? 'bg-gradient-to-r from-[#DFB962] via-[#CEA346] to-[#BE9032] text-[#17120F] font-bold shadow-sm'
+            : 'text-[#D8CBB8] hover:bg-[#221A14] hover:text-[#FBF4E0] font-medium'
+        }`}
+      >
+        <span className="flex items-center gap-2.5 min-w-0">
+          {renderSidebarIcon(node.iconKey, isActive)}
+          {!isCollapsed && <span className="truncate">{node.label}</span>}
+        </span>
+        {!isCollapsed && hasChildren && (
+          <ChevronRight
+            className={`w-3.5 h-3.5 shrink-0 transition-colors ${
+              isActive
+                ? 'text-[#17120F]/80'
+                : 'text-[#8C7355] group-hover:text-[#DFB962]'
+            }`}
+          />
+        )}
+        {!isCollapsed && !hasChildren && isActive && (
+          <Pin className="w-3.5 h-3.5 text-[#17120F]/80 shrink-0 rotate-45" />
+        )}
+      </button>
+    );
+  };
+
+  // Mobile slide-over drawer keeps full expandable tree for narrow touchscreens
   const renderMenuNode = (node: SidebarMenuNode, depth = 0): React.ReactNode => {
     const hasChildren = Boolean(node.children && node.children.length > 0);
     const branchActive = isSidebarBranchActive(node, navSnapshot);
@@ -582,16 +705,14 @@ export default function Sidebar({
     const isExpanded = Boolean(expandedIds[node.id]);
 
     if (hasChildren) {
-      // Nested expandable group (e.g. Availability / Guest Status inside Front Office) vs top-level expandable
       const isNestedGroup = depth > 0;
       return (
         <div key={node.id} className={isNestedGroup ? 'pt-0.5' : ''}>
           <button
             type="button"
             onClick={() => toggleBranch(node.id)}
-            title={isCollapsed ? node.label : undefined}
             className={`group w-full flex items-center ${
-              isCollapsed ? 'justify-center px-2 py-2.5' : isNestedGroup ? 'justify-between pl-3 pr-2.5 py-2' : 'justify-between px-3 py-2.5'
+              isNestedGroup ? 'justify-between pl-3 pr-2.5 py-2' : 'justify-between px-3 py-2.5'
             } rounded-xl text-[13px] transition-all cursor-pointer ${
               branchActive
                 ? 'bg-[#261D16] text-[#F5D88A] font-semibold'
@@ -600,18 +721,16 @@ export default function Sidebar({
           >
             <span className="flex items-center gap-2.5 min-w-0">
               {renderSidebarIcon(node.iconKey, false)}
-              {!isCollapsed && <span className="truncate">{node.label}</span>}
+              <span className="truncate">{node.label}</span>
             </span>
-            {!isCollapsed && (
-              isExpanded ? (
-                <ChevronDown className="w-3.5 h-3.5 text-[#A89376] shrink-0" />
-              ) : (
-                <ChevronRight className="w-3.5 h-3.5 text-[#A89376] shrink-0" />
-              )
+            {isExpanded ? (
+              <ChevronDown className="w-3.5 h-3.5 text-[#A89376] shrink-0" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5 text-[#A89376] shrink-0" />
             )}
           </button>
 
-          {!isCollapsed && isExpanded && (
+          {isExpanded && (
             <div
               className={
                 isNestedGroup
@@ -626,7 +745,6 @@ export default function Sidebar({
       );
     }
 
-    // Leaf item (Top-level direct item, Front Office child, or nested Availability/Guest Status child)
     const isDeepLeaf = depth >= 2;
     const isSubLeaf = depth === 1;
 
@@ -635,11 +753,8 @@ export default function Sidebar({
         key={node.id}
         type="button"
         onClick={() => node.target && applyNavigationTarget(node.id, node.target)}
-        title={isCollapsed ? node.label : undefined}
         className={`group w-full flex items-center ${
-          isCollapsed
-            ? 'justify-center px-2 py-2.5'
-            : isDeepLeaf
+          isDeepLeaf
             ? 'justify-between px-2.5 py-1.5 text-[12.5px]'
             : isSubLeaf
             ? 'justify-between px-3 py-2 text-[12.5px]'
@@ -652,9 +767,9 @@ export default function Sidebar({
       >
         <span className="flex items-center gap-2.5 min-w-0">
           {!isDeepLeaf && renderSidebarIcon(node.iconKey, leafActive)}
-          {!isCollapsed && <span className="truncate">{node.label}</span>}
+          <span className="truncate">{node.label}</span>
         </span>
-        {!isCollapsed && leafActive && (
+        {leafActive && (
           <Pin className="w-3.5 h-3.5 text-[#17120F]/80 shrink-0 rotate-45" />
         )}
       </button>
@@ -726,19 +841,22 @@ export default function Sidebar({
   return (
     <>
       {/* ==================================================================== */}
-      {/* DESKTOP & TABLET LEFT SIDEBAR                                        */}
+      {/* DESKTOP & TABLET DUAL SIDEBAR: DARK PRIMARY RAIL + WHITE SUB-NAV     */}
       {/* ==================================================================== */}
       <aside
         data-testid="directstay-pms-sidebar"
         className={`${
-          isCollapsed ? 'w-[72px]' : 'w-[248px]'
+          isCollapsed ? 'w-[68px]' : 'w-[216px]'
         } bg-[#17120F] text-[#E6DCD2] hidden md:flex flex-col justify-between shrink-0 select-none border-r border-[#2B211A] h-screen sticky top-0 transition-all duration-200 z-30 no-print`}
       >
         {/* Top Brand Row + Collapse Toggle */}
         <div className="h-16 px-3.5 border-b border-[#2B211A] flex items-center justify-between gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => applyNavigationTarget('dashboard', { activeTab: 'dashboard' })}
+            onClick={() => {
+              setSelectedPanelModuleId(null);
+              applyNavigationTarget('dashboard', { activeTab: 'dashboard' });
+            }}
             className="flex items-center gap-2.5 min-w-0 cursor-pointer text-left"
           >
             {activeHotel?.logoUrl ? (
@@ -781,12 +899,12 @@ export default function Sidebar({
         {/* Property Selector Card */}
         {renderPropertySelectorCard()}
 
-        {/* Scrollable Navigation Tree — Strictly ONLY Approved Menu Items */}
+        {/* Clean Top-Level Primary Modules */}
         <nav
           aria-label="DirectStay PMS Navigation"
           className="flex-1 overflow-y-auto px-2.5 py-2 space-y-0.5 scrollbar-thin"
         >
-          {visiblePmsTree.map((node) => renderMenuNode(node, 0))}
+          {visiblePmsTree.map((node) => renderPrimaryRailNode(node))}
         </nav>
 
         {/* Compact Session Footer */}
@@ -827,6 +945,91 @@ export default function Sidebar({
           )}
         </div>
       </aside>
+
+      {/* Secondary Categorized White Sub-Nav Panel (DirectStay Espresso & Gold Accent) */}
+      {activePanelModule && subNavSections.length > 0 && !isSubPanelCollapsed && (
+        <aside
+          data-testid="directstay-pms-subnav-panel"
+          aria-label={`${activePanelModule.label} Sub-Navigation`}
+          className="hidden md:flex flex-col w-[228px] bg-white border-r border-[#DCE3EC] h-screen sticky top-0 shrink-0 select-none z-20 no-print"
+        >
+          {/* Sub-Nav Header (Flush h-16 alignment with DirectStay top bar) */}
+          <div className="h-16 px-4 border-b border-[#DCE3EC] flex items-center justify-between gap-2 shrink-0 bg-white">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-7 h-7 rounded-lg bg-[#FDF6E7] border border-[#EED9A4] flex items-center justify-center shrink-0">
+                {renderSidebarIcon(activePanelModule.iconKey, false)}
+              </div>
+              <div className="min-w-0">
+                <div className="text-[13px] font-bold text-[#17120F] truncate leading-tight">
+                  {activePanelModule.label}
+                </div>
+                <div className="text-[10px] font-medium text-[#7B8794] truncate">
+                  Sub-menus
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsSubPanelCollapsed(true)}
+              title="Hide sub-menu panel"
+              aria-label="Hide sub-menu panel"
+              className="p-1.5 rounded-lg text-[#7B8794] hover:text-[#17120F] hover:bg-[#F4F6F9] transition cursor-pointer shrink-0"
+            >
+              <ChevronsLeft className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Categorized Sub-Menu Groups */}
+          <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-4 scrollbar-thin">
+            {subNavSections.map((section) => (
+              <div key={section.id}>
+                <div className="px-2.5 mb-1.5 text-[10px] font-bold uppercase tracking-[0.08em] text-[#7B8794] truncate">
+                  {section.title}
+                </div>
+                <div className="space-y-0.5">
+                  {section.items.map((leaf) => {
+                    const isLeafActive = isSidebarLeafActive(leaf, navSnapshot);
+                    return (
+                      <button
+                        key={leaf.id}
+                        type="button"
+                        onClick={() => leaf.target && applyNavigationTarget(leaf.id, leaf.target)}
+                        title={leaf.label}
+                        data-testid={`subnav-item-${leaf.id}`}
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[13px] transition-all cursor-pointer text-left ${
+                          isLeafActive
+                            ? 'bg-[#FDF6E7] text-[#8B6418] font-semibold border border-[#EED9A4] shadow-[0_1px_2px_rgba(196,154,58,0.08)]'
+                            : 'text-[#334155] hover:bg-[#F8FAFC] hover:text-[#17120F] border border-transparent font-medium'
+                        }`}
+                      >
+                        <span className="truncate min-w-0">{leaf.label}</span>
+                        {isLeafActive && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#C49A3A] shrink-0" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </nav>
+        </aside>
+      )}
+
+      {/* Slim Re-Open Strip when User Manually Hides the Sub-Nav Panel */}
+      {activePanelModule && subNavSections.length > 0 && isSubPanelCollapsed && (
+        <div className="hidden md:flex flex-col items-center w-8 bg-white border-r border-[#DCE3EC] h-screen sticky top-0 shrink-0 z-20 pt-4 no-print">
+          <button
+            type="button"
+            onClick={() => setIsSubPanelCollapsed(false)}
+            title={`Show ${activePanelModule.label} sub-menus`}
+            aria-label={`Show ${activePanelModule.label} sub-menus`}
+            className="p-1.5 rounded-lg text-[#8B6418] bg-[#FDF6E7] border border-[#EED9A4] hover:bg-[#F8EACA] transition cursor-pointer"
+          >
+            <ChevronsRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* ==================================================================== */}
       {/* MOBILE TOP BAR + RESPONSIVE FULL-TREE SLIDE-OVER DRAWER              */}

@@ -267,6 +267,7 @@ export interface InvoiceRecord {
   isSeparateInvoice?: boolean;
   isFoodRoomSplitSettled?: boolean;
   parentInvoiceId?: string;
+  isFinalInvoice?: boolean;
   invoiceStatus?: 'Draft' | 'Generated' | 'Finalized' | 'Cancelled' | 'Superseded';
   invoiceType?: string;
   invoiceSeries?: 'GST' | 'NON_GST';

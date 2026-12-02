@@ -117,8 +117,9 @@ const BASE_CSS = `
 `;
 
 // ---------------------------------------------------------------------------
-// BOOKING CONFIRMATION & INVOICE (Exact High-Readability Corporate UI Layout)
-// Matches "Hotel Grant Heights" specification cleanly while strictly preserving all date logic
+// TAX INVOICE / CHECK-OUT BILL (Exact "HOTEL M M PRESTIGE" Classic Ledger Box Layout)
+// Preserves 100% of GST/Non-GST rules, multi-slab GST, Credit Notes, Superseded markers,
+// Separate Food Bills (itemized dishes + Unit Rate), and POS Food Bill # summaries.
 // ---------------------------------------------------------------------------
 export function renderInvoiceHtml(d: InvoicePrintData): string {
   const b = d.bill;
@@ -132,43 +133,52 @@ export function renderInvoiceHtml(d: InvoicePrintData): string {
       (isCreditNote && Math.abs(Number(b.totalTax || 0)) > 0)
   );
   const h = d.hotel;
-  const signedMoney = (v: number) => {
+
+  const fmtRs = (v: number, withDot = false) => {
     const n = Number(v) || 0;
-    if (Math.abs(n) < 0.005) return 'Rs. 0.00';
-    return n < 0 ? `- Rs. ${money(Math.abs(n))}` : `Rs. ${money(n)}`;
+    const prefix = withDot ? 'Rs.' : 'Rs';
+    if (Math.abs(n) < 0.005) return `${prefix} 0.00`;
+    return n < 0 ? `-${prefix} ${money(Math.abs(n))}` : `${prefix} ${money(n)}`;
   };
+  const fmtPlain = (v: number) => {
+    const n = Number(v) || 0;
+    if (Math.abs(n) < 0.005) return '0.00';
+    return n < 0 ? `-${money(Math.abs(n))}` : money(n);
+  };
+
   const origInvoiceRef =
     d.originalInvoiceNumber ||
     (isCreditNote && String(d.invoiceNumber || '').toUpperCase().startsWith('CN/')
       ? String(d.invoiceNumber).slice(3)
       : '');
 
-  const addressLine = String(h.address || '')
+  const addressLinesHtml = String(h.address || '')
     .split(/\n/)
-    .map(x => x.trim())
+    .map((l) => l.trim())
     .filter(Boolean)
-    .join(', ');
+    .map((l) => `<div>${esc(l)}</div>`)
+    .join('');
 
-  const guestLocation =
-    [d.guestCity, d.guestState].filter(Boolean).join(', ') ||
-    (d.guestAddress ? String(d.guestAddress).split(/\n|,/)[0]?.trim() : '') ||
+  const hotelGstin = String(h.gstNumber || (h as { gstin?: string }).gstin || '').trim();
+  const derivedPan =
+    h.panNumber ||
+    (isTax && hotelGstin.length >= 12
+      ? hotelGstin.slice(2, 12).toUpperCase()
+      : '');
+
+  const guestAddrParts = String(d.guestAddress || '')
+    .split(/\n|,(?=\s*[A-Za-z])/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  if (guestAddrParts.length === 0) {
+    const cityState = [d.guestCity, d.guestState].filter(Boolean).join(', ');
+    if (cityState) guestAddrParts.push(cityState);
+  }
+  const placeOfSupply =
     d.placeOfSupply ||
-    'India';
-
-  const formatCleanTime = (dt?: string) => {
-    if (!dt) return '—';
-    const trimmed = dt.trim();
-    const m = trimmed.match(/^(\d{1,2}[\s-][A-Za-z]{3}[\s-]\d{4})\s+(.+)$/);
-    if (m) {
-      const timePart = m[2].trim();
-      if (timePart.startsWith('(') && timePart.endsWith(')')) return trimmed;
-      return `${m[1]} (${timePart})`;
-    }
-    return trimmed;
-  };
-
-  const checkInDisplay = formatCleanTime(d.checkIn);
-  const checkOutDisplay = formatCleanTime(d.checkOut);
+    d.guestCity ||
+    d.guestState ||
+    (String(h.address || '').split(/,|\n/).map((s) => s.trim()).filter(Boolean).slice(-1)[0] || '');
 
   const extractDateToken = (s?: string) => {
     const m = String(s || '').trim().match(/^(\d{1,2}[\s-][A-Za-z]{3}[\s-]\d{4}|\d{4}-\d{2}-\d{2})/);
@@ -178,39 +188,31 @@ export function renderInvoiceHtml(d: InvoicePrintData): string {
     d.checkIn && d.checkOut && extractDateToken(d.checkIn) === extractDateToken(d.checkOut)
   );
   const billableNightsCount = Math.max(1, Number(d.nights) || 1);
-  const durationDisplay =
+  const nightsDisplay =
     d.durationLabel ||
     (d.isHourlyStay && !d.isEarlyCheckOut && billableNightsCount <= 1
-      ? `${d.stayHours ? `${d.stayHours} Hours (Day-Use)` : '1 Day-Use'}`
+      ? d.stayHours
+        ? `${d.stayHours} Hours`
+        : '1'
       : sameDateCheckInOut && billableNightsCount > 1
-      ? `Same-Day Early Check-Out • ${billableNightsCount} Billable Nights`
-      : sameDateCheckInOut
-      ? `${d.stayHours ? `${d.stayHours} Hours (Day-Use)` : '1 Night (Same-Day Check-Out)'}`
-      : `${billableNightsCount} Night${billableNightsCount > 1 ? 's' : ''}`);
+      ? `Same-Day Early Check-Out • ${billableNightsCount} Nights`
+      : String(billableNightsCount));
 
-  const occupantsDisplay =
-    d.adults !== undefined || d.children !== undefined
-      ? `${Number(d.adults || 1)} Adult(s), ${Number(d.children || 0)} Child(ren)`
-      : `${d.pax || 1} Guest(s)`;
+  const paxDisplay =
+    d.pax !== undefined && d.pax !== null && String(d.pax).trim() !== ''
+      ? String(d.pax)
+      : d.adults !== undefined || d.children !== undefined
+      ? String(Math.max(1, Number(d.adults || 1) + Number(d.children || 0)))
+      : '1';
 
-  const shortDates = (cin?: string, cout?: string) => {
-    try {
-      const pIn = String(cin || '').match(/(\d{1,2})[\s-]([A-Za-z]{3}|\d{2})/);
-      const pOut = String(cout || '').match(/(\d{1,2})[\s-]([A-Za-z]{3}|\d{2})/);
-      if (pIn && pOut) return `${pIn[1]}/${pIn[2]} – ${pOut[1]}/${pOut[2]}`;
-      if (pIn) return `${pIn[1]}/${pIn[2]}`;
-    } catch {
-      // fallback
-    }
-    return 'Stay Dates';
-  };
+  const primaryRoomShort = String(d.roomNumber || d.roomLabel || '').replace(/\s*\(.*\)$/, '').trim();
 
-  // Charge lines mapping for ITEMIZED CHARGES table (for Credit Notes, show only reversed charge lines with consistent negative sign)
-  const chargeLines = b.lines.filter(l => l.type === 'charge');
+  // Detect Separate Food Invoice (strictly keeps dish-wise columns + Unit Rate for Separate Food Bills)
+  const chargeLines = b.lines.filter((l) => l.type === 'charge');
   const allChargeLinesAreFood =
     chargeLines.length > 0 &&
     chargeLines.every(
-      l =>
+      (l) =>
         l.kind === 'food' ||
         /Food & Beverage|Food & Restaurant|POS Room Charge|Food Bill|Order #POS/i.test(String(l.description || ''))
     );
@@ -229,7 +231,20 @@ export function renderInvoiceHtml(d: InvoicePrintData): string {
         (allChargeLinesAreFood && Number(b.legacy?.roomCharges || 0) <= 0 && Number(b.legacy?.foodCharges || 0) > 0))
   );
 
-  // Parses actual POS dish name, quantity, unit rate, and order reference from structured fields OR saved ledger descriptions
+  // Title in center of title bar (exact HOTEL M M PRESTIGE: TAX INVOICE / BILL OF SUPPLY)
+  const resolvedDocTitle = isCreditNote
+    ? 'CREDIT NOTE / CHECKOUT REVERSAL'
+    : isSeparateFoodInvoice
+    ? d.documentTitle || (isTax ? 'RESTAURANT & FOOD TAX INVOICE' : 'RESTAURANT & FOOD BILL OF SUPPLY')
+    : d.documentTitle && /ROOM TARIFF/i.test(d.documentTitle)
+    ? d.documentTitle
+    : isTax
+    ? 'TAX INVOICE'
+    : 'BILL OF SUPPLY';
+
+  const isSupersededInv = Boolean(!isCreditNote && d.isSuperseded);
+
+  // Parses actual POS dish name, quantity, unit rate, and order reference for Separate Food Invoices
   const parseFoodLine = (l: (typeof chargeLines)[number]) => {
     const raw = String(l.description || '').trim();
     const orderMatch = raw.match(/\[Order\s*#([^\]]+)\]/i) || raw.match(/Order\s*#([A-Za-z0-9_-]+)/i);
@@ -267,172 +282,354 @@ export function renderInvoiceHtml(d: InvoicePrintData): string {
     return { dishName, qty, unitRate, orderRef };
   };
 
-  // Resolves accurate quantity/nights per charge kind (NEVER blindly applies stay nights to Damage Fines or Food items!)
-  const resolveLineQty = (l: (typeof chargeLines)[number], desc: string): string => {
-    if (l.kind === 'food') {
-      return String(parseFoodLine(l).qty);
-    }
-    if (l.kind === 'room') {
-      const mRoomN = String(l.dateLabel || '').match(/(\d+)\s*Night/i);
-      if (mRoomN) return mRoomN[1];
-      return String(billableNightsCount);
-    }
-    if (l.kind === 'extra_bed' || l.kind === 'extra_person') {
-      const mN = desc.match(/(\d+)\s*N\b/i) || desc.match(/(\d+)\s*Night/i);
-      if (mN) return mN[1];
-      return String(billableNightsCount);
-    }
-    if (l.qty !== undefined && Number(l.qty) > 0) {
-      return String(Math.floor(Number(l.qty)));
-    }
-    const explicitQty = desc.match(/\((\d+)\s*[×x]/i);
-    if (explicitQty) return explicitQty[1];
-    return '1';
-  };
+  // Left & Right Meta Rows (EXACT HOTEL M M PRESTIGE field order & bold emphasis!)
+  const leftMetaRows: Array<{ k: string; v: string; bold?: boolean; rawHtml?: boolean }> = [
+    { k: isCreditNote ? 'Credit Note No.:' : 'Invoice No.:', v: d.invoiceNumber || '—' },
+  ];
+  if (isCreditNote && origInvoiceRef) {
+    leftMetaRows.push({ k: 'Original Invoice:', v: origInvoiceRef });
+  }
+  if (d.reservationNo) {
+    leftMetaRows.push({ k: 'Reservation No.:', v: d.reservationNo });
+  }
+  leftMetaRows.push({ k: 'Guest Name:', v: d.guestName || '—', bold: true });
+  if (d.guestMobile) {
+    leftMetaRows.push({ k: 'Guest Mobile:', v: d.guestMobile, bold: true });
+  }
+  if (guestAddrParts.length > 0) {
+    leftMetaRows.push({
+      k: 'Address:',
+      v: guestAddrParts.map((p) => esc(p)).join('<br/>'),
+      rawHtml: true,
+    });
+  }
+  if (d.companyName) {
+    leftMetaRows.push({ k: 'Company:', v: d.companyName });
+  }
+  if (d.companyGstin && isTax) {
+    leftMetaRows.push({ k: 'Guest GSTIN:', v: d.companyGstin });
+  }
+  if (placeOfSupply) {
+    leftMetaRows.push({ k: 'Place of Supply:', v: placeOfSupply });
+  }
 
-  const itemizedChargeRows = chargeLines.length > 0
-    ? chargeLines.map(l => {
-        const unitLabel = l.roomNumber ? `Room ${esc(l.roomNumber)}` : (d.roomNumber ? `Room ${esc(d.roomNumber)}` : 'Room Unit');
-        const datesLabel = esc(l.dateLabel) || shortDates(d.checkIn, d.checkOut);
-        const lineAmt = isCreditNote ? -Math.abs(Number(l.charges || 0)) : Number(l.charges || 0);
+  const rightMetaRows: Array<{ k: string; v: string }> = [
+    { k: 'Date:', v: d.invoiceDate || '—' },
+    { k: 'Room No:', v: d.roomLabel || d.roomNumber || '—' },
+    { k: 'Pax:', v: paxDisplay },
+    { k: 'Check In:', v: d.checkIn || '—' },
+    { k: 'Check Out:', v: d.checkOut || '—' },
+  ];
+  if (d.plannedCheckOutDate) {
+    rightMetaRows.push({ k: 'Planned Out:', v: d.plannedCheckOutDate });
+  }
+  rightMetaRows.push({ k: 'No. of Night(s):', v: nightsDisplay });
+  if (d.comingFrom) rightMetaRows.push({ k: 'Coming From:', v: d.comingFrom });
+  if (d.goingTo) rightMetaRows.push({ k: 'Going To:', v: d.goingTo });
+  if (d.tourNo) rightMetaRows.push({ k: 'Tour No.:', v: d.tourNo });
 
-        if (isSeparateFoodInvoice) {
-          const parsed = parseFoodLine(l);
-          return `<tr style="border-bottom:1px solid #E5E7EB;">
-            <td style="padding:8px 10px; font-weight:600; color:#111;">
-              ${esc(parsed.dishName)}
-              ${parsed.orderRef ? `<div style="font-size:10px; font-weight:500; color:#555; margin-top:2px;">Order #${esc(parsed.orderRef)}</div>` : ''}
-            </td>
-            <td style="padding:8px 10px; color:#222;">${unitLabel}</td>
-            <td style="padding:8px 10px; text-align:center; color:#333;">${datesLabel}</td>
-            <td style="padding:8px 10px; text-align:center; font-weight:700; color:#111;">${parsed.qty}</td>
-            <td style="padding:8px 10px; text-align:right; color:#222;">Rs. ${money(parsed.unitRate)}</td>
-            <td style="padding:8px 10px; text-align:right; font-weight:700; color:${isCreditNote ? '#991B1B' : '#000'};">${signedMoney(lineAmt)}</td>
-          </tr>`;
-        }
-
-        // Combined / Room stay invoice: preserve actual POS dish names when itemized, and accurate per-kind quantity!
-        const rawDesc = String(l.description || '');
-        const itemDesc = esc(rawDesc).replace(/\n/g, '<br/>');
-        const qtyNights = resolveLineQty(l, rawDesc);
-        return `<tr style="border-bottom:1px solid #E5E7EB;">
-          <td style="padding:8px 10px; font-weight:600; color:#111;">${itemDesc}</td>
-          <td style="padding:8px 10px; color:#222;">${unitLabel}</td>
-          <td style="padding:8px 10px; text-align:center; color:#333;">${datesLabel}</td>
-          <td style="padding:8px 10px; text-align:center; font-weight:600; color:#111;">${qtyNights}</td>
-          <td style="padding:8px 10px; text-align:right; font-weight:700; color:${isCreditNote ? '#991B1B' : '#000'};">${signedMoney(lineAmt)}</td>
-        </tr>`;
-      }).join('')
-    : isSeparateFoodInvoice
-    ? `<tr style="border-bottom:1px solid #E5E7EB;">
-        <td style="padding:8px 10px; font-weight:600; color:#111;">Restaurant &amp; Food Charges</td>
-        <td style="padding:8px 10px; color:#222;">Room ${esc(d.roomNumber || d.roomLabel || '101')}</td>
-        <td style="padding:8px 10px; text-align:center; color:#333;">${esc(d.invoiceDate)}</td>
-        <td style="padding:8px 10px; text-align:center; font-weight:700; color:#111;">1</td>
-        <td style="padding:8px 10px; text-align:right; color:#222;">Rs. ${money(b.taxableAmount || b.grandTotal)}</td>
-        <td style="padding:8px 10px; text-align:right; font-weight:700; color:#000;">${signedMoney(b.taxableAmount || b.grandTotal)}</td>
-      </tr>`
-    : `<tr style="border-bottom:1px solid #E5E7EB;">
-        <td style="padding:8px 10px; font-weight:600; color:#111;">${esc(d.roomType || 'Standard Room')}</td>
-        <td style="padding:8px 10px; color:#222;">Room ${esc(d.roomNumber || d.roomLabel || '101')}</td>
-        <td style="padding:8px 10px; text-align:center; color:#333;">${esc(shortDates(d.checkIn, d.checkOut))}</td>
-        <td style="padding:8px 10px; text-align:center; font-weight:600; color:#111;">${billableNightsCount}</td>
-        <td style="padding:8px 10px; text-align:right; font-weight:700; color:${isCreditNote ? '#991B1B' : '#000'};">${signedMoney(isCreditNote ? -Math.abs(b.netSubtotal ?? b.subtotal ?? b.grandTotal) : (b.taxableAmount || b.grandTotal))}</td>
-      </tr>`;
-
-  // Payment receipts rows (Credit Note strictly distinguishes reversed payments from new collections)
-  const payItems = Array.isArray(b.paymentItems) ? b.paymentItems : [];
-  const revPayItems = Array.isArray(d.reversedPayments) ? d.reversedPayments : [];
-  const paymentRowsHtml = isCreditNote
-    ? (revPayItems.length > 0
-        ? revPayItems.map(p => {
-            const dtLbl = formatDateLabel(p.date) || esc(p.date || d.invoiceDate);
-            return `<tr style="border-bottom:1px solid #E5E7EB;">
-              <td style="padding:6px 8px; color:#222; font-weight:500;">${esc(dtLbl)}</td>
-              <td style="padding:6px 8px; color:#991B1B; font-weight:600;">${esc(p.method || 'Cash')} (Reversed)</td>
-              <td style="padding:6px 8px; text-align:center; color:#555;">${esc(p.reference || p.note || 'Checkout Reversal')}</td>
-              <td style="padding:6px 8px; text-align:right; font-weight:600; color:#991B1B;">${signedMoney(-Math.abs(Number(p.amount || 0)))}</td>
-            </tr>`;
-          }).join('')
-        : `<tr style="border-bottom:1px solid #E5E7EB;">
-            <td style="padding:6px 8px; color:#555;" colspan="3">Checkout invoice reversed via Credit Note (No new payment collected)</td>
-            <td style="padding:6px 8px; text-align:right; font-weight:600; color:#555;">Rs. 0.00</td>
-          </tr>`)
-    : payItems.length > 0
-    ? payItems.map(p => {
-        const dtLbl = formatDateLabel(p.date) || esc(p.date || d.invoiceDate);
-        return `<tr style="border-bottom:1px solid #E5E7EB;">
-          <td style="padding:6px 8px; color:#222; font-weight:500;">${esc(dtLbl)}</td>
-          <td style="padding:6px 8px; color:#000; font-weight:600;">${esc(p.method || 'Cash')}</td>
-          <td style="padding:6px 8px; text-align:center; color:#555;">${esc(p.reference || '—')}</td>
-          <td style="padding:6px 8px; text-align:right; font-weight:600; color:#000;">Rs. ${money(p.amount)}</td>
-        </tr>`;
-      }).join('')
-    : (b.receipts > 0
-        ? `<tr style="border-bottom:1px solid #E5E7EB;">
-            <td style="padding:6px 8px; color:#222; font-weight:500;">${esc(d.invoiceDate)}</td>
-            <td style="padding:6px 8px; color:#000; font-weight:600;">Cash / Desk</td>
-            <td style="padding:6px 8px; text-align:center; color:#555;">—</td>
-            <td style="padding:6px 8px; text-align:right; font-weight:600; color:#000;">Rs. ${money(b.receipts)}</td>
+  const renderMetaTable = (
+    rows: Array<{ k: string; v: string; bold?: boolean; rawHtml?: boolean }>,
+    labelWidth: string
+  ) =>
+    rows
+      .map(
+        (r) =>
+          `<tr>
+            <td style="width:${labelWidth};padding:2.5px 8px 2.5px 0;vertical-align:top;white-space:nowrap;font-weight:${r.bold ? '700' : '400'};color:#111;">${esc(r.k)}</td>
+            <td style="padding:2.5px 0;vertical-align:top;font-weight:${r.bold ? '700' : '400'};color:#111;">${r.rawHtml ? r.v : esc(r.v)}</td>
           </tr>`
-        : `<tr style="border-bottom:1px solid #E5E7EB;">
-            <td style="padding:6px 8px; color:#666;" colspan="3">Payment Due at Front Desk</td>
-            <td style="padding:6px 8px; text-align:right; font-weight:600; color:#666;">Rs. 0.00</td>
-          </tr>`);
+      )
+      .join('');
 
-  // Taxes breakdown label (preserve multi-slab per-rate breakdown instead of summing slabs)
+  // Multi-slab tax rows (NEVER average 12% + 5% into 8.50%!)
   const positiveTaxRows = (b.taxRows || []).filter((r) => Math.abs(Number(r?.rate || 0)) > 0);
-  const taxBreakdownLabel =
-    positiveTaxRows.length > 1
-      ? positiveTaxRows
-          .map((r) => {
-            const rt = Math.abs(Number(r.rate || 0));
-            return `${rt}% (CGST ${(rt / 2).toFixed(2)}%, SGST ${(rt / 2).toFixed(2)}%)`;
-          })
-          .join(' + ')
-      : positiveTaxRows.length === 1
-      ? `CGST ${(Math.abs(Number(positiveTaxRows[0].rate)) / 2).toFixed(2)}%, SGST ${(Math.abs(Number(positiveTaxRows[0].rate)) / 2).toFixed(2)}%`
-      : Math.abs(Number(b.headlineGstRate || 0)) > 0
-      ? `CGST ${(Math.abs(Number(b.headlineGstRate)) / 2).toFixed(2)}%, SGST ${(Math.abs(Number(b.headlineGstRate)) / 2).toFixed(2)}%`
-      : (isTax ? 'CGST 2.50%, SGST 2.50%' : 'Taxes Exempt');
-
-  const isSupersededInv = Boolean(!isCreditNote && d.isSuperseded);
-  const balanceValue = isCreditNote ? 0 : (b.refundDue > 0 ? b.refundDue : b.balance);
-  const statusLabel = isCreditNote
-    ? 'CREDIT NOTE — REVERSAL ISSUED'
-    : isSupersededInv
-    ? 'SUPERSEDED (REVERSED)'
-    : (balanceValue <= 0 ? 'CONFIRMED (PAID)' : 'CONFIRMED');
-  const resolvedDocTitle = isCreditNote
-    ? 'CREDIT NOTE / CHECKOUT REVERSAL'
-    : (d.documentTitle ||
-        (isSeparateFoodInvoice
-          ? isTax
-            ? 'RESTAURANT & FOOD TAX INVOICE'
-            : 'RESTAURANT & FOOD BILL OF SUPPLY'
-          : isTax
-          ? 'BOOKING CONFIRMATION & INVOICE'
-          : 'BOOKING CONFIRMATION & BILL OF SUPPLY'));
   const absGrossSubtotal = Math.abs(Number(b.subtotal || 0));
   const absDiscount = Math.abs(Number(b.discount || 0));
   const absNetSubtotal = Math.abs(Number(b.netSubtotal ?? Math.max(0, absGrossSubtotal - absDiscount)));
   const absTaxableBase = Math.abs(Number(b.taxableAmount || 0));
   const absNonTaxable = isTax ? Math.max(0, Math.round((absNetSubtotal - absTaxableBase) * 100) / 100) : 0;
 
-  const displayGrossSubtotal = isCreditNote ? -absGrossSubtotal : absGrossSubtotal;
-  const displayBaseSubtotal = isCreditNote ? -absNetSubtotal : absNetSubtotal;
-  const displayTaxableBase = isCreditNote ? -absTaxableBase : absTaxableBase;
-  const displayNonTaxable = isCreditNote ? -absNonTaxable : absNonTaxable;
-  const displayTaxTotal = isCreditNote
-    ? -Math.abs(Number(b.totalTax || 0))
-    : Number(b.totalTax || 0);
-  const displayGrandTotal = isCreditNote
-    ? -Math.abs(Number(b.grandTotal || 0))
-    : Number(b.grandTotal || 0);
-  const showDiscountRow = !isCreditNote && absDiscount > 0;
-  const showNonTaxableRow = isTax && absNonTaxable >= 0.01;
-  const showSeparateTaxableRow =
-    isTax && (showNonTaxableRow || Math.abs(absGrossSubtotal - absTaxableBase) >= 0.01);
+  const displayTaxTotal = isCreditNote ? -Math.abs(Number(b.totalTax || 0)) : Number(b.totalTax || 0);
+  const displayGrandTotal = isCreditNote ? -Math.abs(Number(b.grandTotal || 0)) : Number(b.grandTotal || 0);
+  const displayReceipts = isCreditNote ? 0 : Number(b.receipts || 0);
+  const balanceLabel = isCreditNote ? 'Balance' : b.refundDue > 0 ? 'Refund Due' : 'Balance';
+  const balanceValue = isCreditNote ? 0 : b.refundDue > 0 ? b.refundDue : Number(b.balance || 0);
+
+  // Build Ledger Rows (EXACT HOTEL M M PRESTIGE ledger: Charges -> Discount -> Italic CGST/SGST -> Receipts)
+  const ledgerRowsHtmlParts: string[] = [];
+
+  if (isSeparateFoodInvoice) {
+    // Separate Food Bill keeps dish-wise columns (Date | Room | Item / Dish Description | Qty | Unit Rate | Charges | Receipts)
+    const rowsSource = chargeLines.length > 0 ? chargeLines : [];
+    if (rowsSource.length > 0) {
+      for (const l of rowsSource) {
+        const parsed = parseFoodLine(l);
+        const lineAmt = isCreditNote ? -Math.abs(Number(l.charges || 0)) : Number(l.charges || 0);
+        const rm = esc(l.roomNumber || primaryRoomShort);
+        ledgerRowsHtmlParts.push(`<tr>
+          <td style="padding:5px 6px;vertical-align:top;white-space:nowrap;">${esc(l.dateLabel || d.invoiceDate)}</td>
+          <td style="padding:5px 6px;vertical-align:top;">${rm}</td>
+          <td style="padding:5px 6px;vertical-align:top;">${esc(parsed.dishName)}${parsed.orderRef ? `<div style="font-size:10.5px;color:#444;">Order #${esc(parsed.orderRef)}</div>` : ''}</td>
+          <td style="padding:5px 6px;vertical-align:top;text-align:center;">${parsed.qty}</td>
+          <td style="padding:5px 6px;vertical-align:top;text-align:right;white-space:nowrap;">Rs. ${money(parsed.unitRate)}</td>
+          <td style="padding:5px 6px;vertical-align:top;text-align:right;white-space:nowrap;">${fmtPlain(lineAmt)}</td>
+          <td style="padding:5px 6px;vertical-align:top;text-align:right;white-space:nowrap;">0.00</td>
+        </tr>`);
+      }
+    } else {
+      const amt = isCreditNote ? -Math.abs(b.taxableAmount || b.grandTotal) : (b.taxableAmount || b.grandTotal);
+      ledgerRowsHtmlParts.push(`<tr>
+        <td style="padding:5px 6px;vertical-align:top;">${esc(d.invoiceDate)}</td>
+        <td style="padding:5px 6px;vertical-align:top;">${esc(primaryRoomShort)}</td>
+        <td style="padding:5px 6px;vertical-align:top;">Restaurant &amp; Food Charges</td>
+        <td style="padding:5px 6px;vertical-align:top;text-align:center;">1</td>
+        <td style="padding:5px 6px;vertical-align:top;text-align:right;">Rs. ${money(Math.abs(amt))}</td>
+        <td style="padding:5px 6px;vertical-align:top;text-align:right;">${fmtPlain(amt)}</td>
+        <td style="padding:5px 6px;vertical-align:top;text-align:right;">0.00</td>
+      </tr>`);
+    }
+    if (!isCreditNote && absDiscount > 0) {
+      ledgerRowsHtmlParts.push(`<tr>
+        <td style="padding:4px 6px;"></td>
+        <td style="padding:4px 6px;">${esc(primaryRoomShort)}</td>
+        <td style="padding:4px 6px;">Less: Discount</td>
+        <td style="padding:4px 6px;"></td>
+        <td style="padding:4px 6px;"></td>
+        <td style="padding:4px 6px;text-align:right;">-${money(absDiscount)}</td>
+        <td style="padding:4px 6px;text-align:right;">0.00</td>
+      </tr>`);
+    }
+    if (isTax) {
+      const taxSlabs =
+        positiveTaxRows.length > 0
+          ? positiveTaxRows
+          : [{ rate: Math.abs(Number(b.headlineGstRate || 5)), taxable: absTaxableBase, cgst: Math.abs(b.cgst), sgst: Math.abs(b.sgst), tax: Math.abs(b.totalTax) }];
+      for (const slab of taxSlabs) {
+        const halfRate = Number((Math.abs(Number(slab.rate)) / 2).toFixed(2));
+        const cgstAmt = isCreditNote ? -Math.abs(Number(slab.cgst || 0)) : Number(slab.cgst || 0);
+        const sgstAmt = isCreditNote ? -Math.abs(Number(slab.sgst || 0)) : Number(slab.sgst || 0);
+        ledgerRowsHtmlParts.push(`<tr>
+          <td style="padding:3px 6px;"></td>
+          <td style="padding:3px 6px;">${esc(primaryRoomShort)}</td>
+          <td style="padding:3px 6px;font-style:italic;">CGST @ ${halfRate}%</td>
+          <td style="padding:3px 6px;"></td>
+          <td style="padding:3px 6px;"></td>
+          <td style="padding:3px 6px;text-align:right;">${fmtPlain(cgstAmt)}</td>
+          <td style="padding:3px 6px;text-align:right;">0.00</td>
+        </tr>`);
+        ledgerRowsHtmlParts.push(`<tr>
+          <td style="padding:3px 6px;"></td>
+          <td style="padding:3px 6px;">${esc(primaryRoomShort)}</td>
+          <td style="padding:3px 6px;font-style:italic;">SGST @ ${halfRate}%</td>
+          <td style="padding:3px 6px;"></td>
+          <td style="padding:3px 6px;"></td>
+          <td style="padding:3px 6px;text-align:right;">${fmtPlain(sgstAmt)}</td>
+          <td style="padding:3px 6px;text-align:right;">0.00</td>
+        </tr>`);
+      }
+    }
+    const payItemsFood = Array.isArray(b.paymentItems) ? b.paymentItems : [];
+    if (!isCreditNote && payItemsFood.length > 0) {
+      for (const p of payItemsFood) {
+        const dtLbl = formatDateLabel(p.date) || esc(p.date || d.invoiceDate);
+        const modeLine = [p.method || 'Cash', p.reference ? `Ref: ${p.reference}` : ''].filter(Boolean).join(' • ');
+        ledgerRowsHtmlParts.push(`<tr>
+          <td style="padding:5px 6px;vertical-align:top;white-space:nowrap;">${esc(dtLbl)}</td>
+          <td style="padding:5px 6px;vertical-align:top;">${esc(primaryRoomShort)}</td>
+          <td style="padding:5px 6px;vertical-align:top;">Receipt<div style="font-style:italic;font-size:11px;color:#222;">${esc(modeLine)}</div></td>
+          <td style="padding:5px 6px;"></td>
+          <td style="padding:5px 6px;"></td>
+          <td style="padding:5px 6px;text-align:right;vertical-align:top;">0.00</td>
+          <td style="padding:5px 6px;text-align:right;vertical-align:top;">${fmtPlain(p.amount)}</td>
+        </tr>`);
+      }
+    } else if (!isCreditNote && b.receipts > 0) {
+      ledgerRowsHtmlParts.push(`<tr>
+        <td style="padding:5px 6px;vertical-align:top;">${esc(d.invoiceDate)}</td>
+        <td style="padding:5px 6px;vertical-align:top;">${esc(primaryRoomShort)}</td>
+        <td style="padding:5px 6px;vertical-align:top;">Receipt<div style="font-style:italic;font-size:11px;color:#222;">Cash / Desk</div></td>
+        <td style="padding:5px 6px;"></td>
+        <td style="padding:5px 6px;"></td>
+        <td style="padding:5px 6px;text-align:right;vertical-align:top;">0.00</td>
+        <td style="padding:5px 6px;text-align:right;vertical-align:top;">${fmtPlain(b.receipts)}</td>
+      </tr>`);
+    }
+  } else {
+    // EXACT HOTEL M M PRESTIGE 7-column ledger: [Date/Stay | Room | Description | HSN/SAC | Charges | Receipts | Balance]
+    if (chargeLines.length > 0) {
+      for (const l of chargeLines) {
+        const rm = esc(l.roomNumber || primaryRoomShort);
+        const rawDateLabel = String(l.dateLabel || '').trim();
+        const formattedDateLabel = /^\d{4}-\d{2}-\d{2}/.test(rawDateLabel)
+          ? formatDateLabel(rawDateLabel) || rawDateLabel
+          : rawDateLabel;
+        const dateOrNight = esc(
+          formattedDateLabel || (l.kind === 'room' ? `${billableNightsCount} Night${billableNightsCount > 1 ? 's' : ''}` : '')
+        );
+        const desc = esc(String(l.description || '')).replace(/\n/g, '<br/>');
+        const sac = esc(l.sac || (l.kind === 'food' ? '996331' : l.kind === 'fine' ? '' : '996311'));
+        const lineAmt = isCreditNote ? -Math.abs(Number(l.charges || 0)) : Number(l.charges || 0);
+        ledgerRowsHtmlParts.push(`<tr>
+          <td style="padding:4.5px 6px;vertical-align:top;white-space:nowrap;">${dateOrNight}</td>
+          <td style="padding:4.5px 6px;vertical-align:top;">${rm}</td>
+          <td style="padding:4.5px 6px;vertical-align:top;">${desc}</td>
+          <td style="padding:4.5px 6px;vertical-align:top;">${sac}</td>
+          <td style="padding:4.5px 6px;vertical-align:top;text-align:right;white-space:nowrap;">${fmtPlain(lineAmt)}</td>
+          <td style="padding:4.5px 6px;vertical-align:top;text-align:right;white-space:nowrap;">0.00</td>
+          <td style="padding:4.5px 6px;vertical-align:top;text-align:right;"></td>
+        </tr>`);
+      }
+    } else {
+      const amt = isCreditNote
+        ? -Math.abs(b.netSubtotal ?? b.subtotal ?? b.grandTotal)
+        : (b.taxableAmount || b.grandTotal);
+      ledgerRowsHtmlParts.push(`<tr>
+        <td style="padding:4.5px 6px;vertical-align:top;white-space:nowrap;">${billableNightsCount} Night${billableNightsCount > 1 ? 's' : ''}</td>
+        <td style="padding:4.5px 6px;vertical-align:top;">${esc(primaryRoomShort)}</td>
+        <td style="padding:4.5px 6px;vertical-align:top;">Room Charges @ ${money(Math.abs(amt) / billableNightsCount)}</td>
+        <td style="padding:4.5px 6px;vertical-align:top;">996311</td>
+        <td style="padding:4.5px 6px;vertical-align:top;text-align:right;white-space:nowrap;">${fmtPlain(amt)}</td>
+        <td style="padding:4.5px 6px;vertical-align:top;text-align:right;white-space:nowrap;">0.00</td>
+        <td style="padding:4.5px 6px;vertical-align:top;text-align:right;"></td>
+      </tr>`);
+    }
+
+    if (!isCreditNote && absDiscount > 0) {
+      ledgerRowsHtmlParts.push(`<tr>
+        <td style="padding:3.5px 6px;"></td>
+        <td style="padding:3.5px 6px;">${esc(primaryRoomShort)}</td>
+        <td style="padding:3.5px 6px;">Less: Discount</td>
+        <td style="padding:3.5px 6px;"></td>
+        <td style="padding:3.5px 6px;text-align:right;white-space:nowrap;">-${money(absDiscount)}</td>
+        <td style="padding:3.5px 6px;text-align:right;white-space:nowrap;">0.00</td>
+        <td style="padding:3.5px 6px;"></td>
+      </tr>`);
+    }
+
+    if (isTax) {
+      const taxSlabs =
+        positiveTaxRows.length > 0
+          ? positiveTaxRows
+          : [{ rate: Math.abs(Number(b.headlineGstRate || 5)), taxable: absTaxableBase, cgst: Math.abs(b.cgst), sgst: Math.abs(b.sgst), tax: Math.abs(b.totalTax) }];
+      for (const slab of taxSlabs) {
+        const halfRate = Number((Math.abs(Number(slab.rate)) / 2).toFixed(2));
+        const cgstAmt = isCreditNote ? -Math.abs(Number(slab.cgst || 0)) : Number(slab.cgst || 0);
+        const sgstAmt = isCreditNote ? -Math.abs(Number(slab.sgst || 0)) : Number(slab.sgst || 0);
+        ledgerRowsHtmlParts.push(`<tr>
+          <td style="padding:3px 6px;"></td>
+          <td style="padding:3px 6px;">${esc(primaryRoomShort)}</td>
+          <td style="padding:3px 6px;font-style:italic;">CGST @ ${halfRate}%</td>
+          <td style="padding:3px 6px;"></td>
+          <td style="padding:3px 6px;text-align:right;white-space:nowrap;">${fmtPlain(cgstAmt)}</td>
+          <td style="padding:3px 6px;text-align:right;white-space:nowrap;">0.00</td>
+          <td style="padding:3px 6px;"></td>
+        </tr>`);
+        ledgerRowsHtmlParts.push(`<tr>
+          <td style="padding:3px 6px;"></td>
+          <td style="padding:3px 6px;">${esc(primaryRoomShort)}</td>
+          <td style="padding:3px 6px;font-style:italic;">SGST @ ${halfRate}%</td>
+          <td style="padding:3px 6px;"></td>
+          <td style="padding:3px 6px;text-align:right;white-space:nowrap;">${fmtPlain(sgstAmt)}</td>
+          <td style="padding:3px 6px;text-align:right;white-space:nowrap;">0.00</td>
+          <td style="padding:3px 6px;"></td>
+        </tr>`);
+      }
+    }
+
+    const payItems = Array.isArray(b.paymentItems) ? b.paymentItems : [];
+    const revPayItems = Array.isArray(d.reversedPayments) ? d.reversedPayments : [];
+    if (isCreditNote) {
+      if (revPayItems.length > 0) {
+        for (const p of revPayItems) {
+          const dtLbl = formatDateLabel(p.date) || esc(p.date || d.invoiceDate);
+          const modeLine = `${p.method || 'Cash'} (Reversed)${p.reference ? ` • ${p.reference}` : ''}`;
+          ledgerRowsHtmlParts.push(`<tr>
+            <td style="padding:4.5px 6px;vertical-align:top;white-space:nowrap;">${esc(dtLbl)}</td>
+            <td style="padding:4.5px 6px;vertical-align:top;">${esc(primaryRoomShort)}</td>
+            <td style="padding:4.5px 6px;vertical-align:top;color:#991B1B;">Reversed Receipt<div style="font-style:italic;font-size:11px;">${esc(modeLine)}</div></td>
+            <td style="padding:4.5px 6px;"></td>
+            <td style="padding:4.5px 6px;text-align:right;vertical-align:top;">0.00</td>
+            <td style="padding:4.5px 6px;text-align:right;vertical-align:top;color:#991B1B;">-${money(Math.abs(Number(p.amount || 0)))}</td>
+            <td style="padding:4.5px 6px;"></td>
+          </tr>`);
+        }
+      }
+    } else if (payItems.length > 0) {
+      for (const p of payItems) {
+        const dtLbl = formatDateLabel(p.date) || esc(p.date || d.invoiceDate);
+        const modeLine = [p.method || 'Cash', p.reference ? `Ref: ${p.reference}` : ''].filter(Boolean).join(' • ');
+        ledgerRowsHtmlParts.push(`<tr>
+          <td style="padding:4.5px 6px;vertical-align:top;white-space:nowrap;">${esc(dtLbl)}</td>
+          <td style="padding:4.5px 6px;vertical-align:top;">${esc(primaryRoomShort)}</td>
+          <td style="padding:4.5px 6px;vertical-align:top;">Receipt<div style="font-style:italic;font-size:11px;color:#222;">${esc(modeLine)}</div></td>
+          <td style="padding:4.5px 6px;"></td>
+          <td style="padding:4.5px 6px;text-align:right;vertical-align:top;">0.00</td>
+          <td style="padding:4.5px 6px;text-align:right;vertical-align:top;white-space:nowrap;">${fmtPlain(p.amount)}</td>
+          <td style="padding:4.5px 6px;"></td>
+        </tr>`);
+      }
+    } else if (b.receipts > 0) {
+      ledgerRowsHtmlParts.push(`<tr>
+        <td style="padding:4.5px 6px;vertical-align:top;white-space:nowrap;">${esc(d.invoiceDate)}</td>
+        <td style="padding:4.5px 6px;vertical-align:top;">${esc(primaryRoomShort)}</td>
+        <td style="padding:4.5px 6px;vertical-align:top;">Receipt<div style="font-style:italic;font-size:11px;color:#222;">Cash / Desk</div></td>
+        <td style="padding:4.5px 6px;"></td>
+        <td style="padding:4.5px 6px;text-align:right;vertical-align:top;">0.00</td>
+        <td style="padding:4.5px 6px;text-align:right;vertical-align:top;white-space:nowrap;">${fmtPlain(b.receipts)}</td>
+        <td style="padding:4.5px 6px;"></td>
+      </tr>`);
+    }
+  }
+
+  // Left Tax Summary Table (EXACT HOTEL M M PRESTIGE: Taxable Amount | Tax % | Tax Amount)
+  const taxSummaryRowsHtml = isTax
+    ? (() => {
+        const slabs =
+          positiveTaxRows.length > 0
+            ? positiveTaxRows
+            : [{ rate: Math.abs(Number(b.headlineGstRate || 5)), taxable: absTaxableBase, cgst: Math.abs(b.cgst), sgst: Math.abs(b.sgst), tax: Math.abs(b.totalTax) }];
+        const rows = slabs.map(
+          (t, idx) =>
+            `<tr>
+              <td style="padding:5px 8px;text-align:center;${idx > 0 ? 'border-top:1px solid #e4e4e7;' : ''}">${fmtRs(isCreditNote ? -Math.abs(t.taxable) : t.taxable)}</td>
+              <td style="padding:5px 8px;text-align:center;${idx > 0 ? 'border-top:1px solid #e4e4e7;' : ''}">${Math.abs(Number(t.rate))}%</td>
+              <td style="padding:5px 8px;text-align:center;${idx > 0 ? 'border-top:1px solid #e4e4e7;' : ''}">${fmtRs(isCreditNote ? -Math.abs(t.tax) : t.tax)}</td>
+            </tr>`
+        );
+        if (absNonTaxable >= 0.01) {
+          rows.push(
+            `<tr>
+              <td style="padding:4px 8px;text-align:center;border-top:1px solid #e4e4e7;">${fmtRs(isCreditNote ? -absNonTaxable : absNonTaxable)}</td>
+              <td style="padding:4px 8px;text-align:center;border-top:1px solid #e4e4e7;">0% (Exempt)</td>
+              <td style="padding:4px 8px;text-align:center;border-top:1px solid #e4e4e7;">Rs 0.00</td>
+            </tr>`
+          );
+        }
+        const totalTaxableShown = slabs.reduce((s, t) => s + Math.abs(Number(t.taxable || 0)), 0);
+        rows.push(
+          `<tr>
+            <td style="padding:5px 8px;text-align:center;font-weight:700;border-top:1.5px solid #000;">${fmtRs(isCreditNote ? -totalTaxableShown : totalTaxableShown)}</td>
+            <td style="padding:5px 8px;border-top:1.5px solid #000;"></td>
+            <td style="padding:5px 8px;text-align:center;font-weight:700;border-top:1.5px solid #000;">${fmtRs(displayTaxTotal)}</td>
+          </tr>`
+        );
+        return rows.join('');
+      })()
+    : `<tr>
+        <td style="padding:5px 8px;text-align:center;">${fmtRs(isCreditNote ? -absNetSubtotal : absNetSubtotal)}</td>
+        <td style="padding:5px 8px;text-align:center;">0%</td>
+        <td style="padding:5px 8px;text-align:center;">Rs 0.00</td>
+      </tr>
+      <tr>
+        <td style="padding:5px 8px;text-align:center;font-weight:700;border-top:1.5px solid #000;">${fmtRs(isCreditNote ? -absNetSubtotal : absNetSubtotal)}</td>
+        <td style="padding:5px 8px;border-top:1.5px solid #000;"></td>
+        <td style="padding:5px 8px;text-align:center;font-weight:700;border-top:1.5px solid #000;">Rs 0.00</td>
+      </tr>`;
+
+  const hotelDisplayName = h.name || 'Hotel';
+  const footerThankYou =
+    d.footerNote || `Thank you for choosing "${hotelDisplayName}" as your home away from home.`;
 
   return `<!DOCTYPE html>
 <html>
@@ -443,334 +640,319 @@ export function renderInvoiceHtml(d: InvoicePrintData): string {
 ${BASE_CSS}
   @page {
     size: A4 portrait;
-    margin: 8mm;
+    margin: 10mm 10mm;
   }
   body {
     background: #fff;
-    color: #111;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-    -webkit-font-smoothing: antialiased;
+    color: #000;
+    font-family: Arial, Helvetica, sans-serif;
+    font-size: 12.5px;
+    line-height: 1.4;
     margin: 0;
     padding: 0;
   }
-  .invoice-container {
+  .mm-outer {
     position: relative;
-    max-width: 196mm;
-    min-height: 272mm;
+    width: 100%;
+    max-width: 190mm;
     margin: 0 auto;
-    padding: 4mm 6mm;
-    box-sizing: border-box;
+    border: 1.8px solid #000;
+    background: #fff;
+  }
+  .mm-header {
     display: flex;
-    flex-direction: column;
-    justify-content: space-between;
+    align-items: center;
+    padding: 14px 14px 8px 14px;
+    gap: 10px;
+  }
+  .mm-logo {
+    width: 130px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+  }
+  .mm-logo img {
+    max-width: 125px;
+    max-height: 68px;
+    object-fit: contain;
+  }
+  .mm-hotel-center {
+    flex: 1;
+    text-align: center;
+    font-size: 13px;
+    line-height: 1.5;
+    color: #000;
+  }
+  .mm-hotel-name {
+    font-size: 14.5px;
+    font-weight: 600;
+    letter-spacing: 0.4px;
+    margin-bottom: 3px;
+  }
+  .mm-logo-spacer {
+    width: 130px;
+    flex-shrink: 0;
+  }
+  .mm-title-bar {
+    width: 100%;
+    border-collapse: collapse;
+    border-bottom: 3px double #000;
+  }
+  .mm-title-bar td {
+    padding: 4px 12px 6px 12px;
+    vertical-align: bottom;
+    font-size: 12.5px;
+  }
+  .mm-meta-wrap {
+    border-bottom: 3px double #000;
+    padding: 8px 12px 10px 12px;
+  }
+  .mm-meta-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  .mm-ledger-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  .mm-ledger-table thead tr {
+    background: #EFEFEF;
+    border-bottom: 1.5px solid #000;
+  }
+  .mm-ledger-table th {
+    padding: 6px 6px;
+    font-weight: 700;
+    text-align: left;
+    color: #000;
+    font-size: 12.5px;
+  }
+  .mm-ledger-table th.right {
+    text-align: right;
+  }
+  .mm-ledger-table th.center {
+    text-align: center;
+  }
+  .mm-summary-table {
+    width: 100%;
+    border-collapse: collapse;
+    border-top: 1.5px solid #000;
+    border-bottom: 1.5px solid #000;
+    font-size: 12.5px;
+  }
+  .mm-summary-left {
+    width: 54%;
+    vertical-align: top;
+    padding: 0;
+    border-right: 1.8px solid #000;
+  }
+  .mm-summary-right {
+    width: 46%;
+    vertical-align: top;
+    padding: 0;
+  }
+  .mm-tax-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  .mm-tax-table th {
+    padding: 5px 8px;
+    font-weight: 700;
+    text-align: center;
+    border-bottom: 1.5px solid #000;
+  }
+  .mm-totals-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  .mm-totals-table td {
+    padding: 4px 10px;
+  }
+  .mm-totals-table td.lbl {
+    text-align: right;
+    width: 54%;
+    padding-right: 12px;
+  }
+  .mm-totals-table td.val {
+    text-align: right;
+    width: 46%;
+    white-space: nowrap;
+  }
+  .mm-words-bar {
+    padding: 6px 8px;
+    border-bottom: 3px double #000;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #000;
+  }
+  .mm-footer-thanks {
+    text-align: center;
+    font-weight: 700;
+    font-size: 12.5px;
+    color: #000;
+    padding: 36px 12px 6px 12px;
   }
   .superseded-watermark {
     position: absolute;
     top: 38%;
     left: 50%;
     transform: translate(-50%, -50%) rotate(-30deg);
-    font-size: 56px;
+    font-size: 52px;
     font-weight: 900;
     letter-spacing: 6px;
-    color: rgba(220, 38, 38, 0.13);
-    border: 6px solid rgba(220, 38, 38, 0.16);
-    padding: 10px 28px;
-    border-radius: 12px;
+    color: rgba(220, 38, 38, 0.14);
+    border: 5px solid rgba(220, 38, 38, 0.18);
+    padding: 8px 24px;
+    border-radius: 10px;
     pointer-events: none;
     white-space: nowrap;
     z-index: 10;
     text-transform: uppercase;
   }
-  .invoice-top-body {
-    flex: 1 1 auto;
+  @media screen {
+    body { background: #eef1f5; padding: 14px 8px; }
+    .mm-outer { box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12); }
   }
   @media print {
-    body { margin: 0; }
-    .invoice-container { max-width: 100%; padding: 0; min-height: 272mm; }
+    body { background: #fff; padding: 0; }
+    .mm-outer { max-width: 100%; box-shadow: none; }
   }
 </style>
 </head>
 <body>
-<div class="invoice-container">
+<div class="mm-outer">
   ${isSupersededInv ? `<div class="superseded-watermark">SUPERSEDED</div>` : ''}
-  <div class="invoice-top-body">
 
-    <!-- HEADER SECTION -->
-    <table style="width:100%; border-collapse:collapse; margin-bottom:10px;">
-      <tr>
-        <td style="vertical-align:top; width:58%;">
-          <h1 style="margin:0 0 3px 0; font-size:24px; font-weight:800; color:#000; letter-spacing:-0.2px; line-height:1.2;">
-            ${esc(h.name || 'Hotel Grant Heights')}
-          </h1>
-          ${addressLine ? `<div style="font-size:11px; color:#222; line-height:1.4; margin-bottom:3px;">${esc(addressLine)}</div>` : ''}
-          <div style="font-size:11px; color:#222; line-height:1.4;">
-            ${h.phone ? `Phone: ${esc(h.phone)}` : ''}
-            ${h.phone && h.email ? ` &nbsp;|&nbsp; ` : ''}
-            ${h.email ? `Email: ${esc(h.email)}` : ''}
-            ${h.gstNumber && isTax ? ` &nbsp;|&nbsp; GSTIN: ${esc(h.gstNumber)}` : ''}
-          </div>
-        </td>
-        <td style="vertical-align:top; width:42%; text-align:right;">
-          <div style="font-size:14.5px; font-weight:800; color:${isCreditNote ? '#991B1B' : '#000'}; letter-spacing:0.3px; text-transform:uppercase; margin-bottom:4px;">
-            ${esc(resolvedDocTitle)}
-          </div>
-          <div style="font-size:11.5px; color:#222; font-weight:600; margin-bottom:3px;">
-            ${isCreditNote
-              ? `Credit Note #: ${esc(d.invoiceNumber)} &nbsp;|&nbsp; Date: ${esc(d.invoiceDate)}`
-              : `Inv #: ${esc(d.invoiceNumber || '—')}${d.reservationNo && d.reservationNo !== d.invoiceNumber ? ` &nbsp;|&nbsp; Conf #: ${esc(d.reservationNo)}` : ''} &nbsp;|&nbsp; Date: ${esc(d.invoiceDate)}`}
-          </div>
-          ${isCreditNote ? `
-          <div style="font-size:11px; color:#333; font-weight:600; margin-bottom:3px;">
-            Orig. Invoice: <strong>${esc(origInvoiceRef || '—')}</strong> &nbsp;|&nbsp; Booking #: <strong>${esc(d.reservationNo || '—')}</strong>
-          </div>` : ''}
-          <div style="font-size:12px; font-weight:800; color:${isCreditNote || isSupersededInv ? '#991B1B' : '#000'};">
-            Status: <span style="text-transform:uppercase;">${esc(statusLabel)}</span>
-          </div>
-        </td>
-      </tr>
-    </table>
+  ${isSupersededInv ? `
+  <div style="padding:7px 12px;background:#FEF2F2;border-bottom:1.5px solid #DC2626;color:#991B1B;font-size:11.5px;font-weight:700;">
+    SUPERSEDED — REVERSED${d.supersededByInvoiceNumber ? ` BY ${esc(d.supersededByInvoiceNumber)}` : ''} | Historical audit record only.
+  </div>` : ''}
 
-    <!-- SOLID BLACK HORIZONTAL DIVIDER -->
-    <div style="border-bottom:2px solid #000; margin:8px 0 16px 0;"></div>
-
-    ${isSupersededInv ? `
-    <div style="margin:0 0 14px 0; padding:10px 14px; background:#FEF2F2; border:2px solid #DC2626; border-radius:6px; color:#991B1B; font-size:12px; font-weight:800; line-height:1.45; letter-spacing:0.2px;">
-      SUPERSEDED — REVERSED${d.supersededByInvoiceNumber ? ` BY ${esc(d.supersededByInvoiceNumber)}` : ''} &nbsp;|&nbsp; Historical audit record only. Excluded from active revenue &amp; daily collection.
-    </div>` : ''}
-
-    <!-- TWO-COLUMN GUEST INFO & STAY DETAILS -->
-    <table style="width:100%; border-collapse:collapse; margin-bottom:20px;">
-      <tr>
-        <!-- Left: GUEST INFORMATION -->
-        <td style="width:50%; vertical-align:top; padding-right:16px;">
-          <div style="font-size:13px; font-weight:800; text-transform:uppercase; letter-spacing:0.5px; color:#000; margin-bottom:8px;">
-            GUEST INFORMATION
-          </div>
-          <table style="width:100%; border-collapse:collapse; font-size:11.5px; line-height:1.65;">
-            <tr>
-              <td style="width:75px; font-weight:700; color:#222; vertical-align:top;">Name:</td>
-              <td style="color:#000; font-weight:600;">${esc(d.guestName)}</td>
-            </tr>
-            <tr>
-              <td style="font-weight:700; color:#222; vertical-align:top;">Email:</td>
-              <td style="color:#000;">${esc(d.guestEmail || (h.email ? d.guestName.toLowerCase().replace(/[^a-z0-9]/g, '') + '@gmail.com' : '')) || '—'}</td>
-            </tr>
-            <tr>
-              <td style="font-weight:700; color:#222; vertical-align:top;">Phone:</td>
-              <td style="color:#000;">${esc(d.guestMobile ? (d.guestMobile.startsWith('+') ? d.guestMobile : `(+91) ${d.guestMobile}`) : '—')}</td>
-            </tr>
-            <tr>
-              <td style="font-weight:700; color:#222; vertical-align:top;">Location:</td>
-              <td style="color:#000;">${esc(guestLocation)}</td>
-            </tr>
-            ${d.companyName ? `
-            <tr>
-              <td style="font-weight:700; color:#222; vertical-align:top;">Company:</td>
-              <td style="color:#000; font-weight:600;">${esc(d.companyName)}</td>
-            </tr>` : ''}
-            ${d.companyGstin && isTax ? `
-            <tr>
-              <td style="font-weight:700; color:#222; vertical-align:top;">GSTIN:</td>
-              <td style="color:#000; font-family:monospace; font-weight:700;">${esc(d.companyGstin)}</td>
-            </tr>` : ''}
-          </table>
-        </td>
-
-        <!-- Right: STAY DETAILS -->
-        <td style="width:50%; vertical-align:top; padding-left:16px;">
-          <div style="font-size:13px; font-weight:800; text-transform:uppercase; letter-spacing:0.5px; color:#000; margin-bottom:8px;">
-            STAY DETAILS
-          </div>
-          <table style="width:100%; border-collapse:collapse; font-size:11.5px; line-height:1.65;">
-            <tr>
-              <td style="width:105px; font-weight:700; color:#222; vertical-align:top;">Check-In:</td>
-              <td style="color:#000;">${esc(checkInDisplay)}</td>
-            </tr>
-            <tr>
-              <td style="font-weight:700; color:#222; vertical-align:top;">Check-Out:</td>
-              <td style="color:#000;">${esc(checkOutDisplay)}</td>
-            </tr>
-            ${d.plannedCheckOutDate ? `
-            <tr>
-              <td style="font-weight:700; color:#222; vertical-align:top;">Planned Out:</td>
-              <td style="color:#444;">${esc(d.plannedCheckOutDate)}</td>
-            </tr>` : ''}
-            <tr>
-              <td style="font-weight:700; color:#222; vertical-align:top;">Duration:</td>
-              <td style="color:#000; font-weight:600;">${esc(durationDisplay)}</td>
-            </tr>
-            <tr>
-              <td style="font-weight:700; color:#222; vertical-align:top;">Occupants:</td>
-              <td style="color:#000;">${esc(occupantsDisplay)}</td>
-            </tr>
-            <tr>
-              <td style="font-weight:700; color:#222; vertical-align:top;">Booking Source:</td>
-              <td style="color:#000;">${esc(d.bookingSource || 'Walkin')}</td>
-            </tr>
-            <tr>
-              <td style="font-weight:700; color:#222; vertical-align:top;">Room No:</td>
-              <td style="color:#000; font-weight:700;">${esc(d.roomNumber || d.roomLabel)}</td>
-            </tr>
-            ${d.comingFrom ? `
-            <tr>
-              <td style="font-weight:700; color:#222; vertical-align:top;">Coming From:</td>
-              <td style="color:#000;">${esc(d.comingFrom)}</td>
-            </tr>` : ''}
-            ${d.goingTo ? `
-            <tr>
-              <td style="font-weight:700; color:#222; vertical-align:top;">Going To:</td>
-              <td style="color:#000;">${esc(d.goingTo)}</td>
-            </tr>` : ''}
-            ${d.tourNo ? `
-            <tr>
-              <td style="font-weight:700; color:#222; vertical-align:top;">Tour No.:</td>
-              <td style="color:#000; font-family:monospace; font-weight:700;">${esc(d.tourNo)}</td>
-            </tr>` : ''}
-          </table>
-        </td>
-      </tr>
-    </table>
-
-    <!-- ITEMIZED CHARGES TABLE -->
-    <div style="margin-bottom:20px;">
-      <div style="font-size:13px; font-weight:800; text-transform:uppercase; letter-spacing:0.5px; color:${isCreditNote ? '#991B1B' : '#000'}; margin-bottom:6px;">
-        ${isCreditNote ? 'REVERSED / CREDITED CHARGES' : 'ITEMIZED CHARGES'}
-      </div>
-      <table style="width:100%; border-collapse:collapse; font-size:12px;">
-        <thead>
-          ${isSeparateFoodInvoice ? `
-          <tr style="background:#ECECEC; border-top:1px solid #D1D5DB; border-bottom:1px solid #D1D5DB;">
-            <th style="padding:7px 10px; text-align:left; font-weight:700; color:#000; width:34%;">Item / Dish Description</th>
-            <th style="padding:7px 10px; text-align:left; font-weight:700; color:#000; width:15%;">Room</th>
-            <th style="padding:7px 10px; text-align:center; font-weight:700; color:#000; width:15%;">Date</th>
-            <th style="padding:7px 10px; text-align:center; font-weight:700; color:#000; width:8%;">Qty</th>
-            <th style="padding:7px 10px; text-align:right; font-weight:700; color:#000; width:14%;">Unit Rate</th>
-            <th style="padding:7px 10px; text-align:right; font-weight:700; color:#000; width:14%;">Amount (INR)</th>
-          </tr>` : `
-          <tr style="background:#ECECEC; border-top:1px solid #D1D5DB; border-bottom:1px solid #D1D5DB;">
-            <th style="padding:7px 10px; text-align:left; font-weight:700; color:#000; width:34%;">Item / Service</th>
-            <th style="padding:7px 10px; text-align:left; font-weight:700; color:#000; width:18%;">Assigned Unit</th>
-            <th style="padding:7px 10px; text-align:center; font-weight:700; color:#000; width:18%;">Dates</th>
-            <th style="padding:7px 10px; text-align:center; font-weight:700; color:#000; width:12%;">Qty / Nights</th>
-            <th style="padding:7px 10px; text-align:right; font-weight:700; color:#000; width:18%;">Amount (INR)</th>
-          </tr>`}
-        </thead>
-        <tbody>
-          ${itemizedChargeRows}
-        </tbody>
-      </table>
+  <!-- HOTEL HEADER -->
+  <div class="mm-header">
+    <div class="mm-logo">
+      ${h.logoUrl ? `<img src="${esc(h.logoUrl)}" alt="${esc(hotelDisplayName)}"/>` : ''}
     </div>
-
-    <!-- LOWER TWO-COLUMN: PAYMENT DETAILS & INVOICE SUMMARY -->
-    <table style="width:100%; border-collapse:collapse; margin-bottom:16px;">
-      <tr>
-        <!-- Left Column: PAYMENT DETAILS & GUEST NOTES -->
-        <td style="width:50%; vertical-align:top; padding-right:16px;">
-          <div style="font-size:13px; font-weight:800; text-transform:uppercase; letter-spacing:0.5px; color:${isCreditNote ? '#991B1B' : '#000'}; margin-bottom:6px;">
-            ${isCreditNote ? 'REVERSED PAYMENTS (NON-REVENUE AUDIT)' : 'PAYMENT DETAILS'}
-          </div>
-          <table style="width:100%; border-collapse:collapse; font-size:11.5px; margin-bottom:18px;">
-            <thead>
-              <tr style="background:#ECECEC; border-top:1px solid #D1D5DB; border-bottom:1px solid #D1D5DB;">
-                <th style="padding:6px 8px; text-align:left; font-weight:700; color:#000;">${isCreditNote ? 'Date' : 'Date of Payment'}</th>
-                <th style="padding:6px 8px; text-align:left; font-weight:700; color:#000;">Mode</th>
-                <th style="padding:6px 8px; text-align:center; font-weight:700; color:#000;">Reference</th>
-                <th style="padding:6px 8px; text-align:right; font-weight:700; color:#000;">Amount (INR)</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${paymentRowsHtml}
-            </tbody>
-          </table>
-
-          <!-- GUEST NOTES -->
-          <div>
-            <div style="font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:0.4px; color:#000; margin-bottom:6px; display:inline-block; background:#ECECEC; padding:2px 8px; border-radius:2px;">
-              ${isCreditNote ? 'CREDIT NOTE AUDIT NOTES' : 'GUEST NOTES'}
-            </div>
-            <ul style="margin:4px 0 0 16px; padding:0; font-size:11px; color:#333; line-height:1.65;">
-              ${isCreditNote ? `
-              <li>This Credit Note reverses Original Invoice <strong>${esc(origInvoiceRef || '—')}</strong> for Booking <strong>${esc(d.reservationNo || '—')}</strong>.</li>
-              <li>Original finalized invoice remains preserved as Superseded for full audit compliance.</li>
-              <li>This document is a non-revenue reversal record — no new payment was collected.</li>
-              ${d.creditNoteReason ? `<li>${esc(d.creditNoteReason)}</li>` : ''}
-              ` : `
-              <li>Standard reservation guaranteed.</li>
-              <li>Please present valid photo ID during check-in.</li>
-              <li>Valid Government Photo ID (Aadhaar / Passport / DL) required at front desk.</li>
-              ${d.earlyCheckOutNote ? `<li><strong>Early Check-Out Policy:</strong> ${esc(d.earlyCheckOutNote)}</li>` : ''}
-              ${d.footerNote ? `<li>${esc(d.footerNote)}</li>` : ''}
-              `}
-            </ul>
-          </div>
-        </td>
-
-        <!-- Right Column: INVOICE SUMMARY -->
-        <td style="width:50%; vertical-align:top; padding-left:16px;">
-          <div style="font-size:13px; font-weight:800; text-transform:uppercase; letter-spacing:0.5px; color:${isCreditNote ? '#991B1B' : '#000'}; margin-bottom:6px;">
-            ${isCreditNote ? 'CREDIT NOTE SUMMARY' : 'INVOICE SUMMARY'}
-          </div>
-          <table style="width:100%; border-collapse:collapse; font-size:12px;">
-            <tbody>
-              <tr style="border-bottom:1px solid #E5E7EB;">
-                <td style="padding:6.5px 8px; font-weight:500; color:#222;">${isCreditNote ? 'Reversed Base Subtotal' : (showDiscountRow ? 'Gross Subtotal' : 'Base Subtotal')}</td>
-                <td style="padding:6.5px 8px; text-align:right; font-weight:600; color:${isCreditNote ? '#991B1B' : '#000'};">${signedMoney(showDiscountRow ? displayGrossSubtotal : displayBaseSubtotal)}</td>
-              </tr>
-              ${showDiscountRow ? `
-              <tr style="border-bottom:1px solid #E5E7EB;">
-                <td style="padding:6.5px 8px; font-weight:500; color:#222;">Less: Discount</td>
-                <td style="padding:6.5px 8px; text-align:right; font-weight:600; color:#15803D;">- Rs. ${money(absDiscount)}</td>
-              </tr>` : ''}
-              ${showSeparateTaxableRow ? `
-              <tr style="border-bottom:1px solid #E5E7EB;">
-                <td style="padding:6.5px 8px; font-weight:500; color:#333;">${isCreditNote ? 'Reversed Taxable Subtotal' : 'Taxable Subtotal'}</td>
-                <td style="padding:6.5px 8px; text-align:right; font-weight:600; color:#111;">${signedMoney(displayTaxableBase)}</td>
-              </tr>` : ''}
-              <tr style="border-bottom:1px solid #E5E7EB;">
-                <td style="padding:6.5px 8px; font-weight:500; color:#222;">${isCreditNote ? `Reversed Taxes (${esc(taxBreakdownLabel)})` : `Taxes (${esc(taxBreakdownLabel)})`}</td>
-                <td style="padding:6.5px 8px; text-align:right; font-weight:600; color:${isCreditNote ? '#991B1B' : '#000'};">${signedMoney(displayTaxTotal)}</td>
-              </tr>
-              ${showNonTaxableRow ? `
-              <tr style="border-bottom:1px solid #E5E7EB;">
-                <td style="padding:6.5px 8px; font-weight:500; color:#333;">${isCreditNote ? 'Reversed Non-Taxable Charges (Damage Fine / Exempt)' : 'Non-Taxable Charges (Damage Fine / Exempt)'}</td>
-                <td style="padding:6.5px 8px; text-align:right; font-weight:600; color:#111;">${signedMoney(displayNonTaxable)}</td>
-              </tr>` : ''}
-              <tr style="background:${isCreditNote ? '#FEF2F2' : '#ECECEC'}; border-top:1px solid ${isCreditNote ? '#FCA5A5' : '#9CA3AF'}; border-bottom:1px solid ${isCreditNote ? '#FCA5A5' : '#9CA3AF'};">
-                <td style="padding:7.5px 8px; font-size:13px; font-weight:800; color:${isCreditNote ? '#991B1B' : '#000'};">${isCreditNote ? 'Total Credit / Reversal' : 'Grand Total'}</td>
-                <td style="padding:7.5px 8px; text-align:right; font-size:13px; font-weight:800; color:${isCreditNote ? '#991B1B' : '#000'};">${signedMoney(displayGrandTotal)}</td>
-              </tr>
-              <tr style="border-bottom:1px solid #E5E7EB;">
-                <td style="padding:6.5px 8px; font-weight:500; color:#222;">${isCreditNote ? 'New Payment Collected' : 'Total Paid'}</td>
-                <td style="padding:6.5px 8px; text-align:right; font-weight:600; color:#000;">${signedMoney(isCreditNote ? 0 : b.receipts)}</td>
-              </tr>
-              <tr style="background:#ECECEC; border-top:1px solid #9CA3AF; border-bottom:1px solid #9CA3AF;">
-                <td style="padding:7.5px 8px; font-size:13px; font-weight:800; color:#000;">${isCreditNote ? 'Net Payable Balance' : 'Balance Due'}</td>
-                <td style="padding:7.5px 8px; text-align:right; font-size:13px; font-weight:800; color:#000;">Rs. ${money(balanceValue)}</td>
-              </tr>
-            </tbody>
-          </table>
-        </td>
-      </tr>
-    </table>
-
+    <div class="mm-hotel-center">
+      <div class="mm-hotel-name">${esc(String(hotelDisplayName).toUpperCase())}</div>
+      ${addressLinesHtml}
+      ${h.phone ? `<div>Phone: ${esc(h.phone)}</div>` : ''}
+      ${h.email ? `<div>Email: ${esc(h.email)}</div>` : ''}
+      ${h.website ? `<div>Website: ${esc(h.website)}</div>` : ''}
+    </div>
+    <div class="mm-logo-spacer"></div>
   </div>
 
-  <!-- BOTTOM: HOTEL POLICY & THANK YOU NOTE -->
-  <div>
-    <!-- HOTEL POLICY BANNER -->
-    <div style="background:#ECECEC; padding:9px 12px; border-radius:2px; margin:16px 0 14px 0;">
-      <div style="font-size:11.5px; font-weight:800; text-transform:uppercase; letter-spacing:0.4px; color:#000; margin-bottom:4px;">
-        HOTEL POLICY
-      </div>
-      <div style="font-size:11px; color:#222; line-height:1.4;">
-        Non-Refundable. If you lose any personal items, the hotel will not be responsible.
-      </div>
-    </div>
+  <!-- GST / PAN | TAX INVOICE | ORIGINAL FOR RECIPIENT -->
+  <table class="mm-title-bar">
+    <tr>
+      <td style="width:36%;line-height:1.55;">
+        ${isTax && hotelGstin ? `<div>GST : ${esc(hotelGstin)}</div>` : ''}
+        ${derivedPan ? `<div>PAN : ${esc(derivedPan)}</div>` : ''}
+      </td>
+      <td style="width:28%;text-align:center;font-weight:700;font-size:13.5px;letter-spacing:0.3px;color:${isCreditNote ? '#991B1B' : '#000'};">
+        ${esc(resolvedDocTitle)}
+      </td>
+      <td style="width:36%;text-align:right;font-size:12px;">
+        ${esc(d.copyLabel || 'ORIGINAL FOR RECIPIENT')}
+      </td>
+    </tr>
+  </table>
 
-    <!-- CENTERED THANK YOU FOOTER -->
-    <div style="text-align:center; font-style:italic; font-weight:700; font-size:13.5px; color:#111; margin:8px 0 4px 0;">
-      Thank you for choosing ${esc(h.name || 'Hotel Grant Heights')}!
-    </div>
+  <!-- INVOICE & GUEST META -->
+  <div class="mm-meta-wrap">
+    <table class="mm-meta-table">
+      <tr>
+        <td style="width:57%;vertical-align:top;padding-right:16px;">
+          <table style="width:100%;border-collapse:collapse;">
+            ${renderMetaTable(leftMetaRows, '118px')}
+          </table>
+        </td>
+        <td style="width:43%;vertical-align:top;padding-left:10px;">
+          <table style="width:100%;border-collapse:collapse;">
+            ${renderMetaTable(rightMetaRows, '106px')}
+          </table>
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <!-- MAIN LEDGER TABLE -->
+  <table class="mm-ledger-table">
+    <thead>
+      ${isSeparateFoodInvoice ? `
+      <tr>
+        <th style="width:14%;">Date</th>
+        <th style="width:8%;">Room</th>
+        <th style="width:34%;">Item / Dish Description</th>
+        <th class="center" style="width:7%;">Qty</th>
+        <th class="right" style="width:13%;">Unit Rate</th>
+        <th class="right" style="width:12%;">Charges</th>
+        <th class="right" style="width:12%;">Receipts</th>
+      </tr>` : `
+      <tr>
+        <th style="width:15%;"></th>
+        <th style="width:8%;">Room</th>
+        <th style="width:36%;">Description</th>
+        <th style="width:11%;">HSN/SAC</th>
+        <th class="right" style="width:11%;">Charges</th>
+        <th class="right" style="width:11%;">Receipts</th>
+        <th class="right" style="width:8%;">Balance</th>
+      </tr>`}
+    </thead>
+    <tbody>
+      ${ledgerRowsHtmlParts.join('')}
+    </tbody>
+  </table>
+
+  <!-- BOTTOM TAX SUMMARY (LEFT) & TOTALS (RIGHT) -->
+  <table class="mm-summary-table">
+    <tr>
+      <td class="mm-summary-left">
+        <table class="mm-tax-table">
+          <thead>
+            <tr>
+              <th>Taxable Amount</th>
+              <th>Tax %</th>
+              <th>Tax Amount</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${taxSummaryRowsHtml}
+          </tbody>
+        </table>
+      </td>
+      <td class="mm-summary-right">
+        <table class="mm-totals-table">
+          <tr>
+            <td class="lbl" style="padding-top:7px;">${isCreditNote ? 'Credit Note Amount' : 'Invoice Amount'}</td>
+            <td class="val" style="padding-top:7px;">${fmtRs(displayGrandTotal)}</td>
+          </tr>
+          <tr>
+            <td class="lbl">Less Receipts</td>
+            <td class="val">${fmtRs(displayReceipts)}</td>
+          </tr>
+          <tr>
+            <td class="lbl" style="padding-top:5px;padding-bottom:7px;font-weight:700;font-size:14px;">${esc(balanceLabel)}</td>
+            <td class="val" style="padding-top:5px;padding-bottom:7px;font-weight:700;font-size:14px;">${fmtRs(balanceValue)}</td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+
+  <!-- AMOUNT IN WORDS -->
+  <div class="mm-words-bar">
+    Invoice Amount In Words: ${esc(b.amountInWords)}
+  </div>
+
+  <!-- THANK YOU FOOTER -->
+  <div class="mm-footer-thanks">
+    ${esc(footerThankYou)}
   </div>
 </div>
 </body>

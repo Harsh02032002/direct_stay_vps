@@ -229,16 +229,19 @@ const combinedAsRoomOnlyHtml = invoiceRecordToPrintHtml(
 assert.ok(combinedAsRoomOnlyHtml.includes('19,925.00'), 'Room-only extraction from combined invoice must also equal 19,925.00');
 assert.ok(!combinedAsRoomOnlyHtml.includes('19,425.00'), 'Room-only extraction must NEVER equal 19,425.00');
 
-// TEST 2A: Damage Fine quantity MUST be 1 (NOT stay nights 2!) on Room Bill Print
-const fineRowMatch = roomOnlyHtml.match(/Damage Fine: Glass Broken[\s\S]*?<\/tr>/);
+// TEST 2A: Damage Fine row MUST NOT inherit stay's 2 Nights (shows date + 500.00) on Room Bill Print (HOTEL M M PRESTIGE ledger)
+const fineRowMatch = roomOnlyHtml.match(/<tr[^>]*>(?:(?!<\/tr>)[\s\S])*Damage Fine: Glass Broken[\s\S]*?<\/tr>/);
 assert.ok(fineRowMatch, 'Room Bill Print must include Damage Fine row');
 assert.ok(
-  fineRowMatch[0].includes('>1</td>') && !fineRowMatch[0].includes('>2</td>'),
-  `Damage Fine qty must be 1 (not 2): got ${fineRowMatch[0]}`
+  fineRowMatch[0].includes('500.00') && !fineRowMatch[0].includes('2 Nights') && !fineRowMatch[0].includes('>2</td>'),
+  `Damage Fine row must show 500.00 without inheriting 2 Nights: got ${fineRowMatch[0]}`
 );
-// Room Charges row MUST show 2 nights & @ 8,000.00
-const roomRowMatch = roomOnlyHtml.match(/Room Charges @ 8,000\.00[\s\S]*?<\/tr>/);
-assert.ok(roomRowMatch && roomRowMatch[0].includes('>2</td>'), 'Room Charges row must keep qty=2 nights and nightly tariff 8,000.00');
+// Room Charges row MUST show 2 Nights & @ 8,000.00 & 996311 & 16,000.00
+const roomRowMatch = roomOnlyHtml.match(/<tr[^>]*>(?:(?!<\/tr>)[\s\S])*Room Charges @ 8,000\.00[\s\S]*?<\/tr>/);
+assert.ok(
+  roomRowMatch && roomRowMatch[0].includes('2 Nights') && roomRowMatch[0].includes('996311') && roomRowMatch[0].includes('16,000.00'),
+  'Room Charges row must show 2 Nights, HSN/SAC 996311, nightly tariff 8,000.00, and 16,000.00'
+);
 
 // TEST 2B: Early Checkout duration MUST distinguish Same-Day Early Check-Out from 2 Billable Nights (NEVER "1 Day-Use"!)
 assert.ok(
@@ -363,10 +366,10 @@ assert.ok(
   combinedHtml.includes('Order #POS-63394') && !combinedHtml.includes('Panner') && !combinedHtml.includes('Butter Naan'),
   'Combined invoice must show summary Order #POS-63394 + ₹360.00 WITHOUT item-wise dish rows'
 );
-const cmbFoodSummaryRow = combinedHtml.match(/Order #POS-63394[\s\S]*?<\/tr>/);
-const cmbFineRow = combinedHtml.match(/Damage Fine: Glass Broken[\s\S]*?<\/tr>/);
+const cmbFoodSummaryRow = combinedHtml.match(/<tr[^>]*>(?:(?!<\/tr>)[\s\S])*Order #POS-63394[\s\S]*?<\/tr>/);
+const cmbFineRow = combinedHtml.match(/<tr[^>]*>(?:(?!<\/tr>)[\s\S])*Damage Fine: Glass Broken[\s\S]*?<\/tr>/);
 assert.ok(cmbFoodSummaryRow && cmbFoodSummaryRow[0].includes('360.00'), 'Combined invoice Food summary must show ₹360.00');
-assert.ok(cmbFineRow && cmbFineRow[0].includes('>1</td>'), 'Combined invoice Damage Fine qty must be 1');
+assert.ok(cmbFineRow && cmbFineRow[0].includes('500.00') && !cmbFineRow[0].includes('2 Nights'), 'Combined invoice Damage Fine row must show 500.00 without inheriting 2 Nights');
 
 // ===========================================================================
 // TEST 3: COLLECTION REPORT vs FINANCE HUB CROSS-MODULE RECONCILIATION

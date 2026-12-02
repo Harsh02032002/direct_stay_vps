@@ -31,6 +31,7 @@ import {
   buildInvoiceRecord,
   buildMergedCombinedInvoice,
   isActiveInvoice,
+  isProvisionalFolioInvoice,
   isSeparateFoodOnlyInvoiceRecord,
   reconcileScopedStayInvoice,
   resolveInvoiceScope,
@@ -280,7 +281,92 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
       if (linked && isActiveInvoice(inv) && !isSeparateFoodOnlyInvoiceRecord(inv)) {
         invoiceBookingIds.add(linked.id);
       }
-      // NEVER recompute already-issued invoices! Preserve saved grandTotal, balanceDue, cgst, sgst, totalTax.
+      // Provisional in-house check-in folios (FOLIO/..., non-finalized) MUST reflect live POS / add-on charges
+      // immediately so Room Service food bills & amounts appear right away before checkout.
+      if (
+        linked &&
+        linked.status !== 'Cancelled' &&
+        linked.status !== 'No-Show' &&
+        isActiveInvoice(inv) &&
+        isProvisionalFolioInvoice(inv) &&
+        !isSeparateFoodOnlyInvoiceRecord(inv)
+      ) {
+        const rawBkg = appBookings.find((ab) => ab.id === linked.id);
+        const linkedChk = appCheckins.find(
+          (c) => c.id === linked.id || c.bookingId === linked.id || c.id === linked.bookingNo
+        );
+        const settledFood = getSettledFoodInvoiceSummaryForStay(invoices, [
+          linked.id,
+          linked.bookingNo,
+          linkedChk?.id,
+        ]);
+        const invExplicitNoGst =
+          inv.isWithoutGst === true ||
+          (inv.gstRate !== undefined && Number(inv.gstRate) <= 0);
+        const { folio, bill } = buildStayBill({
+          booking: rawBkg || linked,
+          checkin: linkedChk || null,
+          posOrders,
+          laundryOrders,
+          waterBottles,
+          rooms,
+          settings,
+          ...(invExplicitNoGst ? { gstEnabledOverride: false } : {}),
+          ...(settledFood.hasSettledFoodInvoice
+            ? {
+                excludeFoodOrderNumbers: settledFood.billedPosOrderNumbers,
+                excludeAllPriorFood: settledFood.billedPosOrderNumbers.length === 0,
+                excludeFoodSettlementPayments: true,
+                excludePaymentIds: settledFood.settledFoodPaymentIds,
+              }
+            : {}),
+        });
+        const roomTotal = r2(
+          bill.legacy.roomCharges +
+            bill.legacy.extraBedCharges +
+            bill.legacy.extraPersonCharges +
+            bill.legacy.earlyCheckInCharges +
+            bill.legacy.lateCheckOutCharges
+        );
+        const servicesTotal = r2(bill.subtotal - roomTotal);
+        return {
+          ...inv,
+          bookingId: linked.id,
+          bookingNo: linked.bookingNo,
+          gstRate: bill.headlineGstRate,
+          isWithoutGst: !bill.isGstInvoice,
+          invoiceScope: servicesTotal > 0 ? 'Booking + Other Services' : 'Only Booking',
+          roomNumbers: folio.roomNumbers.length > 0 ? folio.roomNumbers : inv.roomNumbers,
+          nights: folio.nights,
+          roomCharges: roomTotal,
+          otherServicesCharges: servicesTotal,
+          foodCharges: bill.legacy.foodCharges,
+          waterCharges: bill.legacy.waterCharges,
+          laundryCharges: bill.legacy.laundryCharges,
+          serviceCharges: bill.legacy.serviceCharges,
+          extraBedCharges: bill.legacy.extraBedCharges,
+          extraPersonCharges: bill.legacy.extraPersonCharges,
+          earlyCheckInCharges: bill.legacy.earlyCheckInCharges,
+          lateCheckOutCharges: bill.legacy.lateCheckOutCharges,
+          fineCharges: bill.legacy.fineCharges,
+          otherCharges: bill.legacy.otherCharges,
+          subtotal: bill.subtotal,
+          discount: bill.discount,
+          taxableAmount: bill.taxableAmount,
+          cgst: bill.cgst,
+          sgst: bill.sgst,
+          totalTax: bill.totalTax,
+          grandTotal: bill.grandTotal,
+          amountPaid: bill.receipts,
+          balanceDue: bill.balance,
+          refundDue: bill.refundDue,
+          paymentStatus: bill.paymentStatus,
+          ledgerLines: bill.lines,
+          taxRows: bill.taxRows,
+          amountInWords: bill.amountInWords,
+        };
+      }
+      // NEVER recompute already-finalized invoices! Preserve saved grandTotal, balanceDue, cgst, sgst, totalTax.
       return {
         ...inv,
         bookingId: linked ? linked.id : inv.bookingId,
@@ -361,7 +447,7 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
   }, [invoices, bookings, appBookings, appCheckins, posOrders, laundryOrders, waterBottles, rooms, settings]);
 
   const getInvoiceHasServices = (inv: InvoiceRecord): boolean => {
-    if (!inv.id.startsWith('FOLIO-')) {
+    if (!isProvisionalFolioInvoice(inv)) {
       return Number(inv.otherServicesCharges || 0) > 0 || inv.invoiceScope === 'Booking + Other Services';
     }
     return Number(inv.otherServicesCharges || 0) > 0;
@@ -1047,7 +1133,7 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
                     </tr>
                   ) : (
                     filteredInvoices.map((inv) => {
-                      const isFolioRow = inv.id.startsWith('FOLIO-');
+                      const isFolioRow = isProvisionalFolioInvoice(inv);
                       // Strict match ONLY by bookingId / bookingNo — NEVER fallback to bookings[0]!
                       const linkedBooking = findStrictBooking(inv.bookingId, inv.bookingNo);
                       const bookingForModal = linkedBooking || syntheticBookingFromInvoice(inv);
@@ -1095,7 +1181,7 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
                         !isFolioRow && !isRowCreditNote && !isRowSuperseded
                           ? invoices.filter(
                               (other) =>
-                                !other.id.startsWith('FOLIO-') &&
+                                !isProvisionalFolioInvoice(other) &&
                                 isActiveInvoice(other) &&
                                 ((inv.bookingId && other.bookingId === inv.bookingId) ||
                                   (inv.bookingNo && other.bookingNo === inv.bookingNo))

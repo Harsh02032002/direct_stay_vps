@@ -19,6 +19,8 @@ import {
   buildStayBill,
   buildInvoiceRecord,
   isActiveInvoice,
+  isProvisionalFolioInvoice,
+  isSeparateFoodOnlyInvoiceRecord,
   reconcileScopedStayInvoice,
   InvoiceScopeType,
   ROOM_ONLY_CHARGE_KINDS,
@@ -1080,7 +1082,7 @@ export async function executeAuthoritativePosOrder(
         isSandbox: deps.isSandbox,
         withLock: deps.withLock,
         expectedRevision: params.expectedRevision,
-        changedKeys: new Set(['posOrders', 'bookings', 'checkins', 'auditLogs']),
+        changedKeys: new Set(['posOrders', 'bookings', 'checkins', 'invoices', 'auditLogs']),
         syncMemState: deps.syncMemState,
         syncDomains: deps.syncDomains,
         mutate: async (stateData, ctx) => {
@@ -1088,6 +1090,7 @@ export async function executeAuthoritativePosOrder(
           const existingOrders: AnyRec[] = Array.isArray(stateData.posOrders) ? stateData.posOrders : [];
           const existingBookings: AnyRec[] = Array.isArray(stateData.bookings) ? stateData.bookings : [];
           const existingCheckins: AnyRec[] = Array.isArray(stateData.checkins) ? stateData.checkins : [];
+          const existingInvoices: AnyRec[] = Array.isArray(stateData.invoices) ? stateData.invoices : [];
           const orderId = String(orderInput.id || `POS-${Date.now()}`);
           const prevOrder = existingOrders.find((o) => o && String(o.id) === orderId);
 
@@ -1171,15 +1174,42 @@ export async function executeAuthoritativePosOrder(
             ? existingOrders.map((o) => (o && o.id === orderId ? savedOrder : o))
             : [savedOrder, ...existingOrders];
 
-          // Reconcile room-posted stay totals cleanly when linked to a stay
-          const linkStayId = String(savedOrder.bookingId || savedOrder.checkInId || savedOrder.checkinId || payload.postToBookingId || '').trim();
+          // Reconcile room-posted stay totals (and any provisional non-finalized FOLIO/... invoice) cleanly when linked to a stay
+          let linkStayId = String(savedOrder.bookingId || savedOrder.checkInId || savedOrder.checkinId || payload.postToBookingId || '').trim();
+          let targetCi = linkStayId
+            ? existingCheckins.find((c) => c && (c.id === linkStayId || c.bookingId === linkStayId)) || null
+            : null;
+          if (isPostToRoom && !targetCi && savedOrder.roomNumber) {
+            const normRoom = String(savedOrder.roomNumber).trim();
+            targetCi =
+              existingCheckins.find(
+                (c) =>
+                  c &&
+                  String(c.hotelId || 'hotel-1') === hotelId &&
+                  !c.checkedOutDateTime &&
+                  (String(c.roomNumber || '').trim() === normRoom ||
+                    (Array.isArray(c.bookedRooms) && c.bookedRooms.some((br: AnyRec) => String(br?.roomNumber || '').trim() === normRoom)))
+              ) || null;
+            if (targetCi) {
+              linkStayId = String(targetCi.bookingId || targetCi.id);
+              savedOrder.bookingId = linkStayId;
+              savedOrder.checkInId = targetCi.id;
+              stateData.posOrders = stateData.posOrders.map((o: AnyRec) => (o && o.id === orderId ? savedOrder : o));
+            }
+          }
           let updatedBooking: AnyRec | null = null;
           let updatedCheckin: AnyRec | null = null;
+          let updatedProvisionalInvoice: AnyRec | null = null;
           if (isPostToRoom && linkStayId) {
             const billSettings = resolveAuthoritativeBillSettings(hotel, stateData, hotelId);
             const targetBkg = existingBookings.find((b) => b && b.id === linkStayId) || null;
-            const targetCi = existingCheckins.find((c) => c && (c.id === linkStayId || c.bookingId === linkStayId)) || null;
+            if (!targetCi) {
+              targetCi = existingCheckins.find((c) => c && (c.id === linkStayId || c.bookingId === linkStayId)) || null;
+            }
             if (targetCi || targetBkg) {
+              const hotelInvoices = existingInvoices.filter((i) => i && String(i.hotelId || 'hotel-1') === hotelId);
+              const stayRefIds = [targetBkg?.id, targetCi?.id, targetCi?.bookingId, linkStayId].filter(Boolean).map(String);
+              const settledFood = getSettledFoodInvoiceSummaryForStay(hotelInvoices, stayRefIds);
               const stayRebuilt = buildStayBill({
                 booking: targetBkg,
                 checkin: targetCi,
@@ -1188,6 +1218,14 @@ export async function executeAuthoritativePosOrder(
                 laundryOrders: Array.isArray(stateData.laundryOrders) ? stateData.laundryOrders : [],
                 rooms: Array.isArray(stateData.rooms) ? stateData.rooms : [],
                 settings: billSettings,
+                ...(settledFood.hasSettledFoodInvoice
+                  ? {
+                      excludeFoodOrderNumbers: settledFood.billedPosOrderNumbers,
+                      excludeAllPriorFood: settledFood.billedPosOrderNumbers.length === 0,
+                      excludeFoodSettlementPayments: true,
+                      excludePaymentIds: settledFood.settledFoodPaymentIds,
+                    }
+                  : {}),
               });
               if (targetBkg) {
                 updatedBooking = stampEntityVersion(
@@ -1216,6 +1254,64 @@ export async function executeAuthoritativePosOrder(
                 );
                 stateData.checkins = existingCheckins.map((c) => (c && c.id === targetCi.id ? updatedCheckin! : c));
               }
+
+              // Keep any active, non-finalized provisional FOLIO/... invoice in sync with the updated live stay bill
+              // (NEVER mutate finalized legal invoices!).
+              const stayIdSet = new Set(stayRefIds);
+              const provisionalInv = existingInvoices.find(
+                (inv) =>
+                  inv &&
+                  String(inv.hotelId || 'hotel-1') === hotelId &&
+                  isActiveInvoice(inv) &&
+                  isProvisionalFolioInvoice(inv) &&
+                  !isSeparateFoodOnlyInvoiceRecord(inv) &&
+                  (stayIdSet.has(String(inv.bookingId || '')) || stayIdSet.has(String(inv.checkInId || '')))
+              );
+              if (provisionalInv) {
+                const roomNums =
+                  stayRebuilt.folio.roomNumbers.length > 0
+                    ? stayRebuilt.folio.roomNumbers
+                    : Array.isArray(provisionalInv.roomNumbers) && provisionalInv.roomNumbers.length > 0
+                    ? provisionalInv.roomNumbers
+                    : [String(provisionalInv.roomNumber || targetCi?.roomNumber || targetBkg?.roomNumber || '')].filter(Boolean);
+                const rebuiltInv = buildInvoiceRecord({
+                  id: String(provisionalInv.id),
+                  invoiceNumber: String(provisionalInv.invoiceNumber),
+                  hotelId,
+                  bookingId: String(provisionalInv.bookingId || targetBkg?.id || targetCi?.id || linkStayId),
+                  checkInId: String(provisionalInv.checkInId || targetCi?.id || linkStayId),
+                  guestName: String(provisionalInv.guestName || targetCi?.guestName || targetBkg?.guestName || 'Guest'),
+                  guestMobile: String(provisionalInv.guestMobile || provisionalInv.mobile || targetCi?.mobile || targetBkg?.mobile || ''),
+                  guestAddress: String(provisionalInv.guestAddress || targetCi?.address || targetBkg?.address || ''),
+                  companyName: provisionalInv.companyName || targetCi?.companyName || targetBkg?.companyName,
+                  guestGstNumber: provisionalInv.guestGstNumber || provisionalInv.gstNumber || targetCi?.gstNumber || targetBkg?.gstNumber,
+                  roomNumbers: roomNums,
+                  checkInDate: stayRebuilt.folio.checkInDate || String(provisionalInv.checkInDate || targetCi?.checkInDate || ''),
+                  checkOutDate: stayRebuilt.folio.checkOutDate || String(provisionalInv.checkOutDate || targetCi?.checkOutDate || ''),
+                  nights: stayRebuilt.folio.nights,
+                  bill: stayRebuilt.bill,
+                  paymentMethod: String(provisionalInv.paymentMethod || targetCi?.paymentMethod || targetBkg?.paymentMethod || 'Cash'),
+                  invoiceScope: 'Booking + Other Services',
+                  dateCreated: String(provisionalInv.dateCreated || provisionalInv.date || getTodayIst()),
+                  invoiceStatus: 'Generated',
+                  extra: {
+                    isFinalInvoice: false,
+                    grcNumber: provisionalInv.grcNumber || targetCi?.grcNumber || targetBkg?.grcNumber,
+                    ...(Array.isArray(provisionalInv.paymentHistory) && provisionalInv.paymentHistory.length > 0
+                      ? { paymentHistory: provisionalInv.paymentHistory }
+                      : {}),
+                  },
+                });
+                updatedProvisionalInvoice = stampEntityVersion(
+                  rebuiltInv,
+                  provisionalInv,
+                  ctx.nowIso,
+                  caller.username || 'POS'
+                );
+                stateData.invoices = existingInvoices.map((inv) =>
+                  inv && String(inv.id) === String(provisionalInv.id) ? updatedProvisionalInvoice! : inv
+                );
+              }
             }
           }
 
@@ -1229,6 +1325,7 @@ export async function executeAuthoritativePosOrder(
                 bill: authPos.bill,
                 booking: updatedBooking,
                 checkin: updatedCheckin,
+                invoice: updatedProvisionalInvoice,
                 posOrders: (stateData.posOrders as AnyRec[]).filter((o) => o && (o.hotelId || 'hotel-1') === hotelId),
               },
             },
