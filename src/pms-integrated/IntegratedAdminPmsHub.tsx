@@ -5493,6 +5493,22 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
             checkins: authRes.checkins,
             auditLogs: authRes.auditLogs,
           });
+          // POST /api/pos/orders returns the re-totalled room stay as singular `booking` / `checkin`
+          // (not `bookings` / `checkins` arrays). Without this the room folio totals for a
+          // room-posted food bill stayed stale in the browser until the next login reloaded state.
+          const stayBookings =
+            !Array.isArray(authRes.bookings) && authRes.booking ? [authRes.booking] : undefined;
+          const stayCheckins =
+            !Array.isArray(authRes.checkins) && authRes.checkin ? [authRes.checkin] : undefined;
+          if (stayBookings || stayCheckins) {
+            publishAuthoritativeStatePatch({
+              hotelId: selectedHotelId,
+              stateRevision: authRes.stateRevision,
+              mergeMode: 'upsert',
+              bookings: stayBookings,
+              checkins: stayCheckins,
+            });
+          }
         })
         .catch((err: any) => {
           showToast(err?.message || 'Failed to save POS order to server.', 'error');
