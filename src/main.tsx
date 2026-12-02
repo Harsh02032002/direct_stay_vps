@@ -48,30 +48,32 @@ if (typeof window !== 'undefined') {
     return false;
   };
 
-  const isStaleChunkMessage = (msg: string) =>
-    msg.includes('Failed to fetch dynamically imported module') ||
-    msg.includes('error loading dynamically imported module') ||
-    msg.includes('Importing a module script failed') ||
-    msg.includes('Unable to preload CSS');
-
-  window.addEventListener('error', (event) => {
-    const msg = String(event?.message || '');
-    if (msg.includes('is not defined') || msg.includes('before initialization') || isStaleChunkMessage(msg)) {
+  const recoverFromStaleBundle = (msg: string) => {
+    if (
+      msg.includes('is not defined') ||
+      msg.includes('before initialization') ||
+      msg.includes('Failed to fetch dynamically imported module') ||
+      msg.includes('error loading dynamically imported module') ||
+      msg.includes('Importing a module script failed') ||
+      msg.includes('Unable to preload CSS') ||
+      msg.includes('Loading chunk')
+    ) {
       reloadForStaleBundle();
     }
+  };
+
+  window.addEventListener('error', (event) => {
+    recoverFromStaleBundle(String(event?.message || ''));
+  });
+
+  window.addEventListener('unhandledrejection', (event) => {
+    const reason: any = event?.reason;
+    recoverFromStaleBundle(String(reason?.message || reason || ''));
   });
 
   // A lazy chunk from an older deploy no longer exists on the server: reload to pick up the new build
   window.addEventListener('vite:preloadError', (event) => {
     if (reloadForStaleBundle()) event.preventDefault();
-  });
-
-  window.addEventListener('unhandledrejection', (event) => {
-    const reason: any = event?.reason;
-    const msg = String(reason?.message || reason || '');
-    if (isStaleChunkMessage(msg)) {
-      reloadForStaleBundle();
-    }
   });
 }
 
