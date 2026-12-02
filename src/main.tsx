@@ -33,12 +33,13 @@ if (typeof window !== 'undefined') {
     { capture: true, passive: true }
   );
 
-  window.addEventListener('error', (event) => {
-    const msg = String(event?.message || '');
+  const recoverFromStaleBundle = (msg: string) => {
     if (
       msg.includes('is not defined') ||
       msg.includes('before initialization') ||
-      msg.includes('Failed to fetch dynamically imported module')
+      msg.includes('Failed to fetch dynamically imported module') ||
+      msg.includes('Importing a module script failed') ||
+      msg.includes('Loading chunk')
     ) {
       const lastReload = Number(sessionStorage.getItem('ds_stale_bundle_reload') || '0');
       if (Date.now() - lastReload > 10000) {
@@ -46,6 +47,15 @@ if (typeof window !== 'undefined') {
         window.location.reload();
       }
     }
+  };
+
+  window.addEventListener('error', (event) => {
+    recoverFromStaleBundle(String(event?.message || ''));
+  });
+
+  window.addEventListener('unhandledrejection', (event) => {
+    const reason: any = event?.reason;
+    recoverFromStaleBundle(String(reason?.message || reason || ''));
   });
 }
 

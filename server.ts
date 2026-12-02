@@ -2015,22 +2015,37 @@ async function startServer() {
   });
 
   // Public read-only endpoint for landing page CMS & SaaS pricing packages (no sensitive or tenant data)
-  app.get("/api/public/website-config", async (_req, res) => {
+  app.get("/api/public/website-config", async (req, res) => {
     try {
       const db = await getMongoDatabase();
       const doc = await db
         .collection("pms_app_state")
         .findOne({ _id: "FULL_PMS_BACKUP" as any });
       const rawData = doc && doc.data ? doc.data : {};
-      return res.json({
+      const slimPublic = offloadDataUrisToMediaUrls({
+        systemWebsite: rawData.systemWebsite || null,
+        customPages: Array.isArray(rawData.customPages) ? rawData.customPages : [],
+        packages: Array.isArray(rawData.packages) ? rawData.packages : [],
+      });
+      const payloadJson = JSON.stringify({
         success: true,
-        data: {
-          systemWebsite: rawData.systemWebsite || null,
-          customPages: Array.isArray(rawData.customPages) ? rawData.customPages : [],
-          packages: Array.isArray(rawData.packages) ? rawData.packages : [],
-        },
+        data: slimPublic,
         updatedAt: doc?.updatedAt || null,
       });
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("Cache-Control", "public, max-age=60");
+      if (
+        payloadJson.length > 4096 &&
+        String(req.headers["accept-encoding"] || "").includes("gzip")
+      ) {
+        return zlib.gzip(Buffer.from(payloadJson, "utf8"), { level: 5 }, (gzErr, gzBuf) => {
+          if (gzErr || !gzBuf) return res.send(payloadJson);
+          res.setHeader("Content-Encoding", "gzip");
+          res.setHeader("Vary", "Accept-Encoding");
+          return res.send(gzBuf);
+        });
+      }
+      return res.send(payloadJson);
     } catch (err: any) {
       return res.status(500).json({
         success: false,
@@ -15043,28 +15058,31 @@ An error occurred while connecting to the Gemini engines: *"${err.message}"*.
       return res.sendFile(fullPath);
     }
 
-    // Serve content-hashed Vite JS/CSS bundles fast with gzip + immutable caching; fallback to latest bundle if old hash requested
-    app.get("/assets/:filename", (req, res, next) => {
+    // Serve content-hashed Vite JS/CSS bundles fast with gzip + immutable caching.
+    // Only fallback for main index-*.js / index-*.css; return 404 for stale lazy chunks so
+    // the browser's chunk-error recovery cleanly reloads the fresh bundle instead of hanging in Suspense.
+    app.get("/assets/:filename", (req, res) => {
       const requestedFile = path.join(assetsPath, req.params.filename);
       if (fs.existsSync(requestedFile)) {
         return sendCompressedAsset(req, res, requestedFile, "public, max-age=31536000, immutable");
       }
       try {
         const files = fs.existsSync(assetsPath) ? fs.readdirSync(assetsPath) : [];
-        if (req.params.filename.endsWith(".js")) {
+        if (req.params.filename.startsWith("index-") && req.params.filename.endsWith(".js")) {
           const currentJs = files.find((f) => f.startsWith("index-") && f.endsWith(".js"));
           if (currentJs) {
             return sendCompressedAsset(req, res, path.join(assetsPath, currentJs), "no-store, no-cache, must-revalidate");
           }
         }
-        if (req.params.filename.endsWith(".css")) {
+        if (req.params.filename.startsWith("index-") && req.params.filename.endsWith(".css")) {
           const currentCss = files.find((f) => f.startsWith("index-") && f.endsWith(".css"));
           if (currentCss) {
             return sendCompressedAsset(req, res, path.join(assetsPath, currentCss), "no-store, no-cache, must-revalidate");
           }
         }
       } catch {}
-      next();
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(404).type("text/plain").send("Asset not found (stale build chunk)");
     });
 
     app.use(
