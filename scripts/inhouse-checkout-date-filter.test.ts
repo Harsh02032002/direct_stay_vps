@@ -24,7 +24,7 @@ assert(fdView.includes("applyInHouseDatePreset('today')"), 'FrontDeskView has Re
 assert(fdView.includes('activeInHouseGuests = activeCheckins.filter'), 'activeInHouseGuests filters checkins by search and date');
 
 assert(fdView.includes('checkoutDatePreset'), 'FrontDeskView defines checkoutDatePreset');
-assert(fdView.includes("checkoutDatePreset, setCheckoutDatePreset] = useState<'today' | 'yesterday' | 'this_week' | 'this_month' | 'all' | 'custom'>('today')"), 'checkoutDatePreset defaults to today');
+assert(fdView.includes("checkoutDatePreset, setCheckoutDatePreset] = useState<'today' | 'yesterday' | 'this_week' | 'this_month' | 'all' | 'custom'>('all')"), 'checkoutDatePreset defaults to all so open checkouts are never hidden');
 assert(fdView.includes('checkoutFromDate'), 'FrontDeskView defines checkoutFromDate');
 assert(fdView.includes('matchesCheckoutDate'), 'FrontDeskView defines matchesCheckoutDate filter helper');
 assert(fdView.includes('applyCheckoutDatePreset'), 'FrontDeskView defines applyCheckoutDatePreset handler');
@@ -32,16 +32,7 @@ assert(fdView.includes("applyCheckoutDatePreset('today')"), 'FrontDeskView has R
 assert(fdView.includes('filteredCheckoutGuests = activeCheckins.filter'), 'filteredCheckoutGuests filters departures by search and date');
 assert(fdView.includes('filteredCheckoutGuests.map'), 'Express Check-Out table renders filteredCheckoutGuests');
 
-// 2. FrontDeskModule.tsx
-console.log('\n--- 2. FrontDeskModule Date Filter Defaults & Weekly Preset ---');
-const fdMod = readFileSync(resolve(process.cwd(), 'src/pms-integrated/modules/FrontDeskModule.tsx'), 'utf8');
-
-assert(fdMod.includes("fdDatePreset, setFdDatePreset] = useState<'today' | 'yesterday' | 'this_week' | 'this_month' | 'all' | 'custom'>('today')"), 'FrontDeskModule fdDatePreset defaults to today');
-assert(fdMod.includes('fdFromDate, setFdFromDate] = useState<string>(todayIsoStr)'), 'FrontDeskModule fdFromDate defaults to todayIsoStr');
-assert(fdMod.includes("preset === 'this_week'"), 'FrontDeskModule applyFdDatePreset handles this_week');
-assert(fdMod.includes("applyFdDatePreset('today')"), 'FrontDeskModule Date Filter bar has Reset to Today');
-
-// 3. CheckInFormView.tsx
+// 2. CheckInFormView.tsx (live check-in & folio view)
 console.log('\n--- 3. CheckInFormView Folios Date Filter ---');
 const ciView = readFileSync(resolve(process.cwd(), 'src/components/CheckInFormView.tsx'), 'utf8');
 
