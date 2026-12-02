@@ -21,50 +21,44 @@ import { showToast, dismissToast, subscribeToasts, ToastItem } from './utils/toa
 import { deduplicateInvoicesByBooking, normalizeInvoiceConditions } from './utils/invoiceConditions';
 import { Room, Booking, GuestCheckIn, Invoice, Expense, CashHandover, HotelPolicy, UserRole, WaterBottleRecord, Staff, AuditLog, RoomVerification, HotelSettings, Hotel, SystemWebsiteConfig, Testimonial, RolePermission, SaaSPackage, CustomPage, InventoryProduct, InventoryCategory, InventorySupplier, InventoryPurchase, InventoryStockMovement, PosItem, PosOrder, PosCategory, PosTableRecord, PettyCashTransaction, CashBankAccount, FinanceVoucher, Vendor, OwnerDirectorPayment, StaffReimbursement, DailyClosingRecord, LaundryItemMaster, LaundryOrder, LostAndFoundItem, HousekeepingCleaningLog, AppNotification, NotificationEventType, DeletedItemRecord, TravelAgent, AgentCommissionPayment, FoodAdvanceBooking, StaffLeaveRequest } from './types';
 import Sidebar from './components/Sidebar';
-import type { HotelOwnerSubTab } from './components/HotelOwnerView';
 import NotificationBellAndDrawer, {
   resolveNotificationActionLink,
   filterNotificationsForRoleAndHotel
 } from './components/NotificationBellAndDrawer';
-import type { LoginPortalMode } from './components/LoginView';
 import WhatsAppSupportWidget, { DEFAULT_WHATSAPP_NUMBER, buildDirectStayWhatsappUrl } from './components/WhatsAppSupportWidget';
 
-const LoginView = React.lazy(() => import('./components/LoginView'));
-const FrontWebsite = React.lazy(() => import('./components/FrontWebsite'));
-const FrontWebsitePrototype = React.lazy(() => import('./components/FrontWebsitePrototype'));
-const HotelPublicBookingPage = React.lazy(() => import('./components/HotelPublicBookingPage'));
-const DigitalMenuView = React.lazy(() => import('./components/DigitalMenuView'));
+import LoginView, { type LoginPortalMode } from './components/LoginView';
+import FrontWebsite from './components/FrontWebsite';
+import FrontWebsitePrototype from './components/FrontWebsitePrototype';
+import HotelPublicBookingPage from './components/HotelPublicBookingPage';
+import DigitalMenuView from './components/DigitalMenuView';
 
-const DashboardView = React.lazy(() => import('./components/DashboardView'));
-const TodayBookingsView = React.lazy(() => import('./components/TodayBookingsView'));
-const RoomManagementView = React.lazy(() => import('./components/RoomManagementView'));
-const CalendarBookingView = React.lazy(() => import('./components/CalendarBookingView'));
-const ReservationView = React.lazy(() => import('./components/ReservationView'));
-const CheckInFormView = React.lazy(() => import('./components/CheckInFormView'));
-const InvoiceView = React.lazy(() => import('./components/InvoiceView'));
-const ReportsView = React.lazy(() => import('./components/ReportsView'));
-const DailyReportView = React.lazy(() => import('./components/DailyReportView'));
-const PolicyManager = React.lazy(() => import('./components/PolicyManager'));
-const ExpenseView = React.lazy(() => import('./components/ExpenseView'));
-const CashHandoverView = React.lazy(() => import('./components/CashHandoverView'));
-const StaffManagementView = React.lazy(() => import('./components/StaffManagementView'));
-const GuestUserListView = React.lazy(() => import('./components/GuestUserListView'));
-const AuditLogsView = React.lazy(() => import('./components/AuditLogsView'));
-const OtaManagerView = React.lazy(() => import('./components/OtaManagerView'));
-const SuperAdminHub = React.lazy(() => import('./components/SuperAdminHub'));
-const HotelOwnerView = React.lazy(() => import('./components/HotelOwnerView'));
-const ProfileSettingsView = React.lazy(() => import('./components/ProfileSettingsView'));
-const InventoryView = React.lazy(() => import('./components/InventoryView'));
-const PosView = React.lazy(() => import('./components/PosView'));
-const FinanceView = React.lazy(() => import('./components/FinanceView'));
-const FrontDeskView = React.lazy(() => import('./components/FrontDeskView'));
-const HousekeepingView = React.lazy(() =>
-  import('./components/HousekeepingView').then((m) => ({ default: m.HousekeepingView }))
-);
-const IntegratedAdminPmsHub = React.lazy(() => import('./pms-integrated/IntegratedAdminPmsHub'));
-const StandalonePosLayout = React.lazy(() =>
-  import('./pms-integrated/components/StandalonePosLayout').then((m) => ({ default: m.StandalonePosLayout }))
-);
+import DashboardView from './components/DashboardView';
+import TodayBookingsView from './components/TodayBookingsView';
+import RoomManagementView from './components/RoomManagementView';
+import CalendarBookingView from './components/CalendarBookingView';
+import ReservationView from './components/ReservationView';
+import CheckInFormView from './components/CheckInFormView';
+import InvoiceView from './components/InvoiceView';
+import ReportsView from './components/ReportsView';
+import DailyReportView from './components/DailyReportView';
+import PolicyManager from './components/PolicyManager';
+import ExpenseView from './components/ExpenseView';
+import CashHandoverView from './components/CashHandoverView';
+import StaffManagementView from './components/StaffManagementView';
+import GuestUserListView from './components/GuestUserListView';
+import AuditLogsView from './components/AuditLogsView';
+import OtaManagerView from './components/OtaManagerView';
+import SuperAdminHub from './components/SuperAdminHub';
+import HotelOwnerView, { type HotelOwnerSubTab } from './components/HotelOwnerView';
+import ProfileSettingsView from './components/ProfileSettingsView';
+import InventoryView from './components/InventoryView';
+import PosView from './components/PosView';
+import FinanceView from './components/FinanceView';
+import FrontDeskView from './components/FrontDeskView';
+import { HousekeepingView } from './components/HousekeepingView';
+import IntegratedAdminPmsHub from './pms-integrated/IntegratedAdminPmsHub';
+import { StandalonePosLayout } from './pms-integrated/components/StandalonePosLayout';
 import {
   mapPosPathToSubTab,
   mapPosSubTabToPath,
@@ -5671,12 +5665,6 @@ export default function App() {
             renderPublicHotelBookingPage(true)
           ) : (
             <div className="max-w-7xl mx-auto space-y-5 sm:space-y-6">
-              {isInitialHydrating && (
-                <div className="flex items-center gap-3 rounded-xl border border-[#E8DEC8] bg-white px-4 py-2.5 text-sm text-[#6E5011] shadow-xs">
-                  <span className="h-4 w-4 shrink-0 rounded-full border-2 border-[#C49A3A] border-t-transparent animate-spin" />
-                  <span>Loading hotel data. The screen is ready and live figures will appear shortly.</span>
-                </div>
-              )}
               {renderTabContent()}
             </div>
           )}

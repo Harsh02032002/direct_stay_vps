@@ -369,7 +369,7 @@ const DEV_INDEX_HTML = `<!doctype html>
     <meta name="keywords" content="${homeRoute.keywords}" />
   </head>
   <body>
-    <div id="root"><div style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F7F1E6;color:#6E5011;font-family:sans-serif;">Loading DirectStay…</div></div>
+    <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -62,31 +62,6 @@ if (typeof window !== 'undefined') {
 const rootEl = document.getElementById('root');
 if (rootEl) {
   createRoot(rootEl).render(
-    React.createElement(
-      StrictMode,
-      null,
-      React.createElement(
-        React.Suspense,
-        {
-          fallback: React.createElement(
-            'div',
-            {
-              style: {
-                minHeight: '100vh',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                background: '#F7F1E6',
-                color: '#6E5011',
-                fontFamily: 'sans-serif',
-                gap: '10px',
-              },
-            },
-            'Loading DirectStay…'
-          ),
-        },
-        React.createElement(App)
-      )
-    )
+    React.createElement(StrictMode, null, React.createElement(App))
   );
 }

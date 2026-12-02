@@ -17,8 +17,13 @@ import { FrontDeskModule } from './modules/FrontDeskModule';
 import { InvoiceModule } from './modules/InvoiceModule';
 import { RoomManagementModule } from './modules/RoomManagementModule';
 import { HousekeepingModule, RoomHousekeepingPatch } from './modules/HousekeepingModule';
+import { PosModule } from './modules/PosModule';
 import { InventoryModule } from './modules/InventoryModule';
 import InventoryView from '../components/InventoryView';
+import { OtaManagerModule } from './modules/OtaManagerModule';
+import { FinanceModule } from './modules/FinanceModule';
+import { ReportsModule } from './modules/ReportsModule';
+import { StaffModule } from './modules/StaffModule';
 import { AuditLogsModule } from './modules/AuditLogsModule';
 import { PublicBookingModule } from './modules/PublicBookingModule';
 import CalendarBookingView from '../components/CalendarBookingView';
@@ -1070,12 +1075,6 @@ export function mapStandaloneCheckinToRecord(
     remarks: anyC.specialRequests || '',
   };
 }
-
-const PosModule = React.lazy(() => import('./modules/PosModule').then(({ PosModule }) => ({ default: PosModule })));
-const OtaManagerModule = React.lazy(() => import('./modules/OtaManagerModule').then(({ OtaManagerModule }) => ({ default: OtaManagerModule })));
-const FinanceModule = React.lazy(() => import('./modules/FinanceModule').then(({ FinanceModule }) => ({ default: FinanceModule })));
-const ReportsModule = React.lazy(() => import('./modules/ReportsModule').then(({ ReportsModule }) => ({ default: ReportsModule })));
-const StaffModule = React.lazy(() => import('./modules/StaffModule').then(({ StaffModule }) => ({ default: StaffModule })));
 
 type DeferredCollection = 'assetGroups' | 'roomBlocks' | 'priceHistory' | 'otaChannels' |
   'vendorBills' | 'miscIncome' | 'otaSettlements' | 'rbacMatrix';
@@ -5822,7 +5821,6 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       onClickCapture={handleRbacActionGuardCapture}
       onSubmitCapture={handleRbacActionGuardCapture}
     >
-      <React.Suspense fallback={<div role="status" className="py-8 text-center text-sm text-luxury-brown-600">Loading module…</div>}>
       {normalizedStaffRole &&
         (!activeModulePerm.createEdit ||
           !activeModulePerm.deleteCancel ||
@@ -7885,7 +7883,6 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           setPosSubTab('terminal');
         }}
       />
-      </React.Suspense>
     </div>
   );
 };
