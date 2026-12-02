@@ -950,7 +950,23 @@ export async function executeAuthoritativeCheckIn(
                 };
               }
               generatedInvoice = stampEntityVersion(invRec, null, ctx.nowIso, caller.username || 'Front Desk');
-              stateData.invoices = deduplicateInvoicesByBooking([generatedInvoice as any, ...(invoicesList as any)]);
+              // Dedupe only against this stay's own invoices. Legacy duplicates of OTHER bookings are left alone so
+              // the common case stays a pure prepend (tiny $push to Atlas instead of re-uploading every invoice).
+              const genStayKey = String((generatedInvoice as any).bookingId || (generatedInvoice as any).checkInId || '');
+              const genHotelKey = String((generatedInvoice as any).hotelId || hotelId);
+              const isSameStay = (inv: any) =>
+                Boolean(genStayKey) &&
+                inv &&
+                String(inv.hotelId || 'hotel-1') === genHotelKey &&
+                String(inv.bookingId || inv.checkInId || '') === genStayKey;
+              const sameStayInvoices = invoicesList.filter(isSameStay);
+              stateData.invoices =
+                sameStayInvoices.length === 0
+                  ? [generatedInvoice, ...invoicesList]
+                  : [
+                      ...deduplicateInvoicesByBooking([generatedInvoice as any, ...(sameStayInvoices as any)]),
+                      ...invoicesList.filter((inv) => !isSameStay(inv)),
+                    ];
             }
           }
 

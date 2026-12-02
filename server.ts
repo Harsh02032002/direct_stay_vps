@@ -3383,6 +3383,12 @@ async function startServer() {
     return Number.isFinite(v) && v < 100000000 ? v : 0;
   };
 
+  // Counters only ever grow ($max/$inc), so once this process has floored a counter to N, flooring it again to
+  // <= N is a no-op round trip we can skip. Uniqueness is still enforced by the unique registry inserts below.
+  const counterFloorCache = new Map<string, number>();
+  // Highest invoice_registry sequence seen per series (refreshed from MongoDB on any number collision)
+  const invoiceRegistryMaxCache = new Map<string, number>();
+
   const allocateAtomicGrcFromDb = async (
     db: any,
     opts: {
@@ -3405,32 +3411,37 @@ async function startServer() {
     const counterId = `${opts.hotelId}:GRC:${fyLabel}`;
     const floorSeq = Math.max(0, Number(opts.minSeq || 1) - 1, Number(opts.existingMaxSeq || 0));
 
-    // Atomically floor counter at >= floorSeq without ever decreasing an active counter
-    try {
-      await db.collection("grc_counters").updateOne(
-        { _id: counterId as any },
-        {
-          $max: { seq: floorSeq },
-          $setOnInsert: {
-            hotelId: opts.hotelId,
-            prefix: cleanPrefix,
-            financialYear: fyLabel,
-            yr2,
-            createdAt: new Date().toISOString(),
-          },
-        },
-        { upsert: true }
-      );
-    } catch (upsertErr: any) {
-      if (upsertErr?.code === 11000) {
+    // Atomically floor counter at >= floorSeq without ever decreasing an active counter (skipped when this
+    // process already floored it at least that high)
+    if (floorSeq > (counterFloorCache.get(counterId) ?? -1)) {
+      try {
         await db.collection("grc_counters").updateOne(
           { _id: counterId as any },
-          { $max: { seq: floorSeq } }
+          {
+            $max: { seq: floorSeq },
+            $setOnInsert: {
+              hotelId: opts.hotelId,
+              prefix: cleanPrefix,
+              financialYear: fyLabel,
+              yr2,
+              createdAt: new Date().toISOString(),
+            },
+          },
+          { upsert: true }
         );
-      } else {
-        throw upsertErr;
+      } catch (upsertErr: any) {
+        if (upsertErr?.code === 11000) {
+          await db.collection("grc_counters").updateOne(
+            { _id: counterId as any },
+            { $max: { seq: floorSeq } }
+          );
+        } else {
+          throw upsertErr;
+        }
       }
+      counterFloorCache.set(counterId, Math.max(counterFloorCache.get(counterId) ?? 0, floorSeq));
     }
+    let grcFloorRefreshed = false;
 
     for (let attempt = 0; attempt < 50; attempt++) {
       const updated = await db.collection("grc_counters").findOneAndUpdate(
@@ -3449,6 +3460,7 @@ async function startServer() {
       );
       const seqDoc = updated && typeof updated === "object" && "value" in updated ? (updated as any).value : updated;
       const seq = Number(seqDoc?.seq || floorSeq + 1);
+      counterFloorCache.set(counterId, Math.max(counterFloorCache.get(counterId) ?? 0, seq));
       const candidate = `${cleanPrefix}/${seq}/${yr2}`;
       const upper = candidate.toUpperCase();
 
@@ -3474,6 +3486,13 @@ async function startServer() {
         if (insErr?.code === 11000) {
           // Another concurrent request or historical record claimed this exact GRC — advance atomically
           opts.existingUsedSet?.add(upper);
+          if (!grcFloorRefreshed && floorSeq > seq) {
+            // The counter is behind our floor (e.g. counter doc was reset): re-apply the floor once, as the
+            // uncached code did on every call.
+            grcFloorRefreshed = true;
+            await db.collection("grc_counters").updateOne({ _id: counterId as any }, { $max: { seq: floorSeq } });
+            counterFloorCache.set(counterId, Math.max(counterFloorCache.get(counterId) ?? 0, floorSeq));
+          }
           continue;
         }
         throw insErr;
@@ -3693,45 +3712,58 @@ async function startServer() {
       hotelId: opts.hotelId,
       date: targetDate,
     });
-    const registryMaxSeq = await getRegistryMaxSeqForSeries(db, {
+    const registryQuery = {
       hotelId: opts.hotelId,
       series: opts.series,
       prefix: seriesPrefix,
       financialYear: fy.fyLabel,
       autoResetOnFinancialYear: opts.settings.autoResetOnFinancialYear,
-    });
+    };
+    const registryCacheKey = `${opts.hotelId}|${opts.series}|${seriesPrefix}|${
+      opts.settings.autoResetOnFinancialYear ? fy.fyLabel : "ALL"
+    }`;
+    let registryMaxSeq = invoiceRegistryMaxCache.get(registryCacheKey);
+    if (registryMaxSeq === undefined) {
+      registryMaxSeq = await getRegistryMaxSeqForSeries(db, registryQuery);
+      invoiceRegistryMaxCache.set(registryCacheKey, registryMaxSeq);
+    }
 
     const floorSeq = Math.max(0, startNum - 1, scanned.maxSequence, registryMaxSeq);
     const nowIso = new Date().toISOString();
 
-    // Atomically floor counter at >= floorSeq without ever decreasing an active counter
-    try {
-      await db.collection("invoice_counters").updateOne(
-        { _id: counterId as any },
-        {
-          $max: { seq: floorSeq },
-          $setOnInsert: {
-            hotelId: opts.hotelId,
-            series: opts.series,
-            financialYear: fy.fyLabel,
-            counterScope,
-            prefix: seriesPrefix,
-            padding: opts.settings.numberPadding,
-            createdAt: nowIso,
-          },
-        },
-        { upsert: true }
-      );
-    } catch (upsertErr: any) {
-      if (upsertErr?.code === 11000) {
+    // Atomically floor counter at >= floorSeq without ever decreasing an active counter (skipped when this
+    // process already floored it at least that high)
+    if (floorSeq > (counterFloorCache.get(counterId) ?? -1)) {
+      try {
         await db.collection("invoice_counters").updateOne(
           { _id: counterId as any },
-          { $max: { seq: floorSeq } }
+          {
+            $max: { seq: floorSeq },
+            $setOnInsert: {
+              hotelId: opts.hotelId,
+              series: opts.series,
+              financialYear: fy.fyLabel,
+              counterScope,
+              prefix: seriesPrefix,
+              padding: opts.settings.numberPadding,
+              createdAt: nowIso,
+            },
+          },
+          { upsert: true }
         );
-      } else {
-        throw upsertErr;
+      } catch (upsertErr: any) {
+        if (upsertErr?.code === 11000) {
+          await db.collection("invoice_counters").updateOne(
+            { _id: counterId as any },
+            { $max: { seq: floorSeq } }
+          );
+        } else {
+          throw upsertErr;
+        }
       }
+      counterFloorCache.set(counterId, Math.max(counterFloorCache.get(counterId) ?? 0, floorSeq));
     }
+    let refreshedAfterCollision = false;
 
     for (let attempt = 0; attempt < 100; attempt++) {
       const updated = await db.collection("invoice_counters").findOneAndUpdate(
@@ -3753,6 +3785,7 @@ async function startServer() {
       const seqDoc =
         updated && typeof updated === "object" && "value" in updated ? (updated as any).value : updated;
       const seq = Number(seqDoc?.seq || floorSeq + 1);
+      counterFloorCache.set(counterId, Math.max(counterFloorCache.get(counterId) ?? 0, seq));
       const formatted = formatDynamicInvoiceNumber({
         series: opts.series,
         sequence: seq,
@@ -3783,6 +3816,10 @@ async function startServer() {
           createdAt: new Date().toISOString(),
         });
         scanned.usedNumbers.add(upper);
+        invoiceRegistryMaxCache.set(
+          registryCacheKey,
+          Math.max(invoiceRegistryMaxCache.get(registryCacheKey) ?? 0, seq)
+        );
         return {
           invoiceNumber: formatted.invoiceNumber,
           sequence: seq,
@@ -3793,6 +3830,20 @@ async function startServer() {
         if (insErr?.code === 11000) {
           // Concurrent staff request or cancelled historical number claimed this slot — advance atomically
           scanned.usedNumbers.add(upper);
+          if (!refreshedAfterCollision) {
+            // Our cached registry max may be stale (numbers registered by another path): re-read it once and
+            // floor the counter past it, exactly like the uncached code did on every call.
+            refreshedAfterCollision = true;
+            const freshMax = await getRegistryMaxSeqForSeries(db, registryQuery);
+            invoiceRegistryMaxCache.set(registryCacheKey, freshMax);
+            if (freshMax > seq) {
+              await db.collection("invoice_counters").updateOne(
+                { _id: counterId as any },
+                { $max: { seq: freshMax } }
+              );
+              counterFloorCache.set(counterId, Math.max(counterFloorCache.get(counterId) ?? 0, freshMax));
+            }
+          }
           continue;
         }
         throw insErr;

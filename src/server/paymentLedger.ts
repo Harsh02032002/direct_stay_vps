@@ -57,9 +57,12 @@ export async function ensurePaymentLedgerIndexes(db: Db): Promise<void> {
   if (paymentLedgerIndexesReady) return;
   try {
     const col = db.collection('payment_ledger');
-    await col.createIndex({ hotelId: 1, paymentId: 1 }, { unique: true, name: 'uniq_hotel_payment_id' });
-    await col.createIndex({ hotelId: 1, stayKey: 1, date: 1 }, { name: 'idx_hotel_stay_date' });
-    await col.createIndex({ hotelId: 1, invoiceId: 1 }, { name: 'idx_hotel_invoice' });
+    // Independent indexes: create them in parallel (one round trip instead of three after a restart)
+    await Promise.all([
+      col.createIndex({ hotelId: 1, paymentId: 1 }, { unique: true, name: 'uniq_hotel_payment_id' }),
+      col.createIndex({ hotelId: 1, stayKey: 1, date: 1 }, { name: 'idx_hotel_stay_date' }),
+      col.createIndex({ hotelId: 1, invoiceId: 1 }, { name: 'idx_hotel_invoice' }),
+    ]);
     paymentLedgerIndexesReady = true;
   } catch {
     paymentLedgerIndexesReady = true;
@@ -73,11 +76,18 @@ export async function upsertPaymentLedgerEntries(
   if (!Array.isArray(entries) || entries.length === 0) return;
   await ensurePaymentLedgerIndexes(db);
   const col = db.collection('payment_ledger');
+  // One bulkWrite round trip instead of one sequential updateOne per entry. Same filters/updates; if a paymentId
+  // repeats in the batch the last entry wins, exactly like the old sequential loop (and avoids upsert races).
+  const lastByKey = new Map<string, PaymentLedgerDoc>();
   for (const entry of entries) {
     if (!entry || !entry.hotelId || !entry.paymentId || r2(entry.amount) === 0) continue;
-    await col.updateOne(
-      { hotelId: entry.hotelId, paymentId: entry.paymentId },
-      {
+    lastByKey.set(`${entry.hotelId}\u0000${entry.paymentId}`, entry);
+  }
+  if (lastByKey.size === 0) return;
+  const ops = Array.from(lastByKey.values()).map((entry) => ({
+    updateOne: {
+      filter: { hotelId: entry.hotelId, paymentId: entry.paymentId },
+      update: {
         $set: {
           stayKey: entry.stayKey,
           bookingId: entry.bookingId,
@@ -103,9 +113,10 @@ export async function upsertPaymentLedgerEntries(
           createdAt: entry.createdAt,
         },
       },
-      { upsert: true }
-    );
-  }
+      upsert: true,
+    },
+  }));
+  await col.bulkWrite(ops as any, { ordered: false });
 }
 
 export function buildLedgerDocsFromStayPayments(params: {
