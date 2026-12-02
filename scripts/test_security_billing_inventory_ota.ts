@@ -84,14 +84,14 @@ async function runTests() {
   // ---------------------------------------------------------------------------
   // 2. PRIORITY 2 — BILLING & FINANCE ENGINE DEDUPLICATION VERIFICATION
   // ---------------------------------------------------------------------------
-  const posViewCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/PosView.tsx'), 'utf8');
+  const stayOpsCode = fs.readFileSync(path.resolve(process.cwd(), 'src/server/stayOperations.ts'), 'utf8');
   const frontDeskCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/FrontDeskView.tsx'), 'utf8');
   const hubCode = fs.readFileSync(path.resolve(process.cwd(), 'src/pms-integrated/IntegratedAdminPmsHub.tsx'), 'utf8');
   const invoiceCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/InvoiceView.tsx'), 'utf8');
 
-  check('2.1 POS Room Charge links to active stay extraCharges with idempotent EC-POS-{order.id} and sourceType="pos_order"', () => {
-    assert(posViewCode.includes('`EC-POS-${newOrderId}`') && posViewCode.includes('syncPosOrderToGuestFolio'), 'PosView missing EC-POS-${newOrderId} / syncPosOrderToGuestFolio');
-    assert(posViewCode.includes("sourceType: 'pos_order'"), 'PosView missing sourceType: pos_order');
+  check('2.1 Live POS Room Charge posts authoritatively via stayOperations.executeAuthoritativePosOrder & Hub postToRoomBill', () => {
+    assert(stayOpsCode.includes('executeAuthoritativePosOrder') && stayOpsCode.includes('postToRoomBill'), 'stayOperations missing executeAuthoritativePosOrder / postToRoomBill');
+    assert(hubCode.includes('postToRoomBill'), 'IntegratedAdminPmsHub missing live POS postToRoomBill linkage');
   });
 
   check('2.2 Chargeable & Complimentary Water Bottle allocation links to active stay folio cleanly', () => {
@@ -312,8 +312,7 @@ async function runTests() {
   // ---------------------------------------------------------------------------
   // 3. PRIORITY 3 — INVENTORY STOCK VALIDATION, DEDUCTION & TENANT SCOPING
   // ---------------------------------------------------------------------------
-  check('3.1 POS and FrontDesk validate stock, update currentStock/status/lastUpdated, and record OUT InventoryStockMovement', () => {
-    assert(posViewCode.includes("type: 'OUT'") && posViewCode.includes('MOV-POS-'), 'PosView missing OUT InventoryStockMovement');
+  check('3.1 FrontDesk validates stock, updates currentStock/status/lastUpdated, and records OUT InventoryStockMovement', () => {
     assert(frontDeskCode.includes("type: 'OUT'") && frontDeskCode.includes('MOV-WB-'), 'FrontDeskView missing OUT InventoryStockMovement');
   });
 

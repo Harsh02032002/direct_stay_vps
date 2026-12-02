@@ -49,7 +49,6 @@ import SuperAdminHub from './components/SuperAdminHub';
 import HotelOwnerView, { type HotelOwnerSubTab } from './components/HotelOwnerView';
 import ProfileSettingsView from './components/ProfileSettingsView';
 import InventoryView from './components/InventoryView';
-import PosView from './components/PosView';
 import FrontDeskView from './components/FrontDeskView';
 import IntegratedAdminPmsHub from './pms-integrated/IntegratedAdminPmsHub';
 import { StandalonePosLayout } from './pms-integrated/components/StandalonePosLayout';
@@ -3894,34 +3893,6 @@ export default function App() {
             onUpdateOwnerPayments={handleUpdateOwnerPayments}
             onAddAuditLog={handleAddAuditLogDirectly}
             onNavigateToProfile={() => setActiveTab('profile')}
-          />
-        );
-      case 'pos':
-        return (
-          <PosView
-            items={posItems}
-            onUpdateItems={handleUpdatePosItems}
-            orders={posOrders}
-            onUpdateOrders={handleUpdatePosOrders}
-            rooms={rooms}
-            bookings={bookings}
-            checkins={checkins}
-            onUpdateCheckins={handleUpdateCheckins}
-            inventoryProducts={inventoryProducts}
-            onUpdateInventoryProducts={handleUpdateInventoryProducts}
-            inventoryStockMovements={inventoryStockMovements}
-            onUpdateInventoryMovements={handleUpdateInventoryMovements}
-            posAdvanceBookings={posAdvanceBookings}
-            onUpdatePosAdvanceBookings={handleUpdatePosAdvanceBookings}
-            categories={posCategories}
-            onUpdateCategories={handleUpdatePosCategories}
-            selectedHotelId={effectiveTenantHotelId}
-            hotelName={activeHotelObj?.name || hotelSettings.name}
-            currentSubTab={posSubTab}
-            onSelectSubTab={setPosSubTab}
-            staff={staff}
-            auditLogs={auditLogs}
-            onAddAuditLog={handleAddAuditLogDirectly}
           />
         );
       case 'inventory':
