@@ -32,7 +32,6 @@ import FrontWebsitePrototype from './components/FrontWebsitePrototype';
 import HotelPublicBookingPage from './components/HotelPublicBookingPage';
 import DigitalMenuView from './components/DigitalMenuView';
 
-import DashboardView from './components/DashboardView';
 import TodayBookingsView from './components/TodayBookingsView';
 import RoomManagementView from './components/RoomManagementView';
 import CalendarBookingView from './components/CalendarBookingView';
@@ -4023,32 +4022,6 @@ export default function App() {
             lostAndFoundItems={lostAndFoundItems}
             onUpdateLostAndFoundItems={handleUpdateLostAndFoundItems}
             onCascadeDeleteGuest={handleCascadeDeleteGuest}
-          />
-        );
-      case 'dashboard':
-        return (
-          <DashboardView
-            rooms={rooms}
-            bookings={bookings}
-            checkins={checkins}
-            onUpdateCheckins={handleUpdateCheckins}
-            invoices={invoices}
-            expenses={expenses}
-            staff={staff}
-            currentRole={currentRole}
-            setActiveTab={setActiveTab}
-            setSelectedBookingForCheckin={handleSetSelectedForCheckin}
-            setSelectedBookingForInvoice={handleSetSelectedForInvoice}
-            waterBottles={waterBottles}
-            onUpdateWaterBottles={handleUpdateWaterBottles}
-            inventoryProducts={inventoryProducts}
-            onUpdateInventoryProducts={handleUpdateInventoryProducts}
-            inventoryStockMovements={inventoryStockMovements}
-            onUpdateInventoryMovements={handleUpdateInventoryMovements}
-            selectedHotelId={selectedHotelId}
-            hotelName={hotels.find(h => h.id === selectedHotelId)?.name || hotelSettings?.name}
-            onUpdateRooms={handleUpdateRooms}
-            onAddAuditLog={handleAddAuditLogDirectly}
           />
         );
       case 'todayBookings':

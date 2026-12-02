@@ -86,7 +86,6 @@ async function runTests() {
   // ---------------------------------------------------------------------------
   const posViewCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/PosView.tsx'), 'utf8');
   const frontDeskCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/FrontDeskView.tsx'), 'utf8');
-  const dashboardCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/DashboardView.tsx'), 'utf8');
   const hkCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/HousekeepingView.tsx'), 'utf8');
   const invoiceCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/InvoiceView.tsx'), 'utf8');
 
@@ -97,7 +96,6 @@ async function runTests() {
 
   check('2.2 Chargeable & Complimentary Water Bottle allocation links to active stay folio cleanly', () => {
     assert(frontDeskCode.includes('`EC-WB-${recordId}`') && frontDeskCode.includes("sourceType: 'water_bottle'"), 'FrontDeskView missing EC-WB-${recordId}');
-    assert(dashboardCode.includes('`EC-WB-${recordId}`') && dashboardCode.includes("sourceType: 'water_bottle'"), 'DashboardView missing EC-WB-${recordId}');
     assert(frontDeskCode.includes('`ALLOC-WB-${recordId}`'), 'FrontDeskView missing ALLOC-WB-${recordId}');
   });
 
@@ -314,10 +312,9 @@ async function runTests() {
   // ---------------------------------------------------------------------------
   // 3. PRIORITY 3 — INVENTORY STOCK VALIDATION, DEDUCTION & TENANT SCOPING
   // ---------------------------------------------------------------------------
-  check('3.1 POS, FrontDesk, Dashboard, and Housekeeping validate stock, update currentStock/status/lastUpdated, and record OUT InventoryStockMovement', () => {
+  check('3.1 POS, FrontDesk, and Housekeeping validate stock, update currentStock/status/lastUpdated, and record OUT InventoryStockMovement', () => {
     assert(posViewCode.includes("type: 'OUT'") && posViewCode.includes('MOV-POS-'), 'PosView missing OUT InventoryStockMovement');
     assert(frontDeskCode.includes("type: 'OUT'") && frontDeskCode.includes('MOV-WB-'), 'FrontDeskView missing OUT InventoryStockMovement');
-    assert(dashboardCode.includes("type: 'OUT'") && dashboardCode.includes('MOV-WB-'), 'DashboardView missing OUT InventoryStockMovement');
     assert(hkCode.includes("type: 'OUT'") && hkCode.includes('MOV-HK-'), 'HousekeepingView missing OUT InventoryStockMovement');
   });
 
