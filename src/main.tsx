@@ -33,19 +33,32 @@ if (typeof window !== 'undefined') {
     { capture: true, passive: true }
   );
 
+  const reloadForStaleBundle = () => {
+    let lastReload = 0;
+    try {
+      lastReload = Number(sessionStorage.getItem('ds_stale_bundle_reload') || '0');
+    } catch {}
+    if (Date.now() - lastReload > 10000) {
+      try {
+        sessionStorage.setItem('ds_stale_bundle_reload', String(Date.now()));
+      } catch {}
+      window.location.reload();
+      return true;
+    }
+    return false;
+  };
+
   const recoverFromStaleBundle = (msg: string) => {
     if (
       msg.includes('is not defined') ||
       msg.includes('before initialization') ||
       msg.includes('Failed to fetch dynamically imported module') ||
+      msg.includes('error loading dynamically imported module') ||
       msg.includes('Importing a module script failed') ||
+      msg.includes('Unable to preload CSS') ||
       msg.includes('Loading chunk')
     ) {
-      const lastReload = Number(sessionStorage.getItem('ds_stale_bundle_reload') || '0');
-      if (Date.now() - lastReload > 10000) {
-        sessionStorage.setItem('ds_stale_bundle_reload', String(Date.now()));
-        window.location.reload();
-      }
+      reloadForStaleBundle();
     }
   };
 
@@ -57,10 +70,17 @@ if (typeof window !== 'undefined') {
     const reason: any = event?.reason;
     recoverFromStaleBundle(String(reason?.message || reason || ''));
   });
+
+  // A lazy chunk from an older deploy no longer exists on the server: reload to pick up the new build
+  window.addEventListener('vite:preloadError', (event) => {
+    if (reloadForStaleBundle()) event.preventDefault();
+  });
 }
 
 const rootEl = document.getElementById('root');
 if (rootEl) {
+  // Tells the boot watchdog in index.html that the main bundle loaded and React is mounting
+  (window as any).__DS_BOOTED__ = true;
   createRoot(rootEl).render(
     React.createElement(StrictMode, null, React.createElement(App))
   );
