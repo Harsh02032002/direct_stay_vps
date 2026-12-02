@@ -41,7 +41,6 @@ import InvoiceView from './components/InvoiceView';
 import ReportsView from './components/ReportsView';
 import DailyReportView from './components/DailyReportView';
 import PolicyManager from './components/PolicyManager';
-import ExpenseView from './components/ExpenseView';
 import CashHandoverView from './components/CashHandoverView';
 import StaffManagementView from './components/StaffManagementView';
 import GuestUserListView from './components/GuestUserListView';
@@ -51,7 +50,6 @@ import HotelOwnerView, { type HotelOwnerSubTab } from './components/HotelOwnerVi
 import ProfileSettingsView from './components/ProfileSettingsView';
 import InventoryView from './components/InventoryView';
 import PosView from './components/PosView';
-import FinanceView from './components/FinanceView';
 import FrontDeskView from './components/FrontDeskView';
 import IntegratedAdminPmsHub from './pms-integrated/IntegratedAdminPmsHub';
 import { StandalonePosLayout } from './pms-integrated/components/StandalonePosLayout';
@@ -4192,15 +4190,6 @@ export default function App() {
             onAddAuditLog={handleAddAuditLogDirectly}
           />
         );
-      case 'expenses':
-        return (
-          <ExpenseView
-            expenses={expenses}
-            currentRole={currentRole}
-            onUpdateExpenses={handleUpdateExpenses}
-            onAddAuditLog={handleAddAuditLogDirectly}
-          />
-        );
       case 'handover':
         return (
           <CashHandoverView
@@ -4257,42 +4246,6 @@ export default function App() {
           <AuditLogsView
             auditLogs={currentRole === 'SuperAdmin' ? rawAuditLogs : auditLogs}
             hotelName={currentRole === 'SuperAdmin' ? 'All SaaS Properties' : hotelSettings.name}
-          />
-        );
-      case 'finance':
-        return (
-          <FinanceView
-            hotelId={selectedHotelId}
-            currentSubTab={financeSubTab}
-            onSelectSubTab={setFinanceSubTab}
-            bookings={bookings}
-            checkins={checkins}
-            invoices={invoices}
-            expenses={expenses}
-            posOrders={posOrders}
-            pettyCash={pettyCash}
-            cashBankAccounts={cashBankAccounts}
-            vouchers={vouchers}
-            vendors={vendors}
-            ownerPayments={ownerPayments}
-            reimbursements={reimbursements}
-            dailyClosings={dailyClosings}
-            inventoryPurchases={inventoryPurchases}
-            inventorySuppliers={inventorySuppliers}
-            auditLogs={auditLogs}
-            hotelSettings={hotelSettings}
-            currentRole={currentRole}
-            onUpdatePettyCash={handleUpdatePettyCash}
-            onUpdateCashBankAccounts={handleUpdateCashBankAccounts}
-            onUpdateVouchers={handleUpdateVouchers}
-            onUpdateVendors={handleUpdateVendors}
-            onUpdateOwnerPayments={handleUpdateOwnerPayments}
-            onUpdateReimbursements={handleUpdateReimbursements}
-            onUpdateDailyClosings={handleUpdateDailyClosings}
-            onUpdateExpenses={handleUpdateExpenses}
-            onUpdateInvoices={handleUpdateInvoices}
-            onUpdateInventoryPurchases={handleUpdateInventoryPurchases}
-            onAddAuditLog={handleAddAuditLogDirectly}
           />
         );
       case 'notifications': {
