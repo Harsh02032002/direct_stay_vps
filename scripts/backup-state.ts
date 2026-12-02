@@ -18,6 +18,14 @@ import { MongoClient, BSON } from 'mongodb';
 
 const BACKUP_DIR = process.env.BACKUP_DIR || '/root/db-backups';
 const KEEP_DAYS = Math.max(1, Number(process.env.BACKUP_KEEP_DAYS || 30));
+// Not business data, so not backed up by default: idempotency_keys holds temporary copies of API responses (large,
+// auto-expiring) and pms_sessions holds login tokens (must not sit in backup files). Override with BACKUP_SKIP.
+const SKIP = new Set(
+  String(process.env.BACKUP_SKIP ?? 'idempotency_keys,pms_sessions')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
 
 async function dumpCollection(col: any, outFile: string): Promise<number> {
   const gz = zlib.createGzip({ level: 6 });
@@ -64,14 +72,23 @@ async function main() {
     const db = client.db();
     const collections = (await db.listCollections({}, { nameOnly: true }).toArray())
       .map((c) => c.name)
-      .filter((n) => !n.startsWith('system.'))
+      .filter((n) => !n.startsWith('system.') && !SKIP.has(n))
       .sort();
-    const manifest: any = { database: db.databaseName, takenAt: new Date().toISOString(), collections: {} };
+    if (SKIP.size > 0) console.log(`Skipping (not business data): ${Array.from(SKIP).join(', ')}`);
+    const manifest: any = {
+      database: db.databaseName,
+      takenAt: new Date().toISOString(),
+      skipped: Array.from(SKIP),
+      collections: {},
+    };
     for (const name of collections) {
       const file = path.join(dir, `${name}.ejson.gz`);
+      const started = Date.now();
       const count = await dumpCollection(db.collection(name), file);
       manifest.collections[name] = { documents: count, bytes: fs.statSync(file).size };
-      console.log(`  ${name.padEnd(32)} ${String(count).padStart(7)} docs`);
+      console.log(
+        `  ${name.padEnd(32)} ${String(count).padStart(7)} docs  ${(manifest.collections[name].bytes / 1048576).toFixed(2)} MB  ${((Date.now() - started) / 1000).toFixed(1)}s`
+      );
     }
     const state = await db.collection('pms_app_state').findOne({ _id: 'FULL_PMS_BACKUP' as any });
     manifest.stateRevision = Number((state as any)?.data?._stateRevision || 0);
