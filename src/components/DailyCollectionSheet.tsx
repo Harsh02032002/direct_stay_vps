@@ -155,7 +155,17 @@ export default function DailyCollectionSheet({
     setSelectedDate((prev) => addDaysIst(prev, days));
   };
 
+  // Every totals field the sheet renders must exist here: this object is used while the server sheet is loading or
+  // failed (e.g. offline), and a missing field made `.toLocaleString()` throw and blank the whole page.
   const emptyTotals = {
+    roomTariff: 0,
+    totalFoodAmt: 0,
+    taxableSubtotal: 0,
+    extraPerson: 0,
+    extraBed: 0,
+    earlyCheckIn: 0,
+    kitchenUpi: 0,
+    kitchenDue: 0,
     cash: 0,
     upi: 0,
     icici: 0,
@@ -180,7 +190,7 @@ export default function DailyCollectionSheet({
     totals,
   } =
     sheetStatus === 'ready' && serverSheet?.reportRows && serverSheet?.totals
-      ? serverSheet
+      ? { ...serverSheet, totals: { ...emptyTotals, ...serverSheet.totals } }
       : {
           reportRows: [],
           dailyExpenses: [],
