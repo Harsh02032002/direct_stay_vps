@@ -86,7 +86,7 @@ async function runTests() {
   // ---------------------------------------------------------------------------
   const posViewCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/PosView.tsx'), 'utf8');
   const frontDeskCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/FrontDeskView.tsx'), 'utf8');
-  const hkCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/HousekeepingView.tsx'), 'utf8');
+  const hubCode = fs.readFileSync(path.resolve(process.cwd(), 'src/pms-integrated/IntegratedAdminPmsHub.tsx'), 'utf8');
   const invoiceCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/InvoiceView.tsx'), 'utf8');
 
   check('2.1 POS Room Charge links to active stay extraCharges with idempotent EC-POS-{order.id} and sourceType="pos_order"', () => {
@@ -99,8 +99,8 @@ async function runTests() {
     assert(frontDeskCode.includes('`ALLOC-WB-${recordId}`'), 'FrontDeskView missing ALLOC-WB-${recordId}');
   });
 
-  check('2.3 Room-Billed & Complimentary Laundry links to active stay extraCharges with EC-LND-{order.id} and sourceType="laundry_order"', () => {
-    assert(hkCode.includes('`EC-LND-${orderId}`') && hkCode.includes("sourceType: 'laundry_order'"), 'HousekeepingView missing EC-LND-${orderId}');
+  check('2.3 Room-Billed Laundry links to active stay via live IntegratedAdminPmsHub onAddLaundryOrder (SRV-LND- / LAUNDRY)', () => {
+    assert(hubCode.includes('onAddLaundryOrder') && hubCode.includes('SRV-LND-') && hubCode.includes("serviceType: 'LAUNDRY'"), 'IntegratedAdminPmsHub missing live laundry room-charge linkage');
   });
 
   check('2.4 InvoiceView deduplicates extraCharges by id & (sourceType, sourceId) and keeps complimentary services at ₹0', () => {
@@ -312,10 +312,9 @@ async function runTests() {
   // ---------------------------------------------------------------------------
   // 3. PRIORITY 3 — INVENTORY STOCK VALIDATION, DEDUCTION & TENANT SCOPING
   // ---------------------------------------------------------------------------
-  check('3.1 POS, FrontDesk, and Housekeeping validate stock, update currentStock/status/lastUpdated, and record OUT InventoryStockMovement', () => {
+  check('3.1 POS and FrontDesk validate stock, update currentStock/status/lastUpdated, and record OUT InventoryStockMovement', () => {
     assert(posViewCode.includes("type: 'OUT'") && posViewCode.includes('MOV-POS-'), 'PosView missing OUT InventoryStockMovement');
     assert(frontDeskCode.includes("type: 'OUT'") && frontDeskCode.includes('MOV-WB-'), 'FrontDeskView missing OUT InventoryStockMovement');
-    assert(hkCode.includes("type: 'OUT'") && hkCode.includes('MOV-HK-'), 'HousekeepingView missing OUT InventoryStockMovement');
   });
 
   check('3.2 Finance Engine strictly rejects records missing hotelId or belonging to another hotel', () => {

@@ -54,7 +54,6 @@ import InventoryView from './components/InventoryView';
 import PosView from './components/PosView';
 import FinanceView from './components/FinanceView';
 import FrontDeskView from './components/FrontDeskView';
-import { HousekeepingView } from './components/HousekeepingView';
 import IntegratedAdminPmsHub from './pms-integrated/IntegratedAdminPmsHub';
 import { StandalonePosLayout } from './pms-integrated/components/StandalonePosLayout';
 import {
@@ -4060,38 +4059,6 @@ export default function App() {
             onUpdateHotelSettings={handleUpdateHotelSettings}
             auditLogs={auditLogs}
             onAddAuditLog={handleAddAuditLogDirectly}
-          />
-        );
-      case 'housekeeping':
-        return (
-          <HousekeepingView
-            rooms={rooms}
-            onUpdateRooms={handleUpdateRooms}
-            staff={staff}
-            bookings={bookings}
-            checkins={checkins}
-            onUpdateCheckins={handleUpdateCheckins}
-            inventoryProducts={inventoryProducts}
-            onUpdateInventoryProducts={handleUpdateInventoryProducts}
-            inventoryStockMovements={inventoryStockMovements}
-            onUpdateInventoryMovements={handleUpdateInventoryMovements}
-            selectedHotelId={selectedHotelId}
-            hotelSettings={hotelSettings}
-            onUpdateHotelSettings={handleUpdateHotelSettings}
-            laundryItems={laundryItems}
-            onUpdateLaundryItems={handleUpdateLaundryItems}
-            laundryOrders={laundryOrders}
-            onUpdateLaundryOrders={handleUpdateLaundryOrders}
-            lostAndFoundItems={lostAndFoundItems}
-            onUpdateLostAndFoundItems={handleUpdateLostAndFoundItems}
-            cleaningLogs={cleaningLogs}
-            onUpdateCleaningLogs={handleUpdateCleaningLogs}
-            auditLogs={auditLogs}
-            onAddAuditLog={handleAddAuditLogDirectly}
-            currentRole={currentRole}
-            loggedInUser={loggedInUser}
-            subTab={housekeepingSubTab}
-            onSelectSubTab={setHousekeepingSubTab}
           />
         );
       case 'calendar':
