@@ -15,7 +15,6 @@ import EditInvoiceModal from './components/EditInvoiceModal';
 import { DashboardModule, normalizeCategory } from './modules/DashboardModule';
 import { FrontDeskModule } from './modules/FrontDeskModule';
 import { InvoiceModule } from './modules/InvoiceModule';
-import { RoomManagementModule } from './modules/RoomManagementModule';
 import { HousekeepingModule, RoomHousekeepingPatch } from './modules/HousekeepingModule';
 import { PosModule } from './modules/PosModule';
 import { InventoryModule } from './modules/InventoryModule';
