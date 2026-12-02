@@ -82,31 +82,6 @@ if (rootEl) {
   // Tells the boot watchdog in index.html that the main bundle loaded and React is mounting
   (window as any).__DS_BOOTED__ = true;
   createRoot(rootEl).render(
-    React.createElement(
-      StrictMode,
-      null,
-      React.createElement(
-        React.Suspense,
-        {
-          fallback: React.createElement(
-            'div',
-            {
-              style: {
-                minHeight: '100vh',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                background: '#F7F1E6',
-                color: '#6E5011',
-                fontFamily: 'sans-serif',
-                gap: '10px',
-              },
-            },
-            'Loading DirectStay…'
-          ),
-        },
-        React.createElement(App)
-      )
-    )
+    React.createElement(StrictMode, null, React.createElement(App))
   );
 }

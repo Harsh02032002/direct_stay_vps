@@ -1013,14 +1013,179 @@ function sanitizeOtaChannelForResponse(ch: any): any {
   };
 }
 
+const GATEWAY_SECRET_KEYS = new Set([
+  "payusalt",
+  "payukey",
+  "razorpaykeysecret",
+  "razorpaysecret",
+  "keysecret",
+  "apisecret",
+  "secretkey",
+  "webhooksecret",
+  "merchantsalt",
+  "salt",
+  "clientsecret",
+  "privatekey",
+  "stripesecretkey",
+  "cashfreesecret",
+  "phonepesaltkey",
+]);
+
+function isGatewaySecretField(key: string): boolean {
+  const lower = String(key || "").trim().toLowerCase();
+  return GATEWAY_SECRET_KEYS.has(lower);
+}
+
+function stripGatewaySecretsFromRecord(rec: any): any {
+  if (!rec || typeof rec !== "object") return rec;
+  if (Array.isArray(rec)) return rec.map(stripGatewaySecretsFromRecord);
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (isGatewaySecretField(k)) {
+      if (v && String(v).trim() && String(v) !== "[REDACTED]") {
+        const lower = k.toLowerCase();
+        if (lower === "payukey") out.hasPayuKey = true;
+        else if (lower === "payusalt") out.hasPayuSalt = true;
+        else out.hasGatewaySecret = true;
+      }
+      continue;
+    }
+    if (v && typeof v === "object") {
+      out[k] = stripGatewaySecretsFromRecord(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function preserveGatewaySecretsFromPrev(prevObj: any, nextObj: any): any {
+  if (!nextObj || typeof nextObj !== "object") return nextObj;
+  if (!prevObj || typeof prevObj !== "object") return nextObj;
+  if (Array.isArray(nextObj) && Array.isArray(prevObj)) {
+    const prevById = new Map<string, any>();
+    for (const item of prevObj) {
+      if (item && item.id) prevById.set(String(item.id), item);
+    }
+    return nextObj.map((item, idx) => {
+      const matchedPrev =
+        (item && item.id && prevById.get(String(item.id))) ||
+        (prevObj[idx] && typeof prevObj[idx] === "object" ? prevObj[idx] : null);
+      return matchedPrev ? preserveGatewaySecretsFromPrev(matchedPrev, item) : item;
+    });
+  }
+  const merged: Record<string, any> = { ...nextObj };
+  for (const [k, prevVal] of Object.entries(prevObj)) {
+    if (isGatewaySecretField(k)) {
+      const incoming = merged[k];
+      if ((!incoming || String(incoming).trim() === "" || incoming === "[REDACTED]") && prevVal) {
+        merged[k] = prevVal;
+      }
+    } else if (prevVal && typeof prevVal === "object" && merged[k] && typeof merged[k] === "object") {
+      merged[k] = preserveGatewaySecretsFromPrev(prevVal, merged[k]);
+    }
+  }
+  delete merged.hasPayuKey;
+  delete merged.hasPayuSalt;
+  delete merged.hasGatewaySecret;
+  return merged;
+}
+
+function sanitizeSystemWebsiteForResponse(site: any): any {
+  if (!site || typeof site !== "object") return site;
+  const copy = { ...site };
+  if (copy.paymentSettings && typeof copy.paymentSettings === "object") {
+    copy.paymentSettings = stripGatewaySecretsFromRecord(copy.paymentSettings);
+  }
+  if (copy.paymentGateway && typeof copy.paymentGateway === "object") {
+    copy.paymentGateway = stripGatewaySecretsFromRecord(copy.paymentGateway);
+  }
+  return copy;
+}
+
 function sanitizeHotelForResponse(hotel: any): any {
   if (!hotel || typeof hotel !== "object") return hotel;
-  const { password, ownerPassword, ...rest } = hotel;
+  const { password, ownerPassword, ...rawRest } = hotel;
+  const rest = { ...rawRest };
   if (rest.emailSettings && typeof rest.emailSettings === "object") {
     const { pass, ...safeEmail } = rest.emailSettings;
     rest.emailSettings = safeEmail;
   }
+  if (Array.isArray(rest.paymentModes)) {
+    rest.paymentModes = rest.paymentModes.map((m: any) => stripGatewaySecretsFromRecord(m));
+  }
+  if (rest.paymentGateway && typeof rest.paymentGateway === "object") {
+    rest.paymentGateway = stripGatewaySecretsFromRecord(rest.paymentGateway);
+  }
+  if (rest.gatewaySettings && typeof rest.gatewaySettings === "object") {
+    rest.gatewaySettings = stripGatewaySecretsFromRecord(rest.gatewaySettings);
+  }
+  for (const k of Object.keys(rest)) {
+    if (isGatewaySecretField(k)) {
+      delete rest[k];
+    }
+  }
   return rest;
+}
+
+/** Minimal hotel projection for /api/auth/login, blocked-account screens, and /api/public/hotel-status. */
+function sanitizeHotelForLoginResponse(hotel: any): any {
+  if (!hotel || typeof hotel !== "object") return null;
+  const out: Record<string, any> = {
+    id: hotel.id,
+    name: hotel.name,
+    status: hotel.status || "Approved",
+    subscriptionPlan: hotel.subscriptionPlan,
+    subscriptionStatus: hotel.subscriptionStatus,
+    subscriptionStartDate: hotel.subscriptionStartDate,
+    subscriptionEndDate: hotel.subscriptionEndDate,
+    trialStartDate: hotel.trialStartDate,
+    packageId: hotel.packageId,
+    roomTierLimit: hotel.roomTierLimit,
+    logoUrl: hotel.logoUrl || "",
+  };
+  if (hotel.hotelName) out.hotelName = hotel.hotelName;
+  if (hotel.city) out.city = hotel.city;
+  if (hotel.ownerName) out.ownerName = hotel.ownerName;
+  if (hotel.username) out.username = hotel.username;
+  if (hotel.renewalRequest && typeof hotel.renewalRequest === "object") {
+    out.renewalRequest = {
+      status: hotel.renewalRequest.status,
+      requestedPackageId: hotel.renewalRequest.requestedPackageId,
+      requestedPackageName: hotel.renewalRequest.requestedPackageName,
+      requestedPlan: hotel.renewalRequest.requestedPlan,
+      requestedAmount: hotel.renewalRequest.requestedAmount,
+      paymentMethod: hotel.renewalRequest.paymentMethod,
+      transactionReference: hotel.renewalRequest.transactionReference,
+      requestedAt: hotel.renewalRequest.requestedAt,
+    };
+  }
+  return out;
+}
+
+/** Public guest-facing hotel projection for /api/public/hotel-booking (excludes customGuests, bank details & secrets). */
+function sanitizeHotelForPublicBooking(hotel: any): any {
+  if (!hotel || typeof hotel !== "object") return null;
+  return {
+    id: hotel.id,
+    name: hotel.name,
+    address: hotel.address || "",
+    city: hotel.city || "",
+    phoneNumber: hotel.phoneNumber || "",
+    whatsappNumber: hotel.whatsappNumber || "",
+    emailAddress: hotel.emailAddress || "",
+    website: hotel.website || "",
+    logoUrl: hotel.logoUrl || "",
+    gstNumber: hotel.gstNumber || "",
+    isGstEnabled: hotel.isGstEnabled,
+    defaultGstRate: hotel.defaultGstRate,
+    foodGstRate: hotel.foodGstRate,
+    roomRateIncludesGst: hotel.roomRateIncludesGst,
+    checkInTime: hotel.checkInTime,
+    checkOutTime: hotel.checkOutTime,
+    currency: hotel.currency || "INR",
+    status: hotel.status || "Approved",
+  };
 }
 
 function sanitizeStaffForResponse(staffItem: any): any {
@@ -2016,7 +2181,7 @@ async function startServer() {
         subscriptionStatus,
         subscriptionEndDate: targetHotel.subscriptionEndDate || null,
         isExpired,
-        hotel: sanitizeHotelForResponse(targetHotel),
+        hotel: offloadDataUrisToMediaUrls(sanitizeHotelForLoginResponse(targetHotel)),
       });
     } catch (err: any) {
       return res.status(500).json({
@@ -2035,7 +2200,7 @@ async function startServer() {
         .findOne({ _id: "FULL_PMS_BACKUP" as any });
       const rawData = doc && doc.data ? doc.data : {};
       const slimPublic = offloadDataUrisToMediaUrls({
-        systemWebsite: rawData.systemWebsite || null,
+        systemWebsite: sanitizeSystemWebsiteForResponse(rawData.systemWebsite || null),
         customPages: Array.isArray(rawData.customPages) ? rawData.customPages : [],
         packages: Array.isArray(rawData.packages) ? rawData.packages : [],
       });
@@ -2186,7 +2351,7 @@ async function startServer() {
       return res.json({
         success: true,
         data: {
-          hotel: sanitizeHotelForResponse(targetHotel),
+          hotel: offloadDataUrisToMediaUrls(sanitizeHotelForPublicBooking(targetHotel)),
           rooms: hotelRooms,
           bookings: hotelBookings,
         },
@@ -2342,6 +2507,9 @@ async function startServer() {
           }
         }
 
+        if (responseData.systemWebsite && typeof responseData.systemWebsite === "object") {
+          responseData.systemWebsite = sanitizeSystemWebsiteForResponse(responseData.systemWebsite);
+        }
         if (Array.isArray(responseData.auditLogs) && responseData.auditLogs.length > 250) {
           responseData.auditLogs = responseData.auditLogs.slice(0, 250);
         }
@@ -4103,7 +4271,16 @@ async function startServer() {
                   pass: ph.emailSettings.pass,
                 };
               }
-              return mergedHotel;
+              if (Array.isArray(ph.paymentModes) && Array.isArray(nextOwnHotel.paymentModes)) {
+                mergedHotel.paymentModes = preserveGatewaySecretsFromPrev(ph.paymentModes, nextOwnHotel.paymentModes);
+              }
+              if (ph.paymentGateway && nextOwnHotel.paymentGateway) {
+                mergedHotel.paymentGateway = preserveGatewaySecretsFromPrev(ph.paymentGateway, nextOwnHotel.paymentGateway);
+              }
+              if (ph.gatewaySettings && nextOwnHotel.gatewaySettings) {
+                mergedHotel.gatewaySettings = preserveGatewaySecretsFromPrev(ph.gatewaySettings, nextOwnHotel.gatewaySettings);
+              }
+              return preserveGatewaySecretsFromPrev(ph, mergedHotel);
             });
           } else if (Array.isArray(prevData.hotels)) {
             data.hotels = prevData.hotels;
@@ -4184,7 +4361,16 @@ async function startServer() {
                   pass: ph.emailSettings.pass,
                 };
               }
-              return merged;
+              if (Array.isArray(ph.paymentModes) && Array.isArray(nh.paymentModes)) {
+                merged.paymentModes = preserveGatewaySecretsFromPrev(ph.paymentModes, nh.paymentModes);
+              }
+              if (ph.paymentGateway && nh.paymentGateway) {
+                merged.paymentGateway = preserveGatewaySecretsFromPrev(ph.paymentGateway, nh.paymentGateway);
+              }
+              if (ph.gatewaySettings && nh.gatewaySettings) {
+                merged.gatewaySettings = preserveGatewaySecretsFromPrev(ph.gatewaySettings, nh.gatewaySettings);
+              }
+              return preserveGatewaySecretsFromPrev(ph, merged);
             });
           }
           if (Array.isArray(data.staff) && Array.isArray(prevData.staff)) {
@@ -4332,6 +4518,10 @@ async function startServer() {
         changedKeys.delete("explicitDeletedBookingIds");
         const explicitDeletedInvSet = new Set<string>(isPrivilegedAdmin ? rawExplicitDelInvIds : []);
         const explicitDeletedBkgSet = new Set<string>(isPrivilegedAdmin ? rawExplicitDelBkgIds : []);
+
+        if (data.systemWebsite && typeof data.systemWebsite === "object" && prevData.systemWebsite) {
+          data.systemWebsite = preserveGatewaySecretsFromPrev(prevData.systemWebsite, data.systemWebsite);
+        }
 
         const mergedStateData: Record<string, any> = {
           ...prevData,
@@ -6738,12 +6928,11 @@ async function startServer() {
         const saPass: string = currentState.superAdminPass || "";
         let authenticatedMatch = false;
 
-        // 1. Check SuperAdmin
-        const validSuperAdminPasses = ["admin123", "admin", "superadmin", "password", "superadmin123"];
+        // 1. Check SuperAdmin (strictly against persisted currentState.superAdminPass — zero hardcoded fallbacks)
         if (
           cleanUsername.toLowerCase() === "superadmin" &&
-          ((saPass && checkPass(saPass)) ||
-            validSuperAdminPasses.includes(cleanPass.toLowerCase()))
+          Boolean(saPass) &&
+          checkPass(saPass)
         ) {
           resolvedRole = "SuperAdmin";
           resolvedRawRole = "SuperAdmin";
@@ -6862,7 +7051,7 @@ async function startServer() {
             return res.status(403).json({
               success: false,
               blockType: "Suspended",
-              blockedHotel: sanitizeHotelForResponse(matchedHotel),
+              blockedHotel: offloadDataUrisToMediaUrls(sanitizeHotelForLoginResponse(matchedHotel)),
               error: "This hotel account is currently suspended.",
             });
           }
@@ -6870,7 +7059,7 @@ async function startServer() {
             return res.status(403).json({
               success: false,
               blockType: "Pending",
-              blockedHotel: sanitizeHotelForResponse(matchedHotel),
+              blockedHotel: offloadDataUrisToMediaUrls(sanitizeHotelForLoginResponse(matchedHotel)),
               error: "This hotel registration is pending SuperAdmin approval.",
             });
           }
@@ -6878,7 +7067,7 @@ async function startServer() {
             return res.status(403).json({
               success: false,
               blockType: "Rejected",
-              blockedHotel: sanitizeHotelForResponse(matchedHotel),
+              blockedHotel: offloadDataUrisToMediaUrls(sanitizeHotelForLoginResponse(matchedHotel)),
               error: "This hotel registration was declined.",
             });
           }
@@ -6886,7 +7075,7 @@ async function startServer() {
             return res.status(403).json({
               success: false,
               blockType: "Expired",
-              blockedHotel: sanitizeHotelForResponse(matchedHotel),
+              blockedHotel: offloadDataUrisToMediaUrls(sanitizeHotelForLoginResponse(matchedHotel)),
               error: "This hotel subscription has expired.",
             });
           }
@@ -6987,7 +7176,7 @@ async function startServer() {
       role: resolvedRole,
       rawRole: resolvedRawRole,
       hotelId: resolvedHotelId,
-      hotel: matchedHotel ? sanitizeHotelForResponse(matchedHotel) : null,
+      hotel: matchedHotel ? offloadDataUrisToMediaUrls(sanitizeHotelForLoginResponse(matchedHotel)) : null,
       staff: matchedStaff ? sanitizeStaffForResponse(matchedStaff) : null,
       redirectTo:
         resolvedRole === "SuperAdmin"

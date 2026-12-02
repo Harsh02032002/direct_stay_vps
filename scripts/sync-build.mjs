@@ -369,10 +369,10 @@ const DEV_INDEX_HTML = `<!doctype html>
     <meta name="keywords" content="${homeRoute.keywords}" />
   </head>
   <body>
-    <div id="root"><div style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F7F1E6;color:#6E5011;font-family:sans-serif;">Loading DirectStay…</div></div>
+    <div id="root"></div>
     <script>
       // Boot watchdog: if the main JS bundle never runs (failed/blocked download, stale cache during a deploy),
-      // reload once; if it still does not start, show a retry button instead of an endless loader.
+      // reload once; if it still does not start, show a retry button instead of an endless blank screen.
       setTimeout(function () {
         if (window.__DS_BOOTED__) return;
         var key = 'ds_boot_watchdog_reload';
