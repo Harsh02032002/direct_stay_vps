@@ -6726,12 +6726,11 @@ async function startServer() {
         const saPass: string = currentState.superAdminPass || "";
         let authenticatedMatch = false;
 
-        // 1. Check SuperAdmin
-        const validSuperAdminPasses = ["admin123", "admin", "superadmin", "password", "superadmin123"];
+        // 1. Check SuperAdmin (strictly against persisted currentState.superAdminPass — zero hardcoded fallbacks)
         if (
           cleanUsername.toLowerCase() === "superadmin" &&
-          ((saPass && checkPass(saPass)) ||
-            validSuperAdminPasses.includes(cleanPass.toLowerCase()))
+          Boolean(saPass) &&
+          checkPass(saPass)
         ) {
           resolvedRole = "SuperAdmin";
           resolvedRawRole = "SuperAdmin";
