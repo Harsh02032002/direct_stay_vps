@@ -58,6 +58,7 @@ import {
   StateConflictError,
   IdempotencyConflictError,
 } from "./src/server/persistence";
+import { startStateChangeWatcher } from "./src/server/liveStateEvents";
 import {
   executeAuthoritativeCheckIn,
   executeAuthoritativeCheckoutFinalize,
@@ -8204,6 +8205,8 @@ async function startServer() {
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
+    // Tell reverse proxies (nginx/Apache with mod_proxy) not to buffer the event stream
+    res.setHeader("X-Accel-Buffering", "no");
     res.flushHeaders?.();
 
     const clientId = `sse-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -8238,6 +8241,30 @@ async function startServer() {
       clearInterval(heartbeat);
       sseClients.delete(clientId);
     });
+  });
+
+  // Live multi-device sync: after ANY write to the in-memory PMS state, push a tiny `state_changed`
+  // event to the open browsers of the affected hotel(s); they refetch /api/db/state.
+  startStateChangeWatcher({
+    getSnapshot: () => memStateDoc,
+    getRevision: (data) => getStateRevision(data),
+    emit: (evt) =>
+      broadcastSseEventToAuthorized(
+        "state_changed",
+        evt,
+        (client) =>
+          client.role === "SuperAdmin" || !evt.hotelIds || evt.hotelIds.includes(String(client.hotelId || ""))
+      ),
+  });
+
+  // Cheap revision probe used by browsers as a fallback when the event stream is down or buffered
+  app.get("/api/db/revision", (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const caller = resolveCallerIdentity(req);
+    if (!caller.authenticated) {
+      return res.status(401).json({ success: false, error: "Unauthorized" });
+    }
+    return res.json({ success: true, revision: getStateRevision(memStateDoc?.data) });
   });
 
   // Helper to load notifications from write-through FULL_PMS_BACKUP cache (with fallback to collection)

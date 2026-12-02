@@ -92,6 +92,7 @@ import {
   getClientKnownStateRevision,
   setClientKnownStateRevision,
 } from './utils/billingApi';
+import { startLiveStateSync } from './utils/liveStateSync';
 
 
 type SuperAdminSubTabType = 'dashboard' | 'hotels' | 'packages' | 'users' | 'leads' | 'website' | 'blogs' | 'pages';
@@ -764,7 +765,6 @@ export default function App() {
       return;
     }
 
-    setIsRealtimeConnected(true);
     const start = window.setTimeout(() => {
       void refreshNotificationBadge();
     }, 5000);
@@ -782,6 +782,22 @@ export default function App() {
   useEffect(() => {
     if (activeTab === 'notifications') void refreshNotificationsFromServer();
   }, [activeTab, refreshNotificationsFromServer]);
+
+  // Live multi-device sync: when another device saves (POS bill, check-in, payment…), the server pushes a
+  // `state_changed` event and this browser refetches its hotel state, so every screen updates without re-login.
+  const liveSyncApplyRef = React.useRef<(data: Record<string, any>) => void>(() => {});
+  const liveSyncBadgeRef = React.useRef<() => void>(() => {});
+  useEffect(() => {
+    if (!isAuthenticated || typeof window === 'undefined' || !isBackendServerActive()) {
+      setIsRealtimeConnected(false);
+      return;
+    }
+    return startLiveStateSync({
+      onRemoteState: (data) => liveSyncApplyRef.current(data),
+      onStatus: setIsRealtimeConnected,
+      onNotification: () => liveSyncBadgeRef.current(),
+    });
+  }, [isAuthenticated, currentRole, selectedHotelId]);
 
   const emitNotification = (params: {
     hotelId: string;
@@ -3675,6 +3691,15 @@ export default function App() {
   };
 
   // Nav tab router
+  // Same apply path as login hydration (see handleLogin), used by live multi-device sync
+  liveSyncApplyRef.current = (data: Record<string, any>) => {
+    savePmsData(data, true);
+    applyAllPmsData(data, false, true);
+  };
+  liveSyncBadgeRef.current = () => {
+    void refreshNotificationBadge();
+  };
+
   const renderTabContent = () => {
     const activeHotelObj = hotels.find(h => h.id === selectedHotelId) || hotels[0];
     const activePackageObj = packages.find(p => p.id === activeHotelObj?.packageId) || packages[0];
