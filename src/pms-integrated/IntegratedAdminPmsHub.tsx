@@ -1922,6 +1922,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
             (resolveInvoiceScope(anyInv) === 'Only Other Services' && foodCharges > 0)
         ),
         parentInvoiceId: anyInv.parentInvoiceId,
+        isFinalInvoice: anyInv.isFinalInvoice,
         invoiceStatus: anyInv.invoiceStatus,
         invoiceType: anyInv.invoiceType,
         invoiceSeries: anyInv.invoiceSeries,
@@ -5400,6 +5401,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         itemCode: it.itemId.slice(-5).toUpperCase(),
         quantity: it.qty,
         price: it.price,
+        unitPrice: it.price,
         taxRate: enrichedOrder.isWithoutGst ? 0 : (enrichedOrder.gstRate ?? billSettings.foodGstRate),
         total: it.total,
         ...({
@@ -5407,6 +5409,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           overrideReason: it.overrideReason,
           selectedVariant: it.variant,
           variant: it.variant,
+          variantName: it.variant,
           selectedAddons: it.addons,
           addons: it.addons,
           addonPriceTotal: it.addonPriceTotal,
@@ -5500,13 +5503,16 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
             !Array.isArray(authRes.bookings) && authRes.booking ? [authRes.booking] : undefined;
           const stayCheckins =
             !Array.isArray(authRes.checkins) && authRes.checkin ? [authRes.checkin] : undefined;
-          if (stayBookings || stayCheckins) {
+          const stayInvoices =
+            !Array.isArray(authRes.invoices) && authRes.invoice ? [authRes.invoice] : undefined;
+          if (stayBookings || stayCheckins || stayInvoices) {
             publishAuthoritativeStatePatch({
               hotelId: selectedHotelId,
               stateRevision: authRes.stateRevision,
               mergeMode: 'upsert',
               bookings: stayBookings,
               checkins: stayCheckins,
+              invoices: stayInvoices,
             });
           }
         })

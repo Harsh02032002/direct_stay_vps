@@ -987,6 +987,20 @@ export function isActiveInvoice(inv: AnyRec | null | undefined): boolean {
   return true;
 }
 
+/**
+ * Returns true when an invoice record is a provisional in-house folio (NOT a finalized legal tax invoice):
+ * either a synthetic `FOLIO-*` row or a non-finalized check-in folio (`invoiceNumber` starting with `FOLIO/`).
+ * Finalized invoices (`isFinalInvoice === true` or `invoiceStatus === 'Finalized'`) always return false.
+ */
+export function isProvisionalFolioInvoice(inv: AnyRec | null | undefined): boolean {
+  if (!inv) return false;
+  if (String(inv.id || '').startsWith('FOLIO-')) return true;
+  if (inv.isFinalInvoice === true || String(inv.invoiceStatus || '').toLowerCase().trim() === 'finalized') {
+    return false;
+  }
+  return String(inv.invoiceNumber || '').trim().toUpperCase().startsWith('FOLIO/');
+}
+
 /** Infers the charge scope of an existing saved invoice record (backward-compatible with legacy records). */
 export function resolveInvoiceScope(inv: AnyRec | null | undefined): InvoiceScopeType {
   if (!inv) return 'Booking + Other Services';
