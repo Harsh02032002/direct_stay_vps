@@ -82,6 +82,17 @@ import {
   MEDIA_COLLECTION,
 } from "./src/server/mediaStore";
 import {
+  ensureCustomGuestIndexes,
+  listCustomGuests,
+  upsertCustomGuests,
+  updateCustomGuest,
+  deleteCustomGuest,
+  extractCustomGuestsFromHotels,
+  moveCustomGuestsOutOfHotels,
+  customGuestDocId,
+  CUSTOM_GUESTS_COLLECTION,
+} from "./src/server/customGuestStore";
+import {
   executeAuthoritativeCheckIn,
   executeAuthoritativeCheckoutFinalize,
   executeAuthoritativeCheckoutRevise,
@@ -172,6 +183,18 @@ function scheduleAtlasStateFlush(rawCol: any) {
             console.warn("⚠️ Audit log append during flush failed (kept in state):", auditErr?.message || auditErr);
           }
         }
+        // Guest profiles go to the custom_guests collection (stored first; kept on the hotel if that fails)
+        let storedGuestIds: Map<string, Set<string>> | null = null;
+        if (rawMongoDb && Array.isArray(dataToWrite.hotels)) {
+          const { guestsByHotel } = extractCustomGuestsFromHotels(dataToWrite.hotels);
+          const guestResult = await moveCustomGuestsOutOfHotels(rawMongoDb, dataToWrite.hotels);
+          if (guestResult.hotels !== dataToWrite.hotels) {
+            dataToWrite = { ...dataToWrite, hotels: guestResult.hotels };
+            storedGuestIds = new Map(
+              Array.from(guestsByHotel.entries()).map(([hid, list]) => [hid, new Set(list.map((g: any) => String(g?.id || "")))])
+            );
+          }
+        }
         // Inline base64 images go to the durable media_blobs collection; the document stores /api/media URLs.
         let mediaMoved = 0;
         if (rawMongoDb) {
@@ -212,6 +235,7 @@ function scheduleAtlasStateFlush(rawCol: any) {
             );
           }
         }
+        if (storedGuestIds && memStateDoc) stripStoredGuestsFromMemState(storedGuestIds);
         if (mediaMoved > 0 && memStateDoc) {
           // Mirror the conversion in RAM, but only if every blob it needs is already durable
           const converted = offloadIfAllDurable(memStateDoc.data);
@@ -249,11 +273,71 @@ function requeueAuditLogsIntoState(entries: any[]) {
   if (rawMongoDb) scheduleAtlasStateFlush(rawMongoDb.collection("pms_app_state"));
 }
 
+/**
+ * Removes `customGuests` from hotels in RAM state, but only for hotels whose every guest id is in `stored`
+ * (guests added after the snapshot was taken stay until the next flush stores them).
+ */
+function stripStoredGuestsFromMemState(stored: Map<string, Set<string>>) {
+  if (!memStateDoc || !Array.isArray(memStateDoc.data?.hotels)) return;
+  let changed = false;
+  const hotels = memStateDoc.data.hotels.map((h: any) => {
+    if (!h || typeof h !== "object" || !("customGuests" in h)) return h;
+    const list: any[] = Array.isArray(h.customGuests) ? h.customGuests : [];
+    const ids = stored.get(String(h.id)) || new Set<string>();
+    if (list.some((g) => !ids.has(String(g?.id || "")))) return h;
+    changed = true;
+    const { customGuests, ...rest } = h;
+    return rest;
+  });
+  if (changed) memStateDoc = { ...memStateDoc, data: { ...memStateDoc.data, hotels } };
+}
+
+/**
+ * One-time, idempotent: moves hotels[].customGuests into the custom_guests collection. Saves a full snapshot first
+ * ("migrate-custom-guests-v1"), stores every guest, verifies they exist, then removes the field from the hotels.
+ */
+async function migrateCustomGuestsOutOfState() {
+  if (IS_LOCAL_READONLY_SANDBOX || !memStateDoc) return;
+  const db = await getMongoDatabase();
+  await ensureCustomGuestIndexes(db).catch((err: any) =>
+    console.warn("[CustomGuests] index creation warning:", err?.message || err)
+  );
+  const { guestsByHotel, hotels: stripped } = extractCustomGuestsFromHotels(memStateDoc.data?.hotels);
+  if (stripped === memStateDoc.data?.hotels) return; // nothing left to move
+  const snapshotId = await saveStateSnapshot(rawMongoDb || db, "migrate-custom-guests-v1");
+  const stored = new Map<string, Set<string>>();
+  let total = 0;
+  for (const [hotelId, guests] of guestsByHotel) {
+    const docs = await upsertCustomGuests(db, hotelId, guests);
+    const ids = docs.map((d) => String(d.id));
+    const found = await db
+      .collection(CUSTOM_GUESTS_COLLECTION)
+      .countDocuments({ _id: { $in: ids.map((id) => customGuestDocId(hotelId, id)) as any[] } });
+    if (found < new Set(ids).size) {
+      console.warn(`[CustomGuests] verification failed for ${hotelId} (${found}/${ids.length}); kept on hotel.`);
+      continue;
+    }
+    stored.set(hotelId, new Set(ids));
+    total += ids.length;
+  }
+  // Hotels that only had an empty list can drop the field too
+  for (const h of memStateDoc.data.hotels || []) {
+    if (h && "customGuests" in h && (!Array.isArray(h.customGuests) || h.customGuests.length === 0)) {
+      stored.set(String(h.id), stored.get(String(h.id)) || new Set());
+    }
+  }
+  stripStoredGuestsFromMemState(stored);
+  if (rawMongoDb) scheduleAtlasStateFlush(rawMongoDb.collection("pms_app_state"));
+  console.log(`👥 Moved ${total} custom guests from FULL_PMS_BACKUP to custom_guests (snapshot ${snapshotId}).`);
+}
+
 if (!IS_LOCAL_READONLY_SANDBOX) {
   // Authoritative writes (check-in ID proofs, hotel/website images…) store /api/media URLs, blobs persisted first
-  registerStateValueTransform(async (value) => {
+  registerStateValueTransform(async (value, key) => {
     const db = await getMongoDatabase();
-    return (await offloadAndPersist(db, value)).value;
+    let next = value;
+    if (key === "hotels") next = (await moveCustomGuestsOutOfHotels(db, next)).hotels;
+    return (await offloadAndPersist(db, next)).value;
   });
 }
 
@@ -2601,6 +2685,7 @@ async function startServer() {
         } catch (auditErr: any) {
           console.warn("[AuditLogs] state read fallback:", auditErr?.message || auditErr);
         }
+
         if (Array.isArray(responseData.auditLogs) && responseData.auditLogs.length > 250) {
           responseData.auditLogs = responseData.auditLogs.slice(0, 250);
         }
@@ -5624,6 +5709,83 @@ async function startServer() {
       });
     }
     return next();
+  });
+
+  // =========================================================================
+  // CUSTOM GUEST PROFILES API (/api/custom-guests) — stored in the custom_guests collection
+  // =========================================================================
+  /** Guests still sitting on the hotel record in RAM (not moved yet) — merged so nothing disappears. */
+  const pendingHotelCustomGuests = (hotelId: string): any[] => {
+    const hotel = (memStateDoc?.data?.hotels || []).find((h: any) => h && String(h.id) === hotelId);
+    return Array.isArray(hotel?.customGuests) ? hotel.customGuests : [];
+  };
+
+  app.get("/api/custom-guests", async (req, res) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const stored = await listCustomGuests(db, ctx.effectiveHotelId);
+      const seen = new Set(stored.map((g) => String(g.id)));
+      const pending = pendingHotelCustomGuests(ctx.effectiveHotelId).filter((g) => g && !seen.has(String(g.id)));
+      return res.json({ success: true, hotelId: ctx.effectiveHotelId, guests: [...pending, ...stored] });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to load guests" });
+    }
+  });
+
+  app.post("/api/custom-guests", async (req, res) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    const body = req.body || {};
+    const incoming: any[] = Array.isArray(body.guests) ? body.guests : body.guest ? [body.guest] : [];
+    if (incoming.length === 0 || incoming.some((g) => !g || !(String(g.name || "").trim() || String(g.mobile || "").trim()))) {
+      return res.status(400).json({ success: false, error: "Guest name or mobile is required." });
+    }
+    try {
+      const db = await getMongoDatabase();
+      const saved = await upsertCustomGuests(
+        db,
+        ctx.effectiveHotelId,
+        incoming.map((g) => ({ createdAt: new Date().toISOString().slice(0, 10), ...g })),
+        "replace"
+      );
+      return res.status(201).json({ success: true, guests: saved, guest: saved[0] || null });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to save guest" });
+    }
+  });
+
+  app.put("/api/custom-guests/:id", async (req, res) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const guestId = String(req.params.id || "").trim();
+      let updated = await updateCustomGuest(db, ctx.effectiveHotelId, guestId, req.body?.guest || req.body || {});
+      if (!updated) {
+        // Not migrated yet (still on the hotel record): store it now with the edits applied
+        const pending = pendingHotelCustomGuests(ctx.effectiveHotelId).find((g) => String(g?.id) === guestId);
+        if (!pending) return res.status(404).json({ success: false, error: "Guest not found." });
+        const { hotelId: _ignored, ...edits } = req.body?.guest || req.body || {};
+        updated = (await upsertCustomGuests(db, ctx.effectiveHotelId, [{ ...pending, ...edits, id: guestId }], "replace"))[0];
+      }
+      return res.json({ success: true, guest: updated });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to update guest" });
+    }
+  });
+
+  app.delete("/api/custom-guests/:id", async (req, res) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const deleted = await deleteCustomGuest(db, ctx.effectiveHotelId, String(req.params.id || "").trim());
+      return res.json({ success: true, deleted });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to delete guest" });
+    }
   });
 
   // Validated Public Hotel Onboarding Endpoint (Trial & Paid Registration)
@@ -15459,6 +15621,7 @@ An error occurred while connecting to the Gemini engines: *"${err.message}"*.
     .then(() => console.log("Pre-warmed in-memory PMS state cache from MongoDB Atlas."))
     .then(() => migrateAuditLogsOutOfState())
     .then(() => migrateMediaOutOfState())
+    .then(() => migrateCustomGuestsOutOfState())
     .catch((err) => console.warn("Initial pre-warm / migration warning:", err?.message || err));
 
   // Automated Daily Trial Expiry Warning (#4) & Subscription Expired (#5) Email Checker (Strictly Read-Only, Production Only)

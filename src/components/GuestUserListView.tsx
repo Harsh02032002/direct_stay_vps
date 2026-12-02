@@ -10,6 +10,7 @@ import {
 import { showToast } from '../utils/toast';
 import { getPmsData, savePmsData } from '../utils/dummyData';
 import { syncAllToSupabase } from '../utils/supabaseClient';
+import { fetchCustomGuests, syncCustomGuestDiff } from '../utils/customGuestsApi';
 
 export interface RegisteredGuest {
   id: string;
@@ -138,14 +139,42 @@ export default function GuestUserListView({
   const [guestFilterStartDate, setGuestFilterStartDate] = useState<string>(getOffsetGuestIso(-7));
   const [guestFilterEndDate, setGuestFilterEndDate] = useState<string>(getTodayGuestIso());
 
-  // Save custom guests to BOTH localStorage and live hotel record in DB (syncs across devices + Check-In search)
+  // Guest profiles are stored on the server in the custom_guests collection; load them once per hotel
+  useEffect(() => {
+    if (!hotelId) return;
+    let cancelled = false;
+    void fetchCustomGuests(hotelId).then((serverGuests) => {
+      if (cancelled || !serverGuests) return;
+      setCustomGuests((prev) => {
+        const byId = new Map<string, RegisteredGuest>();
+        for (const g of serverGuests as RegisteredGuest[]) if (g?.id) byId.set(String(g.id), g);
+        for (const g of prev) if (g?.id && !byId.has(String(g.id))) byId.set(String(g.id), g);
+        return Array.from(byId.values());
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [hotelId]);
+
+  // Save custom guests to localStorage and the server's custom_guests collection (syncs across devices + Check-In
+  // search). Falls back to the legacy hotel-record sync only if the API is unreachable.
   const handleSaveCustomGuests = (updated: RegisteredGuest[]) => {
+    const previous = customGuests;
     setCustomGuests(updated);
     try {
       localStorage.setItem(storageKey, JSON.stringify(updated));
     } catch (e) {
       console.error('Failed to save guest to localStorage', e);
     }
+    if (hotelId) {
+      void syncCustomGuestDiff(hotelId, previous as any[], updated as any[]).then((ok) => {
+        if (!ok) legacySaveToHotelRecord(updated);
+      });
+    }
+  };
+
+  const legacySaveToHotelRecord = (updated: RegisteredGuest[]) => {
     try {
       if (hotelId) {
         const pmsHotels: any[] = (getPmsData() as any)?.hotels || [];

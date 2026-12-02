@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { readFileAsCompressedDataUrl } from '../utils/imageCompression';
+import { fetchCustomGuests, getCachedCustomGuests } from '../utils/customGuestsApi';
 import { Booking, GuestCheckIn, Room, RoomCategory, UserRole, Staff, BookedRoom, SecondaryGuest, HotelSettings, PaymentRecord, CFormData, WaterBottleRecord, AllocatedGuestService, ExtraCharge, Invoice, TravelAgent, MealPlanType, PaymentMethod, BookingSource, BookingStatus, InventoryProduct, InventoryStockMovement, PosOrder } from '../types';
 import { 
   Contact, Printer, Check, Receipt, RefreshCw, FileCheck, Users, 
@@ -529,6 +530,11 @@ export default function CheckInFormView({
   const [durationOfStayInIndia, setDurationOfStayInIndia] = useState('');
   const [idProofFileName, setIdProofFileName] = useState('');
   const [idProofFileData, setIdProofFileData] = useState('');
+  // Registered guest profiles now come from /api/custom-guests (cached for the guest search below)
+  const customGuestsHotelId = String((hotelSettings as any)?.id || '');
+  useEffect(() => {
+    if (customGuestsHotelId) void fetchCustomGuests(customGuestsHotelId);
+  }, [customGuestsHotelId]);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
 
   // 3. ID Details state
@@ -10481,6 +10487,7 @@ export default function CheckInFormView({
                               const hObj = pmsHotels.find((h) => h && h.id === activeHotelKey);
                               if (Array.isArray(hObj?.customGuests)) registeredGuestProfiles.push(...hObj.customGuests);
                             } catch {}
+                            registeredGuestProfiles.push(...getCachedCustomGuests(activeHotelKey));
                             try {
                               const lsRaw = localStorage.getItem(`hotel_custom_registered_guests_${activeHotelKey}`);
                               if (lsRaw) {

@@ -87,6 +87,7 @@ import {
   setClientKnownStateRevision,
 } from './utils/billingApi';
 import { startLiveStateSync } from './utils/liveStateSync';
+import { fetchCustomGuests, deleteCustomGuestApi } from './utils/customGuestsApi';
 
 
 type SuperAdminSubTabType = 'dashboard' | 'hotels' | 'packages' | 'users' | 'leads' | 'website' | 'blogs' | 'pages';
@@ -3065,6 +3066,14 @@ export default function App() {
         } as any;
       });
       setHotels(nextHotels);
+      // Guest profiles live in the custom_guests collection: delete the matching ones there too
+      void fetchCustomGuests(targetHotelId).then((serverGuests) => {
+        const list = Array.isArray(serverGuests) ? serverGuests : [];
+        const kept = new Set(removeGuestFromCustomProfiles(list, target.guestName, target.mobile));
+        list
+          .filter((g: any) => !kept.has(g) && g?.id)
+          .forEach((g: any) => void deleteCustomGuestApi(targetHotelId, String(g.id)));
+      });
       try {
         const lsKey = `pms_custom_guests_${targetHotelId}`;
         const rawLs = localStorage.getItem(lsKey);

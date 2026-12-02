@@ -311,8 +311,8 @@ export function registerAuditLogSink(sink: AuditLogSink | null): void {
  * it to move inline base64 images to the durable media_blobs collection). Must return the original value if it
  * cannot complete safely.
  */
-let stateValueTransform: ((value: any) => Promise<any>) | null = null;
-export function registerStateValueTransform(fn: ((value: any) => Promise<any>) | null): void {
+let stateValueTransform: ((value: any, key: string) => Promise<any>) | null = null;
+export function registerStateValueTransform(fn: ((value: any, key: string) => Promise<any>) | null): void {
   stateValueTransform = fn;
 }
 
@@ -564,7 +564,7 @@ export async function commitAuthoritativeStateMutation<TResult>(
         const before = nextStateData[key];
         if (before === baseData[key] || isUnchangedArrayCopy(baseData[key], before)) continue;
         try {
-          nextStateData[key] = await stateValueTransform(before);
+          nextStateData[key] = await stateValueTransform(before, key);
         } catch {
           nextStateData[key] = before;
         }
