@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { readFileAsCompressedDataUrl } from '../utils/imageCompression';
 import { Booking, GuestCheckIn, Room, RoomCategory, UserRole, Staff, BookedRoom, SecondaryGuest, HotelSettings, PaymentRecord, CFormData, WaterBottleRecord, AllocatedGuestService, ExtraCharge, Invoice, TravelAgent, MealPlanType, PaymentMethod, BookingSource, BookingStatus, InventoryProduct, InventoryStockMovement, PosOrder } from '../types';
 import { 
   Contact, Printer, Check, Receipt, RefreshCw, FileCheck, Users, 
@@ -7437,11 +7438,7 @@ export default function CheckInFormView({
                     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
                       const file = e.dataTransfer.files[0];
                       setIdProofFileName(file.name);
-                      const reader = new FileReader();
-                      reader.onload = () => {
-                        setIdProofFileData(reader.result as string);
-                      };
-                      reader.readAsDataURL(file);
+                      void readFileAsCompressedDataUrl(file).then(setIdProofFileData).catch(() => {});
                     }
                   }}
                   className={`border-2 border-dashed rounded-xl p-6 text-center cursor-pointer transition-all ${
@@ -7460,11 +7457,7 @@ export default function CheckInFormView({
                       if (e.target.files && e.target.files.length > 0) {
                         const file = e.target.files[0];
                         setIdProofFileName(file.name);
-                        const reader = new FileReader();
-                        reader.onload = () => {
-                          setIdProofFileData(reader.result as string);
-                        };
-                        reader.readAsDataURL(file);
+                        void readFileAsCompressedDataUrl(file).then(setIdProofFileData).catch(() => {});
                       }
                     }}
                   />
@@ -10592,9 +10585,7 @@ export default function CheckInFormView({
                             if (e.target.files && e.target.files.length > 0) {
                               const file = e.target.files[0];
                               setIdProofFileName(file.name);
-                              const reader = new FileReader();
-                              reader.onload = () => setIdProofFileData(reader.result as string);
-                              reader.readAsDataURL(file);
+                              void readFileAsCompressedDataUrl(file).then(setIdProofFileData).catch(() => {});
                               showToast(`ID proof attached: ${file.name}`, 'success');
                             }
                           }}
