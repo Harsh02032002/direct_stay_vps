@@ -157,12 +157,31 @@ export async function callAuthoritativeBillingApi<T = any>(
       : {}),
   };
 
-  const res = await fetch(endpoint, {
+  const idempotencyKey = opts?.idempotencyKey;
+  const requestBody = JSON.stringify(payload);
+  const send = () => fetch(endpoint, {
     method: 'POST',
     credentials: 'include',
-    headers,
-    body: JSON.stringify(payload),
+    headers: {
+      ...headers,
+      'x-request-id': generateIdempotencyKey('req'),
+      ...(idempotencyKey ? { 'x-idempotency-key': idempotencyKey } : {}),
+    },
+    body: requestBody,
   });
+
+  let res: Response | undefined;
+  try {
+    res = await send();
+  } catch (error) {
+    if (!idempotencyKey || !(error instanceof TypeError)) throw error;
+  }
+  if (idempotencyKey && (!res || [502, 503, 504].includes(res.status))) {
+    void res?.body?.cancel().catch(() => {});
+    await new Promise<void>((resolve) => setTimeout(resolve, 600));
+    res = await send();
+  }
+  if (!res) throw new AuthoritativeApiError('Request did not receive a response.', 0);
 
   let data: any = null;
   try {

@@ -17,13 +17,8 @@ import { FrontDeskModule } from './modules/FrontDeskModule';
 import { InvoiceModule } from './modules/InvoiceModule';
 import { RoomManagementModule } from './modules/RoomManagementModule';
 import { HousekeepingModule, RoomHousekeepingPatch } from './modules/HousekeepingModule';
-import { PosModule } from './modules/PosModule';
 import { InventoryModule } from './modules/InventoryModule';
 import InventoryView from '../components/InventoryView';
-import { OtaManagerModule } from './modules/OtaManagerModule';
-import { FinanceModule } from './modules/FinanceModule';
-import { ReportsModule } from './modules/ReportsModule';
-import { StaffModule } from './modules/StaffModule';
 import { AuditLogsModule } from './modules/AuditLogsModule';
 import { PublicBookingModule } from './modules/PublicBookingModule';
 import CalendarBookingView from '../components/CalendarBookingView';
@@ -1076,6 +1071,20 @@ export function mapStandaloneCheckinToRecord(
   };
 }
 
+const PosModule = React.lazy(() => import('./modules/PosModule').then(({ PosModule }) => ({ default: PosModule })));
+const OtaManagerModule = React.lazy(() => import('./modules/OtaManagerModule').then(({ OtaManagerModule }) => ({ default: OtaManagerModule })));
+const FinanceModule = React.lazy(() => import('./modules/FinanceModule').then(({ FinanceModule }) => ({ default: FinanceModule })));
+const ReportsModule = React.lazy(() => import('./modules/ReportsModule').then(({ ReportsModule }) => ({ default: ReportsModule })));
+const StaffModule = React.lazy(() => import('./modules/StaffModule').then(({ StaffModule }) => ({ default: StaffModule })));
+
+type DeferredCollection = 'assetGroups' | 'roomBlocks' | 'priceHistory' | 'otaChannels' |
+  'vendorBills' | 'miscIncome' | 'otaSettlements' | 'rbacMatrix';
+
+const deferredModuleCollections = new Map<string, Promise<any[]>>();
+let deferredModuleSession = '';
+const deferredCollectionKey = (role: string, hotelId: string, collection: string) =>
+  JSON.stringify([role, hotelId, collection]);
+
 export function mapRecordToAppBooking(rec: BookingRecord, hotelId: string, existing?: Booking): Booking {
   const baseNote = rec.remarks || '';
   const notesWithFlag = rec.isOpenStay && !baseNote.includes('[OPEN-STAY]') ? `[OPEN-STAY] ${baseNote}`.trim() : baseNote;
@@ -1346,7 +1355,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       const token = sessionStorage.getItem('pms_session_token') || localStorage.getItem('pms_session_token') || '';
       const role = sessionStorage.getItem('pms_role') || localStorage.getItem('pms_role') || currentRole || 'Admin';
       const user = sessionStorage.getItem('pms_user') || localStorage.getItem('pms_user') || loggedInUser || 'Admin';
-      await fetch(`/api/pms/modules/${collectionKey}`, {
+      const response = await fetch(`/api/pms/modules/${collectionKey}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1361,6 +1370,9 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           items: items.map((item) => ({ ...item, hotelId: selectedHotelId })),
         }),
       });
+      if (response.ok && deferredModuleSession === token) {
+        deferredModuleCollections.set(deferredCollectionKey(role, selectedHotelId, collectionKey), Promise.resolve(items));
+      }
     } catch {
       // Non-blocking fallback
     }
@@ -1542,91 +1554,102 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
   const [waterLogs, setWaterLogs] = useState<WaterBottleLogEntry[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
 
-  // Hydrate assetGroups, roomBlocks, priceHistory, otaChannels, vendorBills, miscIncome, otaSettlements from Backend MongoDB Atlas APIs
+  const [quickAddOpen, setQuickAddOpen] = useState(false);
+  const originalOtaChannels = useRef(otaChannels);
+  const appliedModuleData = useRef({ scope: '', collections: new Set<DeferredCollection>() });
+
   useEffect(() => {
+    const token = sessionStorage.getItem('pms_session_token') || localStorage.getItem('pms_session_token') || '';
+    const role = sessionStorage.getItem('pms_role') || localStorage.getItem('pms_role') || currentRole || 'Admin';
+    const storedHotelId = sessionStorage.getItem('pms_hotel_id') || localStorage.getItem('pms_hotel_id') || '';
+    if (!token || !selectedHotelId || (role !== 'SuperAdmin' && storedHotelId && selectedHotelId !== storedHotelId)) return;
+
+    if (deferredModuleSession !== token) {
+      deferredModuleSession = token;
+      deferredModuleCollections.clear();
+    }
+    const scope = JSON.stringify([token, role, selectedHotelId]);
+    if (appliedModuleData.current.scope !== scope) {
+      appliedModuleData.current = { scope, collections: new Set() };
+      setAssetGroups([]);
+      setRoomBlocks([]);
+      setPriceHistory([]);
+      setOtaChannels(originalOtaChannels.current);
+      setVendorBills([]);
+      setMiscIncome([]);
+      setOtaSettlements([]);
+    }
+
     let cancelled = false;
-    const loadModuleCollections = async () => {
-      try {
-        const token = sessionStorage.getItem('pms_session_token') || localStorage.getItem('pms_session_token') || '';
-        const role = sessionStorage.getItem('pms_role') || localStorage.getItem('pms_role') || currentRole || 'Admin';
-        const storedHotelId = sessionStorage.getItem('pms_hotel_id') || localStorage.getItem('pms_hotel_id') || '';
-        if (!token || !selectedHotelId) return;
-        // Prevent transient 403 cross-hotel calls before App finishes hydrating tenant selectedHotelId
-        if (role !== 'SuperAdmin' && storedHotelId && selectedHotelId !== storedHotelId) return;
-        const headers: Record<string, string> = {
-          'x-session-token': token,
-          'x-user-role': role,
-          'x-hotel-id': selectedHotelId,
-          'x-target-hotel-id': selectedHotelId,
-        };
-        const [agRes, rbRes, phRes, otaRes, vbRes, miRes, osRes, rbacRes] = await Promise.all([
-          fetch(`/api/pms/modules/assetGroups?hotelId=${encodeURIComponent(selectedHotelId)}`, { headers }),
-          fetch(`/api/pms/modules/roomBlocks?hotelId=${encodeURIComponent(selectedHotelId)}`, { headers }),
-          fetch(`/api/pms/modules/priceHistory?hotelId=${encodeURIComponent(selectedHotelId)}`, { headers }),
-          fetch(`/api/pms/modules/otaChannels?hotelId=${encodeURIComponent(selectedHotelId)}`, { headers }),
-          fetch(`/api/pms/modules/vendorBills?hotelId=${encodeURIComponent(selectedHotelId)}`, { headers }),
-          fetch(`/api/pms/modules/miscIncome?hotelId=${encodeURIComponent(selectedHotelId)}`, { headers }),
-          fetch(`/api/pms/modules/otaSettlements?hotelId=${encodeURIComponent(selectedHotelId)}`, { headers }),
-          fetch(`/api/pms/modules/rbacMatrix?hotelId=${encodeURIComponent(selectedHotelId)}`, { headers }),
-        ]);
-        if (cancelled) return;
-        if (rbacRes && rbacRes.ok) {
-          const rbacJson = await rbacRes.json();
-          if (Array.isArray(rbacJson.items) && rbacJson.items[0]?.matrix) {
-            saveRbacMatrix(rbacJson.items[0].matrix);
-          }
-        }
-        if (agRes.ok) {
-          const agJson = await agRes.json();
-          if (Array.isArray(agJson.items) && agJson.items.length > 0) {
-            setAssetGroups(agJson.items);
-          }
-        }
-        if (rbRes.ok) {
-          const rbJson = await rbRes.json();
-          if (Array.isArray(rbJson.items)) {
-            setRoomBlocks(rbJson.items);
-          }
-        }
-        if (phRes.ok) {
-          const phJson = await phRes.json();
-          if (Array.isArray(phJson.items)) {
-            setPriceHistory(phJson.items);
-          }
-        }
-        if (otaRes.ok) {
-          const otaJson = await otaRes.json();
-          if (Array.isArray(otaJson.items) && otaJson.items.length > 0) {
-            setOtaChannels(otaJson.items);
-          }
-        }
-        if (vbRes.ok) {
-          const vbJson = await vbRes.json();
-          if (Array.isArray(vbJson.items)) {
-            setVendorBills(vbJson.items);
-          }
-        }
-        if (miRes.ok) {
-          const miJson = await miRes.json();
-          if (Array.isArray(miJson.items)) {
-            setMiscIncome(miJson.items);
-          }
-        }
-        if (osRes.ok) {
-          const osJson = await osRes.json();
-          if (Array.isArray(osJson.items)) {
-            setOtaSettlements(osJson.items);
-          }
-        }
-      } catch {
-        // Fallback to derived state
-      }
+    const headers = {
+      'x-session-token': token,
+      'x-user-role': role,
+      'x-hotel-id': selectedHotelId,
+      'x-target-hotel-id': selectedHotelId,
     };
-    loadModuleCollections();
+    const apply: Record<DeferredCollection, (rows: any[]) => void> = {
+      assetGroups: (rows) => setAssetGroups((current) =>
+        [...rows, ...current.filter((item) => !rows.some((row) => row.id === item.id))]
+      ),
+      roomBlocks: setRoomBlocks,
+      priceHistory: setPriceHistory,
+      otaChannels: (rows) => setOtaChannels(rows.length ? rows : originalOtaChannels.current),
+      vendorBills: setVendorBills,
+      miscIncome: setMiscIncome,
+      otaSettlements: setOtaSettlements,
+      rbacMatrix: (rows) => { if (rows[0]?.matrix) saveRbacMatrix(rows[0].matrix); },
+    };
+    const load = (collection: DeferredCollection) => {
+      if (appliedModuleData.current.collections.has(collection)) return;
+      const key = deferredCollectionKey(role, selectedHotelId, collection);
+      let request = deferredModuleCollections.get(key);
+      if (!request) {
+        request = fetch(`/api/pms/modules/${collection}?hotelId=${encodeURIComponent(selectedHotelId)}`, { headers })
+          .then(async (response) => {
+            if (!response.ok) throw new Error(`Could not load ${collection}`);
+            const { items } = await response.json();
+            if (!Array.isArray(items)) throw new Error(`Unexpected ${collection} response`);
+            return items;
+          });
+        deferredModuleCollections.set(key, request);
+      }
+      const pending = request;
+      void pending.then((rows) => {
+        if (cancelled || appliedModuleData.current.scope !== scope || appliedModuleData.current.collections.has(collection)) return;
+        if (deferredModuleCollections.get(key) !== pending) return;
+        appliedModuleData.current.collections.add(collection);
+        apply[collection](rows);
+      }).catch(() => {
+        if (deferredModuleCollections.get(key) === pending) deferredModuleCollections.delete(key);
+      });
+    };
+
+    if (quickAddOpen || ['rooms', 'frontDesk', 'bookings', 'checkin', 'bookingEngine', 'otaManager'].includes(activeTab)) load('assetGroups');
+    if (['dashboard', 'todayBookings', 'calendar', 'rooms', 'frontDesk'].includes(activeTab)) load('roomBlocks');
+    if (activeTab === 'rooms') load('priceHistory');
+    if (activeTab === 'otaManager' || activeTab === 'reports') load('otaChannels');
+    if (activeTab === 'finance' || activeTab === 'expenses') {
+      load('vendorBills');
+      load('miscIncome');
+      load('otaSettlements');
+    }
+
+    const runIdle = () => load('rbacMatrix');
+    const stopIdle = typeof window.requestIdleCallback === 'function'
+      ? (() => {
+          const id = window.requestIdleCallback(runIdle, { timeout: 2500 });
+          return () => window.cancelIdleCallback(id);
+        })()
+      : (() => {
+          const id = window.setTimeout(runIdle, 800);
+          return () => window.clearTimeout(id);
+        })();
+
     return () => {
       cancelled = true;
+      stopIdle();
     };
-  }, [selectedHotelId, currentRole]);
+  }, [selectedHotelId, currentRole, activeTab, quickAddOpen]);
 
   // Hydrate & sync from App.tsx MongoDB Atlas props whenever hotel or DB arrays update
   useEffect(() => {
@@ -2485,7 +2508,6 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
   ]);
 
   // Global Modals & Drawers State
-  const [quickAddOpen, setQuickAddOpen] = useState(false);
   const [quickAddMode, setQuickAddMode] = useState<'reservations' | 'walkin'>('reservations');
   const [preselectedRoom, setPreselectedRoom] = useState<RoomAsset | null>(null);
   const [draftBookingSeed, setDraftBookingSeed] = useState<{
@@ -2506,6 +2528,11 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
   const [checkInBooking, setCheckInBooking] = useState<BookingRecord | null>(null);
   const [checkoutClearanceBooking, setCheckoutClearanceBooking] = useState<BookingRecord | null>(null);
   const [paymentBooking, setPaymentBooking] = useState<BookingRecord | null>(null);
+  const paymentIntentRef = useRef<{ hotelId: string; bookingId: string; key: string; timestamp: number } | null>(null);
+  const closePaymentDrawer = () => {
+    paymentIntentRef.current = null;
+    setPaymentBooking(null);
+  };
   const [editInvoiceId, setEditInvoiceId] = useState<string | null>(null);
   const [invoiceModalState, setInvoiceModalState] = useState<{
     booking: BookingRecord;
@@ -4570,7 +4597,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         `Blocked unauthorized payment modification of ₹${Number(amount || 0).toLocaleString('en-IN')} (${method}) on booking ${bookingId} because Invoice ${finalizedInv.invoiceNumber || finalizedInv.id} is already Finalized.`,
         'warning'
       );
-      setPaymentBooking(null);
+      closePaymentDrawer();
       return;
     }
 
@@ -4581,7 +4608,12 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
     if (effectiveEntries.length === 0) return;
 
     const totalCollectedNow = Math.round(effectiveEntries.reduce((s, e) => s + Number(e.amount || 0), 0) * 100) / 100;
-    const baseTs = Date.now();
+    let intent = paymentIntentRef.current;
+    if (intent?.hotelId !== selectedHotelId || intent?.bookingId !== bookingId) {
+      intent = { hotelId: selectedHotelId, bookingId, key: generateIdempotencyKey(`hub-pay-${bookingId}`), timestamp: Date.now() };
+      paymentIntentRef.current = intent;
+    }
+    const baseTs = intent.timestamp;
     const payDatePart = dateStr.split(' ')[0] || new Date().toISOString().slice(0, 10);
     const payTimePart = dateStr.split(' ').slice(1).join(' ') || new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
     const targetBkg = bookings.find((b) => b.id === bookingId);
@@ -4633,7 +4665,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
             })),
           },
           {
-            idempotencyKey: generateIdempotencyKey(`hub-pay-${bookingId}-${baseTs}`),
+            idempotencyKey: intent.key,
           }
         );
 
@@ -4694,7 +4726,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           auditLogs: authRes.auditLogs,
         });
 
-        setPaymentBooking(null);
+        if (paymentIntentRef.current === intent) closePaymentDrawer();
         showToast(
           `Payment of ₹${totalCollectedNow.toLocaleString('en-IN')} recorded for ${targetBkg?.customerName || bookingId}.`,
           'success'
@@ -5790,6 +5822,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       onClickCapture={handleRbacActionGuardCapture}
       onSubmitCapture={handleRbacActionGuardCapture}
     >
+      <React.Suspense fallback={<div role="status" className="py-8 text-center text-sm text-luxury-brown-600">Loading module…</div>}>
       {normalizedStaffRole &&
         (!activeModulePerm.createEdit ||
           !activeModulePerm.deleteCancel ||
@@ -7745,7 +7778,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
 
       <RecordPaymentDrawer
         booking={paymentBooking}
-        onClose={() => setPaymentBooking(null)}
+        onClose={closePaymentDrawer}
         onSavePayment={handleSavePayment}
       />
 
@@ -7852,6 +7885,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           setPosSubTab('terminal');
         }}
       />
+      </React.Suspense>
     </div>
   );
 };

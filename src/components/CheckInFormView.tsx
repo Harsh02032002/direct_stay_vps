@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Booking, GuestCheckIn, Room, RoomCategory, UserRole, Staff, BookedRoom, SecondaryGuest, HotelSettings, PaymentRecord, CFormData, WaterBottleRecord, AllocatedGuestService, ExtraCharge, Invoice, TravelAgent, MealPlanType, PaymentMethod, BookingSource, BookingStatus, InventoryProduct, InventoryStockMovement, PosOrder } from '../types';
 import { 
   Contact, Printer, Check, Receipt, RefreshCw, FileCheck, Users, 
@@ -963,6 +963,7 @@ export default function CheckInFormView({
   const [showAdvanceLookup, setShowAdvanceLookup] = useState<boolean>(false);
   const [eventVenueName, setEventVenueName] = useState<string>('');
   const [isSubmittingAction, setIsSubmittingAction] = useState<boolean>(false);
+  const checkInIntentRef = React.useRef<{ scope: string; checkInId: string; key: string } | null>(null);
   const [inlineBookingSuccess, setInlineBookingSuccess] = useState<{
     id: string;
     actionLabel: string;
@@ -3838,7 +3839,12 @@ export default function CheckInFormView({
       nextCheckInNum += 1;
     }
 
-    const resolvedCheckInId = editingCheckIn
+    const checkInIntentScope = JSON.stringify([
+      editingCheckIn?.hotelId || effectiveBooking?.hotelId || hotelSettings?.id,
+      editingCheckIn?.id, effectiveBooking?.id, checkInMode, walkInIdSeed,
+    ]);
+    const previousIntent = checkInIntentRef.current?.scope === checkInIntentScope ? checkInIntentRef.current : null;
+    const candidateCheckInId = editingCheckIn
       ? editingCheckIn.id
       : effectiveBooking
       ? effectiveBooking.id
@@ -3847,6 +3853,8 @@ export default function CheckInFormView({
       : !existingIds.has(walkInPreviewBookingId)
       ? walkInPreviewBookingId
       : `GP-BKG-${nextCheckInNum}`;
+
+    const resolvedCheckInId = previousIntent?.checkInId || candidateCheckInId;
 
     // Build C-Form object if required or foreign nationality
     let cFormDataObj: CFormData | undefined = editingCheckIn?.cFormData;
@@ -4576,7 +4584,11 @@ export default function CheckInFormView({
             generateCheckinInvoice:
               !isNcStay && (!existingPrimaryIsFinalizedPre || mustCreateSeparateInvAtCheckInPre),
           },
-          { idempotencyKey: generateIdempotencyKey(`checkin-${newCheckIn.id}-${editingCheckIn ? 'edit' : 'new'}`) }
+          { idempotencyKey: (checkInIntentRef.current = previousIntent || {
+            scope: checkInIntentScope,
+            checkInId: newCheckIn.id,
+            key: generateIdempotencyKey(`checkin-${newCheckIn.id}`),
+          }).key }
         );
         authoritativeCheckInResult = (authRes?.checkin as GuestCheckIn) || newCheckIn;
         publishAuthoritativeStatePatch({
@@ -4592,6 +4604,7 @@ export default function CheckInFormView({
           inventoryStockMovements: authRes.inventoryStockMovements,
           auditLogs: authRes.auditLogs,
         });
+        checkInIntentRef.current = null;
       } catch (err: any) {
         showToast(err?.message || 'Could not complete Check-In on server. Please retry.', 'error');
         return;
@@ -8585,6 +8598,7 @@ export default function CheckInFormView({
                       <button
                         type="button"
                         onClick={() => {
+                          checkInIntentRef.current = null;
                           setActiveSessionBookingId(null);
                           activeSessionCategoryRef.current = '';
                           setSelectedBooking(null);

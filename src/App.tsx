@@ -26,12 +26,14 @@ import NotificationBellAndDrawer, {
   resolveNotificationActionLink,
   filterNotificationsForRoleAndHotel
 } from './components/NotificationBellAndDrawer';
-import LoginView, { LoginPortalMode } from './components/LoginView';
-import FrontWebsite from './components/FrontWebsite';
-import FrontWebsitePrototype from './components/FrontWebsitePrototype';
-import HotelPublicBookingPage from './components/HotelPublicBookingPage';
-import DigitalMenuView from './components/DigitalMenuView';
+import type { LoginPortalMode } from './components/LoginView';
 import WhatsAppSupportWidget, { DEFAULT_WHATSAPP_NUMBER, buildDirectStayWhatsappUrl } from './components/WhatsAppSupportWidget';
+
+const LoginView = React.lazy(() => import('./components/LoginView'));
+const FrontWebsite = React.lazy(() => import('./components/FrontWebsite'));
+const FrontWebsitePrototype = React.lazy(() => import('./components/FrontWebsitePrototype'));
+const HotelPublicBookingPage = React.lazy(() => import('./components/HotelPublicBookingPage'));
+const DigitalMenuView = React.lazy(() => import('./components/DigitalMenuView'));
 
 const DashboardView = React.lazy(() => import('./components/DashboardView'));
 const TodayBookingsView = React.lazy(() => import('./components/TodayBookingsView'));
@@ -1311,8 +1313,10 @@ export default function App() {
           window.history.replaceState({}, '', `${window.location.pathname}${cleanQs ? `?${cleanQs}` : ''}`);
         }
         void prefetchPosHandoffCode(queryHotelId || selectedHotelId);
+        const patchSeqAtStart = getAuthoritativePatchSeq();
         fetchAllFromSupabase()
           .then(cloudData => {
+            if (getAuthoritativePatchSeq() !== patchSeqAtStart) return;
             if (cloudData && Object.keys(cloudData).length > 0) {
               savePmsData(cloudData, true);
               applyAllPmsData(cloudData, false, true);
@@ -1353,7 +1357,9 @@ export default function App() {
               setPortalLoginMode(null);
               setIsInitialHydrating(true);
               void prefetchPosHandoffCode(rHotel);
+              const patchSeqAtStart = getAuthoritativePatchSeq();
               return fetchAllFromSupabase().then(cloudData => {
+                if (getAuthoritativePatchSeq() !== patchSeqAtStart) return;
                 if (cloudData && Object.keys(cloudData).length > 0) {
                   savePmsData(cloudData, true);
                   applyAllPmsData(cloudData, false, true);
@@ -1998,8 +2004,10 @@ export default function App() {
     // Immediately hydrate authenticated state from backend using the verified session token (gate initial paint so 0s never flash)
     if (isBackendServerActive()) {
       setIsInitialHydrating(true);
+      const patchSeqAtStart = getAuthoritativePatchSeq();
       fetchAllFromSupabase()
         .then(cloudData => {
+          if (getAuthoritativePatchSeq() !== patchSeqAtStart) return;
           if (cloudData && Object.keys(cloudData).length > 0) {
             savePmsData(cloudData, true);
             applyAllPmsData(cloudData, false, true);

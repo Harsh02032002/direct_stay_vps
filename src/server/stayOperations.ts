@@ -207,14 +207,24 @@ async function withIdempotency<T>(
   }
   try {
     const result = await fn();
+    const resStatus = Number((result as any)?.status ?? 200);
     if (claim?.recordId) {
-      await completeIdempotencyKey({
-        db: deps.db,
-        rawDb: deps.rawDb,
-        recordId: claim.recordId,
-        response: result,
-        isSandbox: deps.isSandbox,
-      });
+      if (resStatus >= 200 && resStatus < 300) {
+        await completeIdempotencyKey({
+          db: deps.db,
+          rawDb: deps.rawDb,
+          recordId: claim.recordId,
+          response: result,
+          isSandbox: deps.isSandbox,
+        });
+      } else {
+        await releaseIdempotencyKey({
+          db: deps.db,
+          rawDb: deps.rawDb,
+          recordId: claim.recordId,
+          isSandbox: deps.isSandbox,
+        });
+      }
     }
     return { replayed: false, payload: result };
   } catch (err) {

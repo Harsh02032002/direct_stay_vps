@@ -156,6 +156,7 @@ export default function RecordPaymentDrawer({
             <button
               type="button"
               onClick={onClose}
+              disabled={isSaving}
               className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
             >
               <X className="w-4 h-4" />

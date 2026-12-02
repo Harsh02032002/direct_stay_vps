@@ -1,7 +1,6 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
-import path from 'path';
 import {defineConfig} from 'vite';
 
 // The Downloads path is a junction to D:. Vite otherwise compares C: and D: and
@@ -15,7 +14,6 @@ export default defineConfig(() => {
     resolve: {
       alias: {
         '@': root,
-        'lucide-react': path.resolve(__dirname, 'node_modules/lucide-react/dist/cjs/lucide-react.js'),
       },
     },
     server: {
