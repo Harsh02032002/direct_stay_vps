@@ -57,6 +57,7 @@ import {
   releaseIdempotencyKey,
   StateConflictError,
   IdempotencyConflictError,
+  registerPendingStateFlushWaiter,
 } from "./src/server/persistence";
 import { startStateChangeWatcher } from "./src/server/liveStateEvents";
 import {
@@ -172,6 +173,16 @@ function scheduleAtlasStateFlush(rawCol: any) {
     atlasFlushRunning = false;
   });
 }
+
+// Lets authoritative writes (check-in, payments…) wait for an in-flight background full-document flush and then
+// send their tiny delta, instead of failing the revision check and re-uploading whole arrays to Atlas.
+registerPendingStateFlushWaiter(async () => {
+  const deadline = Date.now() + 8000;
+  while ((atlasFlushPending || atlasFlushRunning) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return !atlasFlushPending && !atlasFlushRunning;
+});
 
 // Multi-process safety: if ANOTHER server process (e.g. a local dev server or a second VPS worker)
 // wrote a newer FULL_PMS_BACKUP to Atlas, reload it in the background without blocking incoming reads.

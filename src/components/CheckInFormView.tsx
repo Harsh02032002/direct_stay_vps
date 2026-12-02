@@ -4197,9 +4197,11 @@ export default function CheckInFormView({
     const persistedGrcNo = String(
       (editingCheckIn as any)?.grcNumber || (effectiveBooking as any)?.grcNumber || ''
     ).trim();
+    // Signed-in: POST /api/billing/stays/checkin allocates the GRC atomically on the server when none is sent
+    // (and the print/email use its returned record), so skip the separate /api/grc/allocate round trip.
     const allocatedGrcNo =
       persistedGrcNo ||
-      (await requestAtomicGrcNumber({
+      (hasAuthSessionToken() ? '' : await requestAtomicGrcNumber({
         existingGrc: persistedGrcNo,
         checkinId: resolvedCheckInId,
         bookingId: effectiveBooking?.id || resolvedCheckInId,
