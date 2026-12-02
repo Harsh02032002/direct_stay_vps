@@ -28,7 +28,6 @@ import NotificationBellAndDrawer, {
 import WhatsAppSupportWidget, { DEFAULT_WHATSAPP_NUMBER, buildDirectStayWhatsappUrl } from './components/WhatsAppSupportWidget';
 
 import LoginView, { type LoginPortalMode } from './components/LoginView';
-import FrontWebsite from './components/FrontWebsite';
 import FrontWebsitePrototype from './components/FrontWebsitePrototype';
 import HotelPublicBookingPage from './components/HotelPublicBookingPage';
 import DigitalMenuView from './components/DigitalMenuView';
@@ -5332,68 +5331,36 @@ export default function App() {
             </div>
           )}
 
-          {isPrototypeWebsite ? (
-            <FrontWebsitePrototype
-              onOnboardComplete={handleOnboardComplete}
-              onNavigateToLogin={() => {
-                setIsPublicWebsiteForced(false);
-                setPortalLoginMode('general');
-                setUnauthView('login');
-                window.history.pushState({}, '', '/login');
-              }}
-              systemWebsite={systemWebsite}
-              customPages={customPages}
-              activeSeoPage={publicSeoPage}
-              activeBlogSlug={selectedBlogSlug}
-              onNavigateSeoPage={(pageKey, blogSlug) => {
-                let targetPath = PUBLIC_SEO_PAGES[pageKey]?.path || '/';
-                if (pageKey === 'blog-article' && blogSlug) {
-                  targetPath = `/blog/${blogSlug}/`;
-                  setSelectedBlogSlug(blogSlug);
-                } else if (pageKey === 'blog') {
-                  setSelectedBlogSlug(null);
-                }
-                setPublicSeoPage(pageKey);
-                window.history.pushState({}, '', targetPath);
-                if (!['features', 'pricing', 'about', 'contact'].includes(pageKey)) {
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                }
-                if (pageKey === 'pricing') {
-                  trackSeoConversionEvent('pricing_page_view', { pagePath: targetPath });
-                }
-              }}
-            />
-          ) : (
-            <FrontWebsite 
-              onOnboardComplete={handleOnboardComplete} 
-              onNavigateToLogin={() => {
-                setIsPublicWebsiteForced(false);
-                setPortalLoginMode('general');
-                setUnauthView('login');
-                window.history.pushState({}, '', '/login');
-              }} 
-              systemWebsite={systemWebsite}
-              customPages={customPages}
-              packages={packages}
-              activeSeoPage={publicSeoPage}
-              activeBlogSlug={selectedBlogSlug}
-              onNavigateSeoPage={(pageKey, blogSlug) => {
-                let targetPath = PUBLIC_SEO_PAGES[pageKey]?.path || '/';
-                if (pageKey === 'blog-article' && blogSlug) {
-                  targetPath = `/blog/${blogSlug}/`;
-                  setSelectedBlogSlug(blogSlug);
-                } else if (pageKey === 'blog') {
-                  setSelectedBlogSlug(null);
-                }
-                setPublicSeoPage(pageKey);
-                window.history.pushState({}, '', targetPath);
+          <FrontWebsitePrototype
+            onOnboardComplete={handleOnboardComplete}
+            onNavigateToLogin={() => {
+              setIsPublicWebsiteForced(false);
+              setPortalLoginMode('general');
+              setUnauthView('login');
+              window.history.pushState({}, '', '/login');
+            }}
+            systemWebsite={systemWebsite}
+            customPages={customPages}
+            activeSeoPage={publicSeoPage}
+            activeBlogSlug={selectedBlogSlug}
+            onNavigateSeoPage={(pageKey, blogSlug) => {
+              let targetPath = PUBLIC_SEO_PAGES[pageKey]?.path || '/';
+              if (pageKey === 'blog-article' && blogSlug) {
+                targetPath = `/blog/${blogSlug}/`;
+                setSelectedBlogSlug(blogSlug);
+              } else if (pageKey === 'blog') {
+                setSelectedBlogSlug(null);
+              }
+              setPublicSeoPage(pageKey);
+              window.history.pushState({}, '', targetPath);
+              if (!['features', 'pricing', 'about', 'contact'].includes(pageKey)) {
                 window.scrollTo({ top: 0, behavior: 'smooth' });
-                if (pageKey === 'pricing') {
-                  trackSeoConversionEvent('pricing_page_view', { pagePath: targetPath });
-                }
-              }}
-            />
-          )}
+              }
+              if (pageKey === 'pricing') {
+                trackSeoConversionEvent('pricing_page_view', { pagePath: targetPath });
+              }
+            }}
+          />
         </div>
       );
     }
