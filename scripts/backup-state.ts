@@ -90,7 +90,10 @@ async function main() {
         `  ${name.padEnd(32)} ${String(count).padStart(7)} docs  ${(manifest.collections[name].bytes / 1048576).toFixed(2)} MB  ${((Date.now() - started) / 1000).toFixed(1)}s`
       );
     }
-    const state = await db.collection('pms_app_state').findOne({ _id: 'FULL_PMS_BACKUP' as any });
+    // Only the revision fields (the full document was already saved above)
+    const state = await db
+      .collection('pms_app_state')
+      .findOne({ _id: 'FULL_PMS_BACKUP' as any }, { projection: { updatedAt: 1, 'data._stateRevision': 1 } });
     manifest.stateRevision = Number((state as any)?.data?._stateRevision || 0);
     manifest.stateUpdatedAt = (state as any)?.updatedAt || null;
     fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2));
