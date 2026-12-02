@@ -306,6 +306,16 @@ export function registerAuditLogSink(sink: AuditLogSink | null): void {
   auditLogSink = sink;
 }
 
+/**
+ * Optional async transform applied to every changed top-level state value before it is persisted (server.ts uses
+ * it to move inline base64 images to the durable media_blobs collection). Must return the original value if it
+ * cannot complete safely.
+ */
+let stateValueTransform: ((value: any) => Promise<any>) | null = null;
+export function registerStateValueTransform(fn: ((value: any) => Promise<any>) | null): void {
+  stateValueTransform = fn;
+}
+
 let pendingStateFlushWaiter: (() => Promise<boolean>) | null = null;
 export function registerPendingStateFlushWaiter(fn: (() => Promise<boolean>) | null): void {
   pendingStateFlushWaiter = fn;
@@ -547,6 +557,18 @@ export async function commitAuthoritativeStateMutation<TResult>(
       auditEntriesToAppend = nextStateData.auditLogs.filter((e: any) => e && e.id);
       nextStateData.auditLogs = [];
       effectiveChangedKeys.add('auditLogs');
+    }
+    if (stateValueTransform) {
+      for (const key of effectiveChangedKeys) {
+        if (key === 'auditLogs' || !Object.prototype.hasOwnProperty.call(nextStateData, key)) continue;
+        const before = nextStateData[key];
+        if (before === baseData[key] || isUnchangedArrayCopy(baseData[key], before)) continue;
+        try {
+          nextStateData[key] = await stateValueTransform(before);
+        } catch {
+          nextStateData[key] = before;
+        }
+      }
     }
     let auditAppendFailed = false;
     const appendAudit = async () => {

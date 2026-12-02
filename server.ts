@@ -59,6 +59,7 @@ import {
   IdempotencyConflictError,
   registerPendingStateFlushWaiter,
   registerAuditLogSink,
+  registerStateValueTransform,
 } from "./src/server/persistence";
 import {
   appendAuditLogDocs,
@@ -68,6 +69,18 @@ import {
 } from "./src/server/auditLogStore";
 import { startStateChangeWatcher } from "./src/server/liveStateEvents";
 import { saveStateSnapshot } from "./src/server/stateBackup";
+import {
+  offloadDataUris,
+  offloadAndPersist,
+  offloadForResponse,
+  offloadIfAllDurable,
+  rehydrateNonDurable,
+  hasNonDurableBlobs,
+  loadBlob,
+  mediaBlobCount,
+  isDurable,
+  MEDIA_COLLECTION,
+} from "./src/server/mediaStore";
 import {
   executeAuthoritativeCheckIn,
   executeAuthoritativeCheckoutFinalize,
@@ -159,6 +172,13 @@ function scheduleAtlasStateFlush(rawCol: any) {
             console.warn("⚠️ Audit log append during flush failed (kept in state):", auditErr?.message || auditErr);
           }
         }
+        // Inline base64 images go to the durable media_blobs collection; the document stores /api/media URLs.
+        let mediaMoved = 0;
+        if (rawMongoDb) {
+          const media = await offloadAndPersist(rawMongoDb, dataToWrite);
+          dataToWrite = media.value;
+          mediaMoved = media.moved;
+        }
         const snapRev = getStateRevision(snap.data);
         const upd = await rawCol.updateOne(
           {
@@ -192,6 +212,11 @@ function scheduleAtlasStateFlush(rawCol: any) {
             );
           }
         }
+        if (mediaMoved > 0 && memStateDoc) {
+          // Mirror the conversion in RAM, but only if every blob it needs is already durable
+          const converted = offloadIfAllDurable(memStateDoc.data);
+          if (converted && converted !== memStateDoc.data) memStateDoc = { ...memStateDoc, data: converted };
+        }
       } catch (err: any) {
         console.warn("⚠️ Background Atlas pms_app_state flush warning:", err?.message || err);
       }
@@ -222,6 +247,41 @@ function requeueAuditLogsIntoState(entries: any[]) {
     data: { ...memStateDoc.data, auditLogs: [...valid.filter((e) => !have.has(String(e.id))), ...current] },
   };
   if (rawMongoDb) scheduleAtlasStateFlush(rawMongoDb.collection("pms_app_state"));
+}
+
+if (!IS_LOCAL_READONLY_SANDBOX) {
+  // Authoritative writes (check-in ID proofs, hotel/website images…) store /api/media URLs, blobs persisted first
+  registerStateValueTransform(async (value) => {
+    const db = await getMongoDatabase();
+    return (await offloadAndPersist(db, value)).value;
+  });
+}
+
+/**
+ * One-time, idempotent: moves inline base64 images (>2 KB data: URIs) from FULL_PMS_BACKUP into media_blobs.
+ * Saves a full snapshot first ("migrate-media-blobs-v1"), persists the blobs, verifies they exist, and only then
+ * replaces them with /api/media URLs in the state document.
+ */
+async function migrateMediaOutOfState() {
+  if (IS_LOCAL_READONLY_SANDBOX || !memStateDoc) return;
+  const db = await getMongoDatabase();
+  const probe = new Set<string>();
+  offloadDataUris(memStateDoc.data, probe);
+  if (probe.size === 0) return; // no inline images left in the state document
+  const snapshotId = await saveStateSnapshot(rawMongoDb || db, "migrate-media-blobs-v1");
+  const result = await offloadAndPersist(db, memStateDoc.data);
+  if (result.moved === 0) return;
+  const found = await db.collection(MEDIA_COLLECTION).countDocuments({ _id: { $in: result.hashes as any[] } });
+  if (found < result.hashes.length) {
+    console.warn(`[Media] migration verification failed (${found}/${result.hashes.length}); images kept inline.`);
+    return;
+  }
+  const converted = offloadIfAllDurable(memStateDoc.data);
+  if (converted && converted !== memStateDoc.data) {
+    memStateDoc = { ...memStateDoc, data: converted };
+    if (rawMongoDb) scheduleAtlasStateFlush(rawMongoDb.collection("pms_app_state"));
+  }
+  console.log(`🖼️ Moved ${result.hashes.length} inline images from FULL_PMS_BACKUP to media_blobs (snapshot ${snapshotId}).`);
 }
 
 if (!IS_LOCAL_READONLY_SANDBOX) {
@@ -1454,96 +1514,30 @@ async function startServer() {
 
   app.use(express.json({ limit: "25mb" }));
 
-  // Content-addressed in-memory media store: offloads multi-MB inline base64 images from /api/db/state JSON
-  // (~3.1MB -> ~25KB!) while transparently restoring original data: URIs on any incoming write/sync.
-  const mediaBlobStore = new Map<string, { mime: string; buf: Buffer }>();
-  const mediaDataUriStore = new Map<string, string>();
-
-  function offloadDataUrisToMediaUrls(val: any, depth = 0): any {
-    if (depth > 12 || val === null || val === undefined) return val;
-    if (typeof val === "string") {
-      if (val.length > 2048 && val.startsWith("data:")) {
-        const commaIdx = val.indexOf(";base64,");
-        if (commaIdx > 5 && commaIdx < 120) {
-          const mime = val.slice(5, commaIdx).split(";")[0] || "application/octet-stream";
-          const hash = crypto.createHash("sha1").update(val).digest("hex");
-          if (!mediaBlobStore.has(hash)) {
-            try {
-              const b64 = val.slice(commaIdx + 8);
-              mediaBlobStore.set(hash, { mime, buf: Buffer.from(b64, "base64") });
-              mediaDataUriStore.set(hash, val);
-            } catch {
-              return val;
-            }
-          }
-          return `/api/media/${hash}`;
-        }
-      }
-      return val;
-    }
-    if (Array.isArray(val)) {
-      let changed = false;
-      const mapped = val.map((item) => {
-        const next = offloadDataUrisToMediaUrls(item, depth + 1);
-        if (next !== item) changed = true;
-        return next;
-      });
-      return changed ? mapped : val;
-    }
-    if (typeof val === "object") {
-      let changed = false;
-      const out: Record<string, any> = {};
-      for (const [k, v] of Object.entries(val)) {
-        const next = offloadDataUrisToMediaUrls(v, depth + 1);
-        if (next !== v) changed = true;
-        out[k] = next;
-      }
-      return changed ? out : val;
-    }
-    return val;
+  // Content-addressed media: large inline base64 images are served as /api/media/<sha1> and stored durably in the
+  // media_blobs collection (src/server/mediaStore.ts). Responses use URLs; incoming URLs of blobs that are not
+  // durable yet are turned back into data URIs so state never stores a dangling URL.
+  function offloadDataUrisToMediaUrls(val: any): any {
+    return offloadForResponse(rawMongoDb, val);
   }
 
-  function rehydrateMediaUrlsToDataUris(val: any, depth = 0): any {
-    if (depth > 12 || val === null || val === undefined) return val;
-    if (typeof val === "string") {
-      if (val.startsWith("/api/media/")) {
-        const hash = val.slice("/api/media/".length).split("?")[0].trim();
-        const orig = mediaDataUriStore.get(hash);
-        if (orig) return orig;
-      }
-      return val;
-    }
-    if (Array.isArray(val)) {
-      let changed = false;
-      const mapped = val.map((item) => {
-        const next = rehydrateMediaUrlsToDataUris(item, depth + 1);
-        if (next !== item) changed = true;
-        return next;
-      });
-      return changed ? mapped : val;
-    }
-    if (typeof val === "object") {
-      let changed = false;
-      const out: Record<string, any> = {};
-      for (const [k, v] of Object.entries(val)) {
-        const next = rehydrateMediaUrlsToDataUris(v, depth + 1);
-        if (next !== v) changed = true;
-        out[k] = next;
-      }
-      return changed ? out : val;
-    }
-    return val;
+  function rehydrateMediaUrlsToDataUris(val: any): any {
+    return rehydrateNonDurable(val);
   }
 
-  app.get("/api/media/:hash", (req, res) => {
+  app.get("/api/media/:hash", async (req, res) => {
     const hash = String(req.params.hash || "").trim();
-    const entry = mediaBlobStore.get(hash);
-    if (!entry) {
-      return res.status(404).end();
+    try {
+      const entry = await loadBlob(rawMongoDb, hash);
+      if (!entry) {
+        return res.status(404).end();
+      }
+      res.setHeader("Content-Type", entry.mime);
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      return res.send(entry.buf);
+    } catch {
+      return res.status(503).end();
     }
-    res.setHeader("Content-Type", entry.mime);
-    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-    return res.send(entry.buf);
   });
 
   // Lightweight live build version endpoint so open browser tabs auto-load new frontend deployments without manual refresh
@@ -1566,7 +1560,7 @@ async function startServer() {
   });
 
   app.use((req, _res, next) => {
-    if (req.body && typeof req.body === "object" && mediaDataUriStore.size > 0) {
+    if (req.body && typeof req.body === "object" && hasNonDurableBlobs()) {
       req.body = rehydrateMediaUrlsToDataUris(req.body);
     }
     next();
@@ -1625,7 +1619,7 @@ async function startServer() {
         .then((doc) => {
           if (doc?.data) {
             offloadDataUrisToMediaUrls(doc.data);
-            console.log(`⚡ In-memory PMS state & media cache warmed (${(doc.data.hotels || []).length} hotels, ${mediaBlobStore.size} media blobs ready)`);
+            console.log(`⚡ In-memory PMS state & media cache warmed (${(doc.data.hotels || []).length} hotels, ${mediaBlobCount()} media blobs ready)`);
           }
         })
         .catch(() => {});
@@ -15464,6 +15458,7 @@ An error occurred while connecting to the Gemini engines: *"${err.message}"*.
     .then((db) => db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any }))
     .then(() => console.log("Pre-warmed in-memory PMS state cache from MongoDB Atlas."))
     .then(() => migrateAuditLogsOutOfState())
+    .then(() => migrateMediaOutOfState())
     .catch((err) => console.warn("Initial pre-warm / migration warning:", err?.message || err));
 
   // Automated Daily Trial Expiry Warning (#4) & Subscription Expired (#5) Email Checker (Strictly Read-Only, Production Only)
