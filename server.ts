@@ -2462,6 +2462,13 @@ async function startServer() {
   // EMAIL NOTIFICATION SERVICE (ENV-CONFIGURED, DEDUPLICATED, NON-BLOCKING)
   // =========================================================================
   const sentEmailDedupeKeys = new Set<string>();
+  // Back-off after SMTP failures so per-minute schedulers do not hammer the provider.
+  // A provider rate-limit (e.g. Hostinger 451 "ratelimit") pauses ALL SMTP sends for a while;
+  // any other failure only pauses retries of that same email key.
+  const SMTP_RATE_LIMIT_COOLDOWN_MS = 30 * 60 * 1000;
+  const SMTP_FAILED_KEY_COOLDOWN_MS = 30 * 60 * 1000;
+  let smtpRateLimitedUntil = 0;
+  const failedEmailKeyRetryAt = new Map<string, number>();
   const emailDispatchHistory: Array<{
     id: string;
     hotelId?: string;
@@ -2646,6 +2653,16 @@ async function startServer() {
       }
 
       if (cfg.smtpHost && cfg.smtpUser && cfg.smtpPass) {
+        const nowMs = Date.now();
+        const keyRetryAt = failedEmailKeyRetryAt.get(key) || 0;
+        if (nowMs < smtpRateLimitedUntil || (!params.forceResend && nowMs < keyRetryAt)) {
+          const retryAt = Math.max(smtpRateLimitedUntil, params.forceResend ? 0 : keyRetryAt);
+          return {
+            delivered: false,
+            status: "failed",
+            reason: `SMTP sending paused after a recent failure; next attempt after ${new Date(retryAt).toISOString()}`,
+          };
+        }
         const sendViaSmtp = async (port: number, secure: boolean) => {
           const transporter = nodemailer.createTransport({
             host: cfg.smtpHost,
@@ -2690,6 +2707,7 @@ async function startServer() {
           }
 
           sentEmailDedupeKeys.add(key);
+          failedEmailKeyRetryAt.delete(key);
           const entry = {
             id: `EML-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             hotelId: params.hotelId,
@@ -2713,7 +2731,25 @@ async function startServer() {
           if (emailDispatchHistory.length > 200) emailDispatchHistory.pop();
           return { delivered: true, status: "delivered", entry };
         } catch (smtpErr: any) {
-          console.warn("[Hostinger SMTP] Email notification dispatch error:", smtpErr.message);
+          const smtpErrMsg = String(smtpErr?.message || "");
+          const isRateLimited = /ratelimit|rate limit|too many|\b451\b|\b421\b/i.test(smtpErrMsg);
+          if (isRateLimited) {
+            const wasPaused = Date.now() < smtpRateLimitedUntil;
+            smtpRateLimitedUntil = Date.now() + SMTP_RATE_LIMIT_COOLDOWN_MS;
+            if (!wasPaused) {
+              console.warn(
+                `[Hostinger SMTP] Provider rate limit hit; pausing all SMTP sends for ${SMTP_RATE_LIMIT_COOLDOWN_MS / 60000} min:`,
+                smtpErrMsg
+              );
+            }
+          } else {
+            console.warn("[Hostinger SMTP] Email notification dispatch error:", smtpErrMsg);
+          }
+          failedEmailKeyRetryAt.set(key, Date.now() + SMTP_FAILED_KEY_COOLDOWN_MS);
+          if (failedEmailKeyRetryAt.size > 2000) {
+            const cutoff = Date.now();
+            for (const [k, t] of failedEmailKeyRetryAt) if (t <= cutoff) failedEmailKeyRetryAt.delete(k);
+          }
           const entry = {
             id: `EML-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             hotelId: params.hotelId,
@@ -15050,6 +15086,14 @@ An error occurred while connecting to the Gemini engines: *"${err.message}"*.
         return sendCompressedAsset(req, res, requestedFile, "public, max-age=31536000, immutable");
       }
       try {
+        // Only the entry bundle (index-*.js/css) may fall back to the current build. A missing lazy
+        // chunk (e.g. IntegratedAdminPmsHub-OLDHASH.js from a tab opened before a deploy) must 404:
+        // serving the entry bundle in its place re-runs the whole app inside a dynamic import and
+        // leaves the page stuck on the loader. A 404 lets the client detect it and reload.
+        if (!req.params.filename.startsWith("index-")) {
+          res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+          return res.status(404).type("text/plain").send("Asset not found");
+        }
         const files = fs.existsSync(assetsPath) ? fs.readdirSync(assetsPath) : [];
         if (req.params.filename.endsWith(".js")) {
           const currentJs = files.find((f) => f.startsWith("index-") && f.endsWith(".js"));

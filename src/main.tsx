@@ -33,24 +33,52 @@ if (typeof window !== 'undefined') {
     { capture: true, passive: true }
   );
 
+  const reloadForStaleBundle = () => {
+    let lastReload = 0;
+    try {
+      lastReload = Number(sessionStorage.getItem('ds_stale_bundle_reload') || '0');
+    } catch {}
+    if (Date.now() - lastReload > 10000) {
+      try {
+        sessionStorage.setItem('ds_stale_bundle_reload', String(Date.now()));
+      } catch {}
+      window.location.reload();
+      return true;
+    }
+    return false;
+  };
+
+  const isStaleChunkMessage = (msg: string) =>
+    msg.includes('Failed to fetch dynamically imported module') ||
+    msg.includes('error loading dynamically imported module') ||
+    msg.includes('Importing a module script failed') ||
+    msg.includes('Unable to preload CSS');
+
   window.addEventListener('error', (event) => {
     const msg = String(event?.message || '');
-    if (
-      msg.includes('is not defined') ||
-      msg.includes('before initialization') ||
-      msg.includes('Failed to fetch dynamically imported module')
-    ) {
-      const lastReload = Number(sessionStorage.getItem('ds_stale_bundle_reload') || '0');
-      if (Date.now() - lastReload > 10000) {
-        sessionStorage.setItem('ds_stale_bundle_reload', String(Date.now()));
-        window.location.reload();
-      }
+    if (msg.includes('is not defined') || msg.includes('before initialization') || isStaleChunkMessage(msg)) {
+      reloadForStaleBundle();
+    }
+  });
+
+  // A lazy chunk from an older deploy no longer exists on the server: reload to pick up the new build
+  window.addEventListener('vite:preloadError', (event) => {
+    if (reloadForStaleBundle()) event.preventDefault();
+  });
+
+  window.addEventListener('unhandledrejection', (event) => {
+    const reason: any = event?.reason;
+    const msg = String(reason?.message || reason || '');
+    if (isStaleChunkMessage(msg)) {
+      reloadForStaleBundle();
     }
   });
 }
 
 const rootEl = document.getElementById('root');
 if (rootEl) {
+  // Tells the boot watchdog in index.html that the main bundle loaded and React is mounting
+  (window as any).__DS_BOOTED__ = true;
   createRoot(rootEl).render(
     React.createElement(
       StrictMode,
