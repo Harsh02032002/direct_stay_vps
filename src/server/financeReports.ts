@@ -647,10 +647,15 @@ function shiftYmd(ymd: string, days: number): string {
 
 export async function buildAuthoritativeDailyCollectionReport(
   db: Db,
-  params: { hotelId: string; selectedDate?: string; searchTerm?: string }
+  params: { hotelId: string; selectedDate?: string; fromDate?: string; toDate?: string; searchTerm?: string }
 ) {
   const { hotelId } = params;
-  const selectedDate = params.selectedDate ? normYmd(params.selectedDate) || getTodayIst() : getTodayIst();
+  const fallbackDate = params.selectedDate ? normYmd(params.selectedDate) || getTodayIst() : getTodayIst();
+  const rawFrom = params.fromDate ? normYmd(params.fromDate) || fallbackDate : fallbackDate;
+  const rawTo = params.toDate ? normYmd(params.toDate) || rawFrom : fallbackDate;
+  const fromDate = rawFrom <= rawTo ? rawFrom : rawTo;
+  const toDate = rawFrom <= rawTo ? rawTo : rawFrom;
+  const selectedDate = toDate;
   const doc: any = await db.collection('pms_app_state').findOne({ _id: 'FULL_PMS_BACKUP' as any });
   const stateData: AnyRec = doc?.data || {};
   const hotel = resolveHotelRecord(stateData, hotelId);
@@ -659,6 +664,8 @@ export async function buildAuthoritativeDailyCollectionReport(
   const dailyClosings = mergeDailyClosings(stateData.dailyClosings || [], colClosings as AnyRec[], hotelId);
   const sheet = computeDailyCollectionSheet({
     selectedDate,
+    fromDate,
+    toDate,
     searchTerm: params.searchTerm || '',
     rooms: slice.rooms as any,
     bookings: slice.bookings as any,
@@ -674,7 +681,7 @@ export async function buildAuthoritativeDailyCollectionReport(
     hotelSettings: hotel as any,
   });
   const opening = computeAuthoritativeOpeningCash({
-    selectedDate,
+    selectedDate: fromDate,
     dailyClosings: dailyClosings as any,
     bookings: slice.bookings as any,
     checkins: slice.checkins as any,
@@ -692,6 +699,8 @@ export async function buildAuthoritativeDailyCollectionReport(
     hotelId,
     stateRevision: Number(stateData._stateRevision || 0),
     selectedDate,
+    fromDate,
+    toDate,
     opening,
     openingBalance: opening.openingCash,
     expectedClosingCash,

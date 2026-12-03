@@ -10729,6 +10729,8 @@ async function startServer() {
       const report = await buildAuthoritativeDailyCollectionReport(db, {
         hotelId: auth.effectiveHotelId,
         selectedDate: req.query.date ? String(req.query.date) : undefined,
+        fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
+        toDate: req.query.toDate ? String(req.query.toDate) : undefined,
         searchTerm: req.query.search ? String(req.query.search) : "",
       });
       return res.status(200).json({ success: true, ...report });
