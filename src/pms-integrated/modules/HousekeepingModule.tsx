@@ -819,7 +819,7 @@ export const HousekeepingModule: React.FC<HousekeepingModuleProps> = ({
       {normalizedSub === 'dashboard' && (
         <div className="space-y-4">
           {/* 5 Summary KPI Cards (Screenshot Reference Design + All 5 Required Statuses) */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-3.5">
+          <div className="ds-mobile-kpi-row grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-3.5">
             {/* 1. Total Rooms */}
             <div
               onClick={() => setStatusFilter('ALL')}

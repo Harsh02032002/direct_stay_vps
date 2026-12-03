@@ -423,7 +423,7 @@ export const StandalonePosLayout: React.FC<StandalonePosLayoutProps> = ({
       {/* MOBILE DRAWER                                                        */}
       {/* ==================================================================== */}
       {mobileMenuOpen && (
-        <div className="md:hidden fixed inset-0 z-50 flex no-print">
+        <div className="md:hidden fixed inset-0 z-[60] flex no-print">
           <div
             className="fixed inset-0 bg-black/60 backdrop-blur-xs"
             onClick={() => setMobileMenuOpen(false)}
@@ -542,8 +542,8 @@ export const StandalonePosLayout: React.FC<StandalonePosLayoutProps> = ({
               )}
             </div>
 
-            {/* POS Search Input */}
-            <div className="relative flex-1 max-w-md min-w-[140px]">
+            {/* POS Search Input (Desktop/Tablet header — mobile uses inline terminal search bar) */}
+            <div className="hidden md:block relative flex-1 max-w-md min-w-[140px]">
               <Search className="w-3.5 h-3.5 text-[#9E886B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
@@ -607,14 +607,16 @@ export const StandalonePosLayout: React.FC<StandalonePosLayoutProps> = ({
           </div>
 
           {/* Right: + New Order • Date • Notifications • Fullscreen • User Profile */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={() => navigatePosTab('take_order', true)}
-              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#1E1610] to-[#2C2017] hover:from-black hover:to-[#1E1610] text-[#F5D88A] border border-[#C49A3A]/50 font-bold text-xs shadow-2xs inline-flex items-center gap-1.5 cursor-pointer"
+              className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#1E1610] to-[#2C2017] hover:from-black hover:to-[#1E1610] text-[#F5D88A] border border-[#C49A3A]/50 font-bold text-xs shadow-2xs inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5 text-[#DFB962] stroke-[2.5]" />
-              <span>New Order</span>
+              <span>
+                <span className="hidden sm:inline">New </span>Order
+              </span>
             </button>
 
             {/* Date Selector */}
@@ -644,12 +646,12 @@ export const StandalonePosLayout: React.FC<StandalonePosLayoutProps> = ({
             {/* Notifications Bell */}
             {notificationBellNode}
 
-            {/* Fullscreen Button */}
+            {/* Fullscreen Button (Desktop/Tablet) */}
             <button
               type="button"
               onClick={handleToggleFullscreen}
               title={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
-              className="p-2 rounded-xl bg-[#FAF7F0] hover:bg-[#F3ECE0] border border-[#E2D6BE] text-[#17120F] transition cursor-pointer"
+              className="hidden md:inline-flex p-2 rounded-xl bg-[#FAF7F0] hover:bg-[#F3ECE0] border border-[#E2D6BE] text-[#17120F] transition cursor-pointer"
             >
               {isFullscreen ? (
                 <Minimize2 className="w-4 h-4 text-[#8C7355]" />
@@ -739,10 +741,65 @@ export const StandalonePosLayout: React.FC<StandalonePosLayoutProps> = ({
         </header>
 
         {/* POS Content Area */}
-        <main className="flex-1 p-3 sm:p-5 lg:p-6 overflow-y-auto overflow-x-hidden min-w-0">
+        <main className="flex-1 p-3 pb-24 md:pb-6 sm:p-5 lg:p-6 overflow-y-auto overflow-x-hidden min-w-0">
           <div className="max-w-[1600px] mx-auto min-w-0">{children}</div>
         </main>
       </div>
+
+      {/* Mobile Swipeable Bottom Navigation Bar for Standalone POS */}
+      <nav
+        data-testid="directstay-pos-mobile-bottom-nav"
+        aria-label="POS Mobile Bottom Navigation"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-[#17120F]/98 backdrop-blur-md border-t border-[#2E231B] shadow-[0_-4px_20px_rgba(0,0,0,0.28)] no-print"
+        style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
+      >
+        <div
+          className="flex items-stretch overflow-x-auto ds-hide-scrollbar px-2 py-1.5 gap-1 snap-x"
+          style={{ WebkitOverflowScrolling: 'touch' }}
+        >
+          <button
+            type="button"
+            onClick={onBackToPms}
+            className="min-w-[70px] flex flex-col items-center justify-center gap-1 px-2 py-1.5 rounded-xl text-[#DFB962] bg-[#241B14] border border-[#C49A3A]/35 font-bold shrink-0 snap-start cursor-pointer"
+          >
+            <ArrowLeft className="w-[18px] h-[18px]" />
+            <span className="text-[10px] leading-none">PMS</span>
+          </button>
+          {visibleSidebarTree
+            .flatMap((node) =>
+              node.children?.length
+                ? node.children.map((ch) => ({
+                    id: ch.id,
+                    label: ch.label.replace('Current Orders', 'Current').replace('Order History', 'History'),
+                    subTab: ch.subTab || ch.id,
+                  }))
+                : [{ id: node.id, label: node.label, subTab: node.subTab || node.id }]
+            )
+            .map((item) => {
+              const isAct = activeSubTab === item.subTab || (item.id === 'pos' && activeSubTab === 'terminal');
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => navigatePosTab(item.subTab, item.id === 'take_order')}
+                  className={`relative min-w-[74px] flex flex-col items-center justify-center gap-1 px-2 py-1.5 rounded-xl transition-all shrink-0 snap-start cursor-pointer ${
+                    isAct
+                      ? 'bg-[#281E16] text-[#F5D88A] font-bold border border-[#C49A3A]/45'
+                      : 'text-[#B5A48B] border border-transparent font-medium'
+                  }`}
+                >
+                  {isAct && (
+                    <span className="absolute top-0 left-1/2 -translate-x-1/2 w-7 h-0.5 rounded-full bg-[#DFB962]" />
+                  )}
+                  <span className={isAct ? '[&>svg]:text-[#DFB962]' : '[&>svg]:text-[#A89376]'}>
+                    {renderPosNavIcon(item.id, false)}
+                  </span>
+                  <span className="text-[10px] leading-none truncate max-w-[68px]">{item.label}</span>
+                </button>
+              );
+            })}
+        </div>
+      </nav>
     </div>
   );
 };

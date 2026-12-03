@@ -4937,7 +4937,7 @@ export default function FrontDeskView({
             </div>
 
             {/* Metric KPI Cards */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="ds-mobile-kpi-row grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div
                 onClick={() => setSelfServiceFilterTab('self_service')}
                 className={`bg-white border rounded-2xl p-4 shadow-xs cursor-pointer transition-all ${

@@ -1009,7 +1009,7 @@ export const ReportsModule: React.FC<ReportsModuleProps> = ({
       {currentTab === 'daily_sales' && (
         <div className="space-y-4">
           {/* Top Summary KPI Cards */}
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+          <div className="ds-mobile-kpi-row grid grid-cols-2 md:grid-cols-5 gap-3">
             <div className="bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-2xs">
               <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Total Transactions</span>
               <span className="text-xl sm:text-2xl font-extrabold text-slate-900 mt-1 block">{salesTotals.totalTransactions}</span>

@@ -5627,7 +5627,7 @@ export default function App() {
       />
 
       {/* Workspace Panel */}
-      <div className="flex-1 flex flex-col overflow-y-auto h-screen relative min-w-0">
+      <div className="flex-1 flex flex-col md:overflow-y-auto md:h-screen relative min-w-0">
         {/* Upper Header bar - visible on desktop & tablet */}
         <header className="hidden md:flex justify-between items-center h-16 px-6 lg:px-8 bg-white border-b border-luxury-brown-100 shrink-0 no-print">
           <div className="flex items-center gap-3 min-w-0">
@@ -5691,8 +5691,8 @@ export default function App() {
         <main
           className={
             publicHotelBookingId !== null
-              ? 'flex-1 overflow-y-auto overflow-x-hidden pb-24 md:pb-0'
-              : 'flex-1 p-3 sm:p-4 pb-28 md:p-8 overflow-y-auto overflow-x-hidden'
+              ? 'flex-1 md:overflow-y-auto overflow-x-hidden pb-24 md:pb-0'
+              : 'flex-1 p-3 sm:p-4 pb-28 md:p-8 md:overflow-y-auto overflow-x-hidden'
           }
         >
           {publicHotelBookingId !== null ? (

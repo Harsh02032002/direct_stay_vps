@@ -540,6 +540,72 @@ main .bg-white label {
   background: #64748B;
 }
 
+/* Hide scrollbar cleanly on swipeable horizontal strips & nav rails */
+.ds-hide-scrollbar::-webkit-scrollbar {
+  display: none !important;
+  height: 0 !important;
+  width: 0 !important;
+}
+.ds-hide-scrollbar {
+  scrollbar-width: none !important;
+  -ms-overflow-style: none !important;
+}
+
+/* Mobile 1-Row Horizontally Swipeable KPI & Stats Cards (< 768px ONLY — Zero Impact on Desktop) */
+@media (max-width: 767px) {
+  .ds-mobile-kpi-row {
+    display: flex !important;
+    flex-wrap: nowrap !important;
+    overflow-x: auto !important;
+    scroll-snap-type: x mandatory;
+    -webkit-overflow-scrolling: touch;
+    gap: 0.625rem !important;
+    padding-bottom: 4px;
+    scrollbar-width: none !important;
+    -ms-overflow-style: none !important;
+  }
+  .ds-mobile-kpi-row::-webkit-scrollbar {
+    display: none !important;
+    height: 0 !important;
+  }
+  .ds-mobile-kpi-row > * {
+    flex: 0 0 176px !important;
+    min-width: 176px !important;
+    max-width: 224px !important;
+    scroll-snap-align: start;
+  }
+
+  .ds-mobile-card-row {
+    display: flex !important;
+    flex-wrap: nowrap !important;
+    overflow-x: auto !important;
+    scroll-snap-type: x mandatory;
+    -webkit-overflow-scrolling: touch;
+    gap: 0.75rem !important;
+    padding-bottom: 4px;
+    scrollbar-width: none !important;
+    -ms-overflow-style: none !important;
+  }
+  .ds-mobile-card-row::-webkit-scrollbar {
+    display: none !important;
+    height: 0 !important;
+  }
+  .ds-mobile-card-row > * {
+    flex: 0 0 268px !important;
+    min-width: 268px !important;
+    max-width: 308px !important;
+    scroll-snap-align: start;
+  }
+
+  /* Native mobile app tap feel & modal viewport safeguard (exclude full-height drawers & backdrops) */
+  * {
+    -webkit-tap-highlight-color: transparent;
+  }
+  .fixed.inset-0 > div:not(.fixed):not(.h-full) {
+    max-height: 94dvh;
+  }
+}
+
 /* Mobile Responsive Layout Safeguards (<= 640px) — Zero Impact on Desktop */
 @media (max-width: 640px) {
   html,

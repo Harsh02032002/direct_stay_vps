@@ -185,7 +185,7 @@ export default function WhatsAppSupportWidget({
       onClick={onClickTrack}
       aria-label={`Chat on WhatsApp ${displayPhone}`}
       title={`DirectStay WhatsApp Support (${displayPhone})`}
-      className={`fixed bottom-5 right-5 z-[60] no-print group flex items-center gap-2.5 pl-3.5 pr-4 py-3 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white shadow-xl shadow-emerald-950/25 border border-emerald-400/50 transition-all hover:scale-105 ${className}`}
+      className={`fixed bottom-[76px] right-3.5 md:bottom-5 md:right-5 z-[35] no-print group flex items-center gap-2.5 p-3 sm:pl-3.5 sm:pr-4 sm:py-3 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white shadow-xl shadow-emerald-950/25 border border-emerald-400/50 transition-all hover:scale-105 ${className}`}
     >
       <span className="relative flex items-center justify-center">
         <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-300 opacity-50" />
