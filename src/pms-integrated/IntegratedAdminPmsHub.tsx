@@ -5843,6 +5843,16 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
     );
   }
 
+  // The drawer and checkout popup keep the booking they were opened with; show its LATEST version instead, so a
+  // food bill / payment posted while they are open (e.g. via POS room service) appears without logging out.
+  // (RecordPaymentDrawer is left on its snapshot: it resets the typed amount whenever its booking object changes.)
+  const liveDrawerBooking = selectedBookingForDrawer
+    ? bookings.find((b) => b.id === selectedBookingForDrawer.id) || selectedBookingForDrawer
+    : null;
+  const liveCheckoutClearanceBooking = checkoutClearanceBooking
+    ? bookings.find((b) => b.id === checkoutClearanceBooking.id) || checkoutClearanceBooking
+    : null;
+
   return (
     <div
       className="space-y-6"
@@ -7627,7 +7637,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       />
 
       <BookingDetailsDrawer
-        booking={selectedBookingForDrawer}
+        booking={liveDrawerBooking}
         onClose={() => setSelectedBookingForDrawer(null)}
         onOpenCheckInModal={(b) => handleRedirectToFullCheckInPage(b)}
         onCheckoutBooking={(b) => setCheckoutClearanceBooking(b)}
@@ -7703,7 +7713,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
 
       {checkoutClearanceBooking && (
       <CheckoutClearanceModal
-        booking={checkoutClearanceBooking}
+        booking={liveCheckoutClearanceBooking}
         hotelId={(hotelSettings as any)?.id}
         paymentModes={(hotelSettings as any)?.paymentModes}
         existingInvoice={findPrimaryInvoiceForBooking(checkoutClearanceBooking) || null}
