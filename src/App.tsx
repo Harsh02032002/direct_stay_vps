@@ -27,38 +27,42 @@ import NotificationBellAndDrawer, {
 } from './components/NotificationBellAndDrawer';
 import WhatsAppSupportWidget, { DEFAULT_WHATSAPP_NUMBER, buildDirectStayWhatsappUrl } from './components/WhatsAppSupportWidget';
 
-import LoginView, { type LoginPortalMode } from './components/LoginView';
-import FrontWebsite from './components/FrontWebsite';
-import FrontWebsitePrototype from './components/FrontWebsitePrototype';
-import HotelPublicBookingPage from './components/HotelPublicBookingPage';
-import DigitalMenuView from './components/DigitalMenuView';
-
-import DashboardView from './components/DashboardView';
-import TodayBookingsView from './components/TodayBookingsView';
-import RoomManagementView from './components/RoomManagementView';
-import CalendarBookingView from './components/CalendarBookingView';
-import ReservationView from './components/ReservationView';
-import CheckInFormView from './components/CheckInFormView';
-import InvoiceView from './components/InvoiceView';
-import ReportsView from './components/ReportsView';
-import DailyReportView from './components/DailyReportView';
-import PolicyManager from './components/PolicyManager';
-import ExpenseView from './components/ExpenseView';
-import CashHandoverView from './components/CashHandoverView';
-import StaffManagementView from './components/StaffManagementView';
-import GuestUserListView from './components/GuestUserListView';
-import AuditLogsView from './components/AuditLogsView';
-import OtaManagerView from './components/OtaManagerView';
-import SuperAdminHub from './components/SuperAdminHub';
-import HotelOwnerView, { type HotelOwnerSubTab } from './components/HotelOwnerView';
-import ProfileSettingsView from './components/ProfileSettingsView';
-import InventoryView from './components/InventoryView';
-import PosView from './components/PosView';
-import FinanceView from './components/FinanceView';
-import FrontDeskView from './components/FrontDeskView';
-import { HousekeepingView } from './components/HousekeepingView';
-import IntegratedAdminPmsHub from './pms-integrated/IntegratedAdminPmsHub';
-import { StandalonePosLayout } from './pms-integrated/components/StandalonePosLayout';
+import type { LoginPortalMode } from './components/LoginView';
+import type { HotelOwnerSubTab } from './components/HotelOwnerView';
+import {
+  LoginView,
+  FrontWebsite,
+  FrontWebsitePrototype,
+  HotelPublicBookingPage,
+  DigitalMenuView,
+  DashboardView,
+  TodayBookingsView,
+  RoomManagementView,
+  CalendarBookingView,
+  ReservationView,
+  CheckInFormView,
+  InvoiceView,
+  ReportsView,
+  DailyReportView,
+  PolicyManager,
+  ExpenseView,
+  CashHandoverView,
+  StaffManagementView,
+  GuestUserListView,
+  AuditLogsView,
+  OtaManagerView,
+  SuperAdminHub,
+  HotelOwnerView,
+  ProfileSettingsView,
+  InventoryView,
+  PosView,
+  FinanceView,
+  FrontDeskView,
+  HousekeepingView,
+  IntegratedAdminPmsHub,
+  StandalonePosLayout,
+  preloadPanels,
+} from './lazyViews';
 import {
   mapPosPathToSubTab,
   mapPosSubTabToPath,
@@ -1647,6 +1651,19 @@ export default function App() {
       window.history.pushState({}, '', targetPath);
     }
   }, [isAuthenticated, unauthView, currentRole, activeTab, superAdminSubTab, ownerSubTab, frontDeskSubTab, financeSubTab, roomSubTab, staffSubTab, posSubTab, profileSection, isStandalonePosMode, isNotFoundRoute, isPublicWebsiteForced, publicHotelBookingId, portalLoginMode]);
+
+  // Public visitors only download the website. As soon as someone is logged in,
+  // on a login page, or in POS mode, fetch the admin panel (and the SuperAdmin hub
+  // for SuperAdmins / the /superadmin login) in the background so page switches stay instant.
+  useEffect(() => {
+    const onLoginScreen = portalLoginMode !== null || unauthView === 'login';
+    const wantsAdmin = isAuthenticated || onLoginScreen || isStandalonePosMode;
+    const wantsSuperAdmin =
+      (isAuthenticated && currentRole === 'SuperAdmin') || portalLoginMode === 'superadmin';
+    if (wantsAdmin || wantsSuperAdmin) {
+      preloadPanels({ admin: wantsAdmin, superAdmin: wantsSuperAdmin });
+    }
+  }, [isAuthenticated, currentRole, portalLoginMode, unauthView, isStandalonePosMode]);
 
   const handleUpdatePackages = (updatedPackages: SaaSPackage[]) => {
     setPackages(updatedPackages);

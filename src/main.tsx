@@ -1,4 +1,4 @@
-import React, { StrictMode } from 'react';
+import React, { StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
@@ -82,6 +82,7 @@ if (rootEl) {
   // Tells the boot watchdog in index.html that the main bundle loaded and React is mounting
   (window as any).__DS_BOOTED__ = true;
   createRoot(rootEl).render(
-    React.createElement(StrictMode, null, React.createElement(App))
+    // Screens are code-split (see lazyViews.ts); no loader UI while a chunk arrives.
+    React.createElement(StrictMode, null, React.createElement(Suspense, { fallback: null }, React.createElement(App)))
   );
 }
