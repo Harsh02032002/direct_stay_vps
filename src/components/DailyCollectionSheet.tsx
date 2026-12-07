@@ -55,6 +55,8 @@ interface DailyCollectionSheetProps {
   laundryOrders?: LaundryOrder[];
   staff?: Staff[];
   hotelSettings?: HotelSettings;
+  externalFromDate?: string;
+  externalToDate?: string;
   onEditCheckout?: (guest: GuestCheckIn) => void;
 }
 
@@ -82,40 +84,77 @@ export default function DailyCollectionSheet({
   laundryOrders = [],
   staff = [],
   hotelSettings,
+  externalFromDate,
+  externalToDate,
   onEditCheckout
 }: DailyCollectionSheetProps) {
-  // Selected Report Date (YYYY-MM-DD)
+  // Selected Report Date (YYYY-MM-DD) & Optional Date Range Mode
+  const [dateMode, setDateMode] = useState<'single' | 'range'>(() =>
+    externalFromDate && externalToDate && externalFromDate !== externalToDate ? 'range' : 'single'
+  );
   const [selectedDate, setSelectedDate] = useState(() => {
-    return localTodayStr();
+    return externalToDate || externalFromDate || localTodayStr();
   });
+  const [fromDate, setFromDate] = useState(() => externalFromDate || localTodayStr());
+  const [toDate, setToDate] = useState(() => externalToDate || externalFromDate || localTodayStr());
+
+  // Sync automatically whenever the parent ReportsView top date filter bar changes (Today Only / Yesterday / This Week / This Month / Custom Date Range)
+  useEffect(() => {
+    if (!externalFromDate && !externalToDate) return;
+    const f = externalFromDate || externalToDate || localTodayStr();
+    const t = externalToDate || externalFromDate || f;
+    if (f === t) {
+      setDateMode('single');
+      setSelectedDate(f);
+      setFromDate(f);
+      setToDate(f);
+    } else {
+      setDateMode('range');
+      setFromDate(f);
+      setToDate(t);
+      setSelectedDate(t);
+    }
+  }, [externalFromDate, externalToDate]);
+
+  const activeFromDate = dateMode === 'range' ? (fromDate <= toDate ? fromDate : toDate) : selectedDate;
+  const activeToDate = dateMode === 'range' ? (fromDate <= toDate ? toDate : fromDate) : selectedDate;
 
   const [searchTerm, setSearchTerm] = useState('');
 
   const hotelScopeId = String((hotelSettings as any)?.id || (hotelSettings as any)?.hotelId || 'default');
 
   // Counter Reconciliation States (persisted per hotel + date in localStorage, carried forward from last date)
-  const storageKey = `pms_daily_counter_${hotelScopeId}_${selectedDate}`;
-  const closingCacheKey = `pms_daily_closing_cache_${hotelScopeId}_${selectedDate}`;
+  const storageKey = `pms_daily_counter_${hotelScopeId}_${activeToDate}`;
+  const closingCacheKey = `pms_daily_closing_cache_${hotelScopeId}_${activeToDate}`;
   const [openingBalance, setOpeningBalance] = useState<number>(0);
   const [manualOwnerHandover, setManualOwnerHandover] = useState<number | null>(null);
   const [customNote, setCustomNote] = useState<string>('');
   const [isEditingCounter, setIsEditingCounter] = useState(false);
   const [serverSheet, setServerSheet] = useState<any>(null);
   const [sheetStatus, setSheetStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [sheetError, setSheetError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+
+  // Stable primitive fingerprint so background polling with unchanged arrays does not re-trigger layout-shifting refetches
+  const dataFingerprint = `${invoices.length}:${checkins.length}:${bookings.length}:${expenses.length}:${dailyClosings.length}`;
 
   useEffect(() => {
     let cancelled = false;
     if (!hasAuthSessionToken()) {
       setServerSheet(null);
       setSheetStatus('error');
+      setIsRefreshing(false);
       setSheetError('Authoritative collection requires an active session.');
       return;
     }
-    setSheetStatus('loading');
-    const hotelId = (hotelSettings as any)?.id || (hotelSettings as any)?.hotelId;
-    const qs = new URLSearchParams({ date: selectedDate });
+    setIsRefreshing(true);
+    const hotelId = hotelScopeId !== 'default' ? hotelScopeId : undefined;
+    const qs = new URLSearchParams({ date: activeToDate });
+    if (dateMode === 'range') {
+      qs.set('fromDate', activeFromDate);
+      qs.set('toDate', activeToDate);
+    }
     if (hotelId) qs.set('hotelId', String(hotelId));
     if (searchTerm.trim()) qs.set('search', searchTerm.trim());
     fetchAuthoritativeBillingApi<any>(`/api/reports/daily-collection?${qs.toString()}`)
@@ -123,39 +162,56 @@ export default function DailyCollectionSheet({
         if (cancelled) return;
         setServerSheet(res);
         setSheetStatus('ready');
+        setIsRefreshing(false);
         setSheetError(null);
       })
       .catch((err: any) => {
         if (cancelled) return;
         setServerSheet(null);
         setSheetStatus('error');
+        setIsRefreshing(false);
         setSheetError(err?.message || 'Authoritative collection report failed.');
       });
     return () => {
       cancelled = true;
     };
-  }, [selectedDate, searchTerm, hotelSettings, invoices, checkins, bookings, expenses, dailyClosings, reloadTick]);
+  }, [dateMode, activeFromDate, activeToDate, searchTerm, hotelScopeId, dataFingerprint, reloadTick]);
 
   const authoritativeOpeningCash =
-    sheetStatus === 'ready' && typeof serverSheet?.openingBalance === 'number' ? serverSheet.openingBalance : 0;
+    serverSheet && sheetStatus !== 'error' && typeof serverSheet?.openingBalance === 'number'
+      ? serverSheet.openingBalance
+      : 0;
 
   useEffect(() => {
     setManualOwnerHandover(null);
     setCustomNote('');
     setOpeningBalance(authoritativeOpeningCash);
-  }, [selectedDate, authoritativeOpeningCash]);
+  }, [activeFromDate, activeToDate, authoritativeOpeningCash]);
 
-  // Format date as DD-MM-YYYY for display
+  // Format date (or date range) as DD-MM-YYYY for display, print & exports
   const formattedDisplayDate = useMemo(() => {
-    return formatDdmmyyyy(selectedDate);
-  }, [selectedDate]);
+    if (dateMode === 'range' && activeFromDate !== activeToDate) {
+      return `${formatDdmmyyyy(activeFromDate)} to ${formatDdmmyyyy(activeToDate)}`;
+    }
+    return formatDdmmyyyy(activeToDate);
+  }, [dateMode, activeFromDate, activeToDate]);
 
   // Navigate date (IST arithmetic)
   const handleShiftDate = (days: number) => {
     setSelectedDate((prev) => addDaysIst(prev, days));
   };
 
+  // Every totals field the sheet renders must exist here: this object is used while the server sheet is loading or
+  // failed (e.g. offline), and a missing field made `.toLocaleString()` throw and blank the whole page.
   const emptyTotals = {
+    roomTariff: 0,
+    totalFoodAmt: 0,
+    taxableSubtotal: 0,
+    extraPerson: 0,
+    extraBed: 0,
+    earlyCheckIn: 0,
+    kitchenUpi: 0,
+    kitchenDue: 0,
     cash: 0,
     upi: 0,
     icici: 0,
@@ -179,8 +235,8 @@ export default function DailyCollectionSheet({
     autoOwnerHandover,
     totals,
   } =
-    sheetStatus === 'ready' && serverSheet?.reportRows && serverSheet?.totals
-      ? serverSheet
+    sheetStatus !== 'error' && serverSheet?.reportRows && serverSheet?.totals
+      ? { ...serverSheet, totals: { ...emptyTotals, ...serverSheet.totals } }
       : {
           reportRows: [],
           dailyExpenses: [],
@@ -488,11 +544,14 @@ export default function DailyCollectionSheet({
 
   return (
     <div className="space-y-5">
-      {sheetStatus !== 'ready' && (
+      {sheetStatus === 'error' && (
         <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950 no-print">
-          {sheetStatus === 'loading'
-            ? 'Loading authoritative collection totals from the server.'
-            : sheetError || 'Authoritative collection totals are unavailable. Local totals are not shown.'}
+          {sheetError || 'Authoritative collection totals are unavailable. Local totals are not shown.'}
+        </div>
+      )}
+      {sheetStatus === 'loading' && !serverSheet && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs font-medium text-amber-900 no-print">
+          Loading authoritative collection totals from the server...
         </div>
       )}
       {/* -------------------- Top Action & Date Bar (Light Luxury Header — Hidden in Print) -------------------- */}
@@ -508,7 +567,7 @@ export default function DailyCollectionSheet({
                   Daily Reception Collection &amp; Settlement Sheet
                 </h1>
                 <span className="text-[10px] font-mono font-extrabold px-2.5 py-0.5 bg-[#F6E8C3] text-[#8B691E] border border-[#DFC07A] rounded-full uppercase tracking-wider">
-                  Official Audit Register
+                  {isRefreshing ? 'Syncing…' : 'Official Audit Register'}
                 </span>
               </div>
               <p className="text-xs text-slate-600 mt-1 leading-relaxed max-w-2xl">
@@ -561,44 +620,122 @@ export default function DailyCollectionSheet({
           </div>
         </div>
 
-        {/* Date Selector Row */}
+        {/* Date Selector Row (Single Day + Date Range) */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-[#E6D3A7]/70">
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => handleShiftDate(-1)}
-              className="p-2 bg-white border border-[#DFC99B] hover:bg-[#FDF8EC] rounded-xl text-[#263449] shadow-2xs transition-colors cursor-pointer"
-              title="Previous Day"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-
-            <div className="flex items-center gap-2 px-3.5 py-1.5 bg-white border border-[#DFC99B] rounded-xl shadow-2xs">
-              <Calendar className="w-4 h-4 text-[#C49A3A]" />
-              <input
-                type="date"
-                value={selectedDate}
-                onChange={(e) => setSelectedDate(e.target.value)}
-                className="bg-transparent text-xs font-mono font-bold text-[#1F2937] focus:outline-none cursor-pointer"
-              />
+            {/* Single Day / Date Range Mode Switch */}
+            <div className="inline-flex items-center p-0.5 bg-white border border-[#DFC99B] rounded-xl shadow-2xs">
+              <button
+                type="button"
+                onClick={() => setDateMode('single')}
+                className={`px-3 py-1.5 text-[11px] font-mono font-bold rounded-lg transition-colors cursor-pointer ${
+                  dateMode === 'single'
+                    ? 'bg-[#17120F] text-[#F5D88A]'
+                    : 'text-[#5A6B82] hover:text-[#17120F]'
+                }`}
+              >
+                Single Day
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDateMode('range');
+                  setFromDate((prev) => prev || selectedDate);
+                  setToDate((prev) => prev || selectedDate);
+                }}
+                className={`px-3 py-1.5 text-[11px] font-mono font-bold rounded-lg transition-colors cursor-pointer ${
+                  dateMode === 'range'
+                    ? 'bg-[#17120F] text-[#F5D88A]'
+                    : 'text-[#5A6B82] hover:text-[#17120F]'
+                }`}
+              >
+                Date Range
+              </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => handleShiftDate(1)}
-              className="p-2 bg-white border border-[#DFC99B] hover:bg-[#FDF8EC] rounded-xl text-[#263449] shadow-2xs transition-colors cursor-pointer"
-              title="Next Day"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
+            {dateMode === 'single' ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleShiftDate(-1)}
+                  className="p-2 bg-white border border-[#DFC99B] hover:bg-[#FDF8EC] rounded-xl text-[#263449] shadow-2xs transition-colors cursor-pointer"
+                  title="Previous Day"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
 
-            <button
-              type="button"
-              onClick={() => setSelectedDate(localTodayStr())}
-              className="px-3.5 py-2 text-xs font-mono font-bold bg-[#F6E8C3] hover:bg-[#EFE0B4] text-[#8B691E] border border-[#DFC07A] rounded-xl transition-colors cursor-pointer shadow-2xs"
-            >
-              Today
-            </button>
+                <div className="flex items-center gap-2 px-3.5 py-1.5 bg-white border border-[#DFC99B] rounded-xl shadow-2xs">
+                  <Calendar className="w-4 h-4 text-[#C49A3A]" />
+                  <input
+                    type="date"
+                    value={selectedDate}
+                    onChange={(e) => setSelectedDate(e.target.value)}
+                    className="bg-transparent text-xs font-mono font-bold text-[#1F2937] focus:outline-none cursor-pointer"
+                  />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleShiftDate(1)}
+                  className="p-2 bg-white border border-[#DFC99B] hover:bg-[#FDF8EC] rounded-xl text-[#263449] shadow-2xs transition-colors cursor-pointer"
+                  title="Next Day"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedDate(localTodayStr())}
+                  className="px-3.5 py-2 text-xs font-mono font-bold bg-[#F6E8C3] hover:bg-[#EFE0B4] text-[#8B691E] border border-[#DFC07A] rounded-xl transition-colors cursor-pointer shadow-2xs"
+                >
+                  Today
+                </button>
+              </>
+            ) : (
+              <>
+                <div className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-[#DFC99B] rounded-xl shadow-2xs">
+                  <span className="text-[10px] font-mono font-bold uppercase text-[#8B691E]">From</span>
+                  <input
+                    type="date"
+                    value={fromDate}
+                    onChange={(e) => setFromDate(e.target.value)}
+                    className="bg-transparent text-xs font-mono font-bold text-[#1F2937] focus:outline-none cursor-pointer"
+                  />
+                </div>
+                <span className="text-xs font-bold text-[#8B691E]">→</span>
+                <div className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-[#DFC99B] rounded-xl shadow-2xs">
+                  <span className="text-[10px] font-mono font-bold uppercase text-[#8B691E]">To</span>
+                  <input
+                    type="date"
+                    value={toDate}
+                    onChange={(e) => setToDate(e.target.value)}
+                    className="bg-transparent text-xs font-mono font-bold text-[#1F2937] focus:outline-none cursor-pointer"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const t = localTodayStr();
+                    setFromDate(addDaysIst(t, -6));
+                    setToDate(t);
+                  }}
+                  className="px-3 py-2 text-[11px] font-mono font-bold bg-[#F6E8C3] hover:bg-[#EFE0B4] text-[#8B691E] border border-[#DFC07A] rounded-xl transition-colors cursor-pointer shadow-2xs"
+                >
+                  Last 7 Days
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const t = localTodayStr();
+                    setFromDate(`${t.slice(0, 7)}-01`);
+                    setToDate(t);
+                  }}
+                  className="px-3 py-2 text-[11px] font-mono font-bold bg-white hover:bg-[#FDF8EC] text-[#263449] border border-[#DFC99B] rounded-xl transition-colors cursor-pointer shadow-2xs"
+                >
+                  This Month
+                </button>
+              </>
+            )}
           </div>
 
           {/* Quick Search */}

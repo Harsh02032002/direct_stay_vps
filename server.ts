@@ -57,7 +57,41 @@ import {
   releaseIdempotencyKey,
   StateConflictError,
   IdempotencyConflictError,
+  registerPendingStateFlushWaiter,
+  registerAuditLogSink,
+  registerStateValueTransform,
 } from "./src/server/persistence";
+import {
+  appendAuditLogDocs,
+  ensureAuditLogIndexes,
+  queryAuditLogs,
+  findRecentAuditLogsForDedupe,
+} from "./src/server/auditLogStore";
+import { startStateChangeWatcher } from "./src/server/liveStateEvents";
+import { saveStateSnapshot } from "./src/server/stateBackup";
+import {
+  offloadDataUris,
+  offloadAndPersist,
+  offloadForResponse,
+  offloadIfAllDurable,
+  rehydrateNonDurable,
+  hasNonDurableBlobs,
+  loadBlob,
+  mediaBlobCount,
+  isDurable,
+  MEDIA_COLLECTION,
+} from "./src/server/mediaStore";
+import {
+  ensureCustomGuestIndexes,
+  listCustomGuests,
+  upsertCustomGuests,
+  updateCustomGuest,
+  deleteCustomGuest,
+  extractCustomGuestsFromHotels,
+  moveCustomGuestsOutOfHotels,
+  customGuestDocId,
+  CUSTOM_GUESTS_COLLECTION,
+} from "./src/server/customGuestStore";
 import {
   executeAuthoritativeCheckIn,
   executeAuthoritativeCheckoutFinalize,
@@ -131,6 +165,43 @@ function scheduleAtlasStateFlush(rawCol: any) {
       const snap = memStateDoc;
       if (!snap) break;
       try {
+        // Audit logs belong in the audit_logs collection: append any that reached RAM state, then persist the
+        // state document without them. If the append fails they stay in state (never lost) and retry next flush.
+        let dataToWrite: Record<string, any> = snap.data;
+        const pendingAuditLogs: any[] = Array.isArray(snap.data?.auditLogs) ? snap.data.auditLogs : [];
+        if (pendingAuditLogs.length > 0 && rawMongoDb) {
+          try {
+            await appendAuditLogDocs(rawMongoDb, pendingAuditLogs);
+            dataToWrite = { ...snap.data, auditLogs: [] };
+            const persistedIds = new Set(pendingAuditLogs.map((l: any) => String(l?.id || "")));
+            if (memStateDoc && Array.isArray(memStateDoc.data?.auditLogs)) {
+              const remaining = memStateDoc.data.auditLogs.filter((l: any) => !persistedIds.has(String(l?.id || "")));
+              memStateDoc = { ...memStateDoc, data: { ...memStateDoc.data, auditLogs: remaining } };
+              if (remaining.length > 0) atlasFlushPending = true;
+            }
+          } catch (auditErr: any) {
+            console.warn("⚠️ Audit log append during flush failed (kept in state):", auditErr?.message || auditErr);
+          }
+        }
+        // Guest profiles go to the custom_guests collection (stored first; kept on the hotel if that fails)
+        let storedGuestIds: Map<string, Set<string>> | null = null;
+        if (rawMongoDb && Array.isArray(dataToWrite.hotels)) {
+          const { guestsByHotel } = extractCustomGuestsFromHotels(dataToWrite.hotels);
+          const guestResult = await moveCustomGuestsOutOfHotels(rawMongoDb, dataToWrite.hotels);
+          if (guestResult.hotels !== dataToWrite.hotels) {
+            dataToWrite = { ...dataToWrite, hotels: guestResult.hotels };
+            storedGuestIds = new Map(
+              Array.from(guestsByHotel.entries()).map(([hid, list]) => [hid, new Set(list.map((g: any) => String(g?.id || "")))])
+            );
+          }
+        }
+        // Inline base64 images go to the durable media_blobs collection; the document stores /api/media URLs.
+        let mediaMoved = 0;
+        if (rawMongoDb) {
+          const media = await offloadAndPersist(rawMongoDb, dataToWrite);
+          dataToWrite = media.value;
+          mediaMoved = media.moved;
+        }
         const snapRev = getStateRevision(snap.data);
         const upd = await rawCol.updateOne(
           {
@@ -142,7 +213,7 @@ function scheduleAtlasStateFlush(rawCol: any) {
           },
           {
             $set: {
-              data: snap.data,
+              data: dataToWrite,
               updatedAt: snap.updatedAt,
             },
           }
@@ -157,12 +228,18 @@ function scheduleAtlasStateFlush(rawCol: any) {
               { _id: "FULL_PMS_BACKUP" as any },
               {
                 _id: "FULL_PMS_BACKUP" as any,
-                data: snap.data,
+                data: dataToWrite,
                 updatedAt: snap.updatedAt,
               },
               { upsert: true }
             );
           }
+        }
+        if (storedGuestIds && memStateDoc) stripStoredGuestsFromMemState(storedGuestIds);
+        if (mediaMoved > 0 && memStateDoc) {
+          // Mirror the conversion in RAM, but only if every blob it needs is already durable
+          const converted = offloadIfAllDurable(memStateDoc.data);
+          if (converted && converted !== memStateDoc.data) memStateDoc = { ...memStateDoc, data: converted };
         }
       } catch (err: any) {
         console.warn("⚠️ Background Atlas pms_app_state flush warning:", err?.message || err);
@@ -170,6 +247,175 @@ function scheduleAtlasStateFlush(rawCol: any) {
     }
     atlasFlushRunning = false;
   });
+}
+
+// Lets authoritative writes (check-in, payments…) wait for an in-flight background full-document flush and then
+// send their tiny delta, instead of failing the revision check and re-uploading whole arrays to Atlas.
+registerPendingStateFlushWaiter(async () => {
+  const deadline = Date.now() + 8000;
+  while ((atlasFlushPending || atlasFlushRunning) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return !atlasFlushPending && !atlasFlushRunning;
+});
+
+// Audit logs are kept in the append-only `audit_logs` collection, not in FULL_PMS_BACKUP (see auditLogStore.ts).
+// If writing them there fails, they are parked in RAM state and the background flush retries (never dropped).
+function requeueAuditLogsIntoState(entries: any[]) {
+  const valid = (entries || []).filter((e) => e && e.id);
+  if (!memStateDoc || valid.length === 0) return;
+  const current: any[] = Array.isArray(memStateDoc.data?.auditLogs) ? memStateDoc.data.auditLogs : [];
+  const have = new Set(current.map((l: any) => String(l?.id || "")));
+  memStateDoc = {
+    ...memStateDoc,
+    data: { ...memStateDoc.data, auditLogs: [...valid.filter((e) => !have.has(String(e.id))), ...current] },
+  };
+  if (rawMongoDb) scheduleAtlasStateFlush(rawMongoDb.collection("pms_app_state"));
+}
+
+/**
+ * Removes `customGuests` from hotels in RAM state, but only for hotels whose every guest id is in `stored`
+ * (guests added after the snapshot was taken stay until the next flush stores them).
+ */
+function stripStoredGuestsFromMemState(stored: Map<string, Set<string>>) {
+  if (!memStateDoc || !Array.isArray(memStateDoc.data?.hotels)) return;
+  let changed = false;
+  const hotels = memStateDoc.data.hotels.map((h: any) => {
+    if (!h || typeof h !== "object" || !("customGuests" in h)) return h;
+    const list: any[] = Array.isArray(h.customGuests) ? h.customGuests : [];
+    const ids = stored.get(String(h.id)) || new Set<string>();
+    if (list.some((g) => !ids.has(String(g?.id || "")))) return h;
+    changed = true;
+    const { customGuests, ...rest } = h;
+    return rest;
+  });
+  if (changed) memStateDoc = { ...memStateDoc, data: { ...memStateDoc.data, hotels } };
+}
+
+/**
+ * One-time, idempotent: moves hotels[].customGuests into the custom_guests collection. Saves a full snapshot first
+ * ("migrate-custom-guests-v1"), stores every guest, verifies they exist, then removes the field from the hotels.
+ */
+async function migrateCustomGuestsOutOfState() {
+  if (IS_LOCAL_READONLY_SANDBOX || !memStateDoc) return;
+  const db = await getMongoDatabase();
+  await ensureCustomGuestIndexes(db).catch((err: any) =>
+    console.warn("[CustomGuests] index creation warning:", err?.message || err)
+  );
+  const { guestsByHotel, hotels: stripped } = extractCustomGuestsFromHotels(memStateDoc.data?.hotels);
+  if (stripped === memStateDoc.data?.hotels) return; // nothing left to move
+  const snapshotId = await saveStateSnapshot(rawMongoDb || db, "migrate-custom-guests-v1");
+  const stored = new Map<string, Set<string>>();
+  let total = 0;
+  for (const [hotelId, guests] of guestsByHotel) {
+    const docs = await upsertCustomGuests(db, hotelId, guests);
+    const ids = docs.map((d) => String(d.id));
+    const found = await db
+      .collection(CUSTOM_GUESTS_COLLECTION)
+      .countDocuments({ _id: { $in: ids.map((id) => customGuestDocId(hotelId, id)) as any[] } });
+    if (found < new Set(ids).size) {
+      console.warn(`[CustomGuests] verification failed for ${hotelId} (${found}/${ids.length}); kept on hotel.`);
+      continue;
+    }
+    stored.set(hotelId, new Set(ids));
+    total += ids.length;
+  }
+  // Hotels that only had an empty list can drop the field too
+  for (const h of memStateDoc.data.hotels || []) {
+    if (h && "customGuests" in h && (!Array.isArray(h.customGuests) || h.customGuests.length === 0)) {
+      stored.set(String(h.id), stored.get(String(h.id)) || new Set());
+    }
+  }
+  stripStoredGuestsFromMemState(stored);
+  if (rawMongoDb) scheduleAtlasStateFlush(rawMongoDb.collection("pms_app_state"));
+  console.log(`👥 Moved ${total} custom guests from FULL_PMS_BACKUP to custom_guests (snapshot ${snapshotId}).`);
+}
+
+if (!IS_LOCAL_READONLY_SANDBOX) {
+  // Authoritative writes (check-in ID proofs, hotel/website images…) store /api/media URLs, blobs persisted first
+  registerStateValueTransform(async (value, key) => {
+    const db = await getMongoDatabase();
+    let next = value;
+    if (key === "hotels") next = (await moveCustomGuestsOutOfHotels(db, next)).hotels;
+    return (await offloadAndPersist(db, next)).value;
+  });
+}
+
+/**
+ * One-time, idempotent: moves inline base64 images (>2 KB data: URIs) from FULL_PMS_BACKUP into media_blobs.
+ * Saves a full snapshot first ("migrate-media-blobs-v1"), persists the blobs, verifies they exist, and only then
+ * replaces them with /api/media URLs in the state document.
+ */
+async function migrateMediaOutOfState() {
+  if (IS_LOCAL_READONLY_SANDBOX || !memStateDoc) return;
+  const db = await getMongoDatabase();
+  const probe = new Set<string>();
+  offloadDataUris(memStateDoc.data, probe);
+  if (probe.size === 0) return; // no inline images left in the state document
+  const snapshotId = await saveStateSnapshot(rawMongoDb || db, "migrate-media-blobs-v1");
+  const result = await offloadAndPersist(db, memStateDoc.data);
+  if (result.moved === 0) return;
+  const found = await db.collection(MEDIA_COLLECTION).countDocuments({ _id: { $in: result.hashes as any[] } });
+  if (found < result.hashes.length) {
+    console.warn(`[Media] migration verification failed (${found}/${result.hashes.length}); images kept inline.`);
+    return;
+  }
+  const converted = offloadIfAllDurable(memStateDoc.data);
+  if (converted && converted !== memStateDoc.data) {
+    memStateDoc = { ...memStateDoc, data: converted };
+    if (rawMongoDb) scheduleAtlasStateFlush(rawMongoDb.collection("pms_app_state"));
+  }
+  console.log(`🖼️ Moved ${result.hashes.length} inline images from FULL_PMS_BACKUP to media_blobs (snapshot ${snapshotId}).`);
+}
+
+if (!IS_LOCAL_READONLY_SANDBOX) {
+  registerAuditLogSink({
+    append: async (entries) => {
+      const db = await getMongoDatabase();
+      await appendAuditLogDocs(db, entries);
+    },
+    requeue: requeueAuditLogsIntoState,
+  });
+}
+
+/**
+ * One-time, idempotent: copies audit logs still stored inside FULL_PMS_BACKUP into `audit_logs`, verifies every id
+ * landed, and only then removes them from the state document. A full copy of the state document is saved to
+ * `pms_state_snapshots` (reason "migrate-audit-logs-v1") first, so this can always be undone.
+ */
+async function migrateAuditLogsOutOfState() {
+  if (IS_LOCAL_READONLY_SANDBOX) return;
+  const db = await getMongoDatabase();
+  await ensureAuditLogIndexes(db).catch((err: any) =>
+    console.warn("[AuditLogs] index creation warning:", err?.message || err)
+  );
+  const logs: any[] = Array.isArray(memStateDoc?.data?.auditLogs) ? memStateDoc!.data.auditLogs : [];
+  const withIds = logs.filter((l) => l && l.id);
+  if (withIds.length === 0) return;
+  const snapshotId = await saveStateSnapshot(rawMongoDb || db, "migrate-audit-logs-v1");
+  await appendAuditLogDocs(db, withIds);
+  const ids = withIds.map((l) => String(l.id));
+  let found = 0;
+  for (let i = 0; i < ids.length; i += 1000) {
+    found += await db.collection("audit_logs").countDocuments({ _id: { $in: ids.slice(i, i + 1000) as any[] } });
+  }
+  if (found < new Set(ids).size) {
+    console.warn(`[AuditLogs] migration verification failed (${found}/${ids.length}); logs kept in state.`);
+    return;
+  }
+  const moved = new Set(ids);
+  if (memStateDoc) {
+    const remaining = (memStateDoc.data.auditLogs || []).filter((l: any) => !l?.id || !moved.has(String(l.id)));
+    memStateDoc = { ...memStateDoc, data: { ...memStateDoc.data, auditLogs: remaining } };
+    if (rawMongoDb) scheduleAtlasStateFlush(rawMongoDb.collection("pms_app_state"));
+  }
+  console.log(`📦 Moved ${moved.size} audit logs from FULL_PMS_BACKUP to audit_logs (snapshot ${snapshotId}).`);
+}
+
+/** Audit logs not yet written to the collection (only while a write is retrying), for read-your-writes. */
+function pendingStateAuditLogs(hotelId?: string): any[] {
+  const logs: any[] = Array.isArray(memStateDoc?.data?.auditLogs) ? memStateDoc!.data.auditLogs : [];
+  return hotelId ? logs.filter((l) => l && (l.hotelId || "hotel-1") === hotelId) : logs.filter((l) => l && l.id);
 }
 
 // Multi-process safety: if ANOTHER server process (e.g. a local dev server or a second VPS worker)
@@ -1001,14 +1247,179 @@ function sanitizeOtaChannelForResponse(ch: any): any {
   };
 }
 
+const GATEWAY_SECRET_KEYS = new Set([
+  "payusalt",
+  "payukey",
+  "razorpaykeysecret",
+  "razorpaysecret",
+  "keysecret",
+  "apisecret",
+  "secretkey",
+  "webhooksecret",
+  "merchantsalt",
+  "salt",
+  "clientsecret",
+  "privatekey",
+  "stripesecretkey",
+  "cashfreesecret",
+  "phonepesaltkey",
+]);
+
+function isGatewaySecretField(key: string): boolean {
+  const lower = String(key || "").trim().toLowerCase();
+  return GATEWAY_SECRET_KEYS.has(lower);
+}
+
+function stripGatewaySecretsFromRecord(rec: any): any {
+  if (!rec || typeof rec !== "object") return rec;
+  if (Array.isArray(rec)) return rec.map(stripGatewaySecretsFromRecord);
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (isGatewaySecretField(k)) {
+      if (v && String(v).trim() && String(v) !== "[REDACTED]") {
+        const lower = k.toLowerCase();
+        if (lower === "payukey") out.hasPayuKey = true;
+        else if (lower === "payusalt") out.hasPayuSalt = true;
+        else out.hasGatewaySecret = true;
+      }
+      continue;
+    }
+    if (v && typeof v === "object") {
+      out[k] = stripGatewaySecretsFromRecord(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function preserveGatewaySecretsFromPrev(prevObj: any, nextObj: any): any {
+  if (!nextObj || typeof nextObj !== "object") return nextObj;
+  if (!prevObj || typeof prevObj !== "object") return nextObj;
+  if (Array.isArray(nextObj) && Array.isArray(prevObj)) {
+    const prevById = new Map<string, any>();
+    for (const item of prevObj) {
+      if (item && item.id) prevById.set(String(item.id), item);
+    }
+    return nextObj.map((item, idx) => {
+      const matchedPrev =
+        (item && item.id && prevById.get(String(item.id))) ||
+        (prevObj[idx] && typeof prevObj[idx] === "object" ? prevObj[idx] : null);
+      return matchedPrev ? preserveGatewaySecretsFromPrev(matchedPrev, item) : item;
+    });
+  }
+  const merged: Record<string, any> = { ...nextObj };
+  for (const [k, prevVal] of Object.entries(prevObj)) {
+    if (isGatewaySecretField(k)) {
+      const incoming = merged[k];
+      if ((!incoming || String(incoming).trim() === "" || incoming === "[REDACTED]") && prevVal) {
+        merged[k] = prevVal;
+      }
+    } else if (prevVal && typeof prevVal === "object" && merged[k] && typeof merged[k] === "object") {
+      merged[k] = preserveGatewaySecretsFromPrev(prevVal, merged[k]);
+    }
+  }
+  delete merged.hasPayuKey;
+  delete merged.hasPayuSalt;
+  delete merged.hasGatewaySecret;
+  return merged;
+}
+
+function sanitizeSystemWebsiteForResponse(site: any): any {
+  if (!site || typeof site !== "object") return site;
+  const copy = { ...site };
+  if (copy.paymentSettings && typeof copy.paymentSettings === "object") {
+    copy.paymentSettings = stripGatewaySecretsFromRecord(copy.paymentSettings);
+  }
+  if (copy.paymentGateway && typeof copy.paymentGateway === "object") {
+    copy.paymentGateway = stripGatewaySecretsFromRecord(copy.paymentGateway);
+  }
+  return copy;
+}
+
 function sanitizeHotelForResponse(hotel: any): any {
   if (!hotel || typeof hotel !== "object") return hotel;
-  const { password, ownerPassword, ...rest } = hotel;
+  const { password, ownerPassword, ...rawRest } = hotel;
+  const rest = { ...rawRest };
   if (rest.emailSettings && typeof rest.emailSettings === "object") {
     const { pass, ...safeEmail } = rest.emailSettings;
     rest.emailSettings = safeEmail;
   }
+  if (Array.isArray(rest.paymentModes)) {
+    rest.paymentModes = rest.paymentModes.map((m: any) => stripGatewaySecretsFromRecord(m));
+  }
+  if (rest.paymentGateway && typeof rest.paymentGateway === "object") {
+    rest.paymentGateway = stripGatewaySecretsFromRecord(rest.paymentGateway);
+  }
+  if (rest.gatewaySettings && typeof rest.gatewaySettings === "object") {
+    rest.gatewaySettings = stripGatewaySecretsFromRecord(rest.gatewaySettings);
+  }
+  for (const k of Object.keys(rest)) {
+    if (isGatewaySecretField(k)) {
+      delete rest[k];
+    }
+  }
   return rest;
+}
+
+/** Minimal hotel projection for /api/auth/login, blocked-account screens, and /api/public/hotel-status. */
+function sanitizeHotelForLoginResponse(hotel: any): any {
+  if (!hotel || typeof hotel !== "object") return null;
+  const out: Record<string, any> = {
+    id: hotel.id,
+    name: hotel.name,
+    status: hotel.status || "Approved",
+    subscriptionPlan: hotel.subscriptionPlan,
+    subscriptionStatus: hotel.subscriptionStatus,
+    subscriptionStartDate: hotel.subscriptionStartDate,
+    subscriptionEndDate: hotel.subscriptionEndDate,
+    trialStartDate: hotel.trialStartDate,
+    packageId: hotel.packageId,
+    roomTierLimit: hotel.roomTierLimit,
+    logoUrl: hotel.logoUrl || "",
+  };
+  if (hotel.hotelName) out.hotelName = hotel.hotelName;
+  if (hotel.city) out.city = hotel.city;
+  if (hotel.ownerName) out.ownerName = hotel.ownerName;
+  if (hotel.username) out.username = hotel.username;
+  if (hotel.renewalRequest && typeof hotel.renewalRequest === "object") {
+    out.renewalRequest = {
+      status: hotel.renewalRequest.status,
+      requestedPackageId: hotel.renewalRequest.requestedPackageId,
+      requestedPackageName: hotel.renewalRequest.requestedPackageName,
+      requestedPlan: hotel.renewalRequest.requestedPlan,
+      requestedAmount: hotel.renewalRequest.requestedAmount,
+      paymentMethod: hotel.renewalRequest.paymentMethod,
+      transactionReference: hotel.renewalRequest.transactionReference,
+      requestedAt: hotel.renewalRequest.requestedAt,
+    };
+  }
+  return out;
+}
+
+/** Public guest-facing hotel projection for /api/public/hotel-booking (excludes customGuests, bank details & secrets). */
+function sanitizeHotelForPublicBooking(hotel: any): any {
+  if (!hotel || typeof hotel !== "object") return null;
+  return {
+    id: hotel.id,
+    name: hotel.name,
+    address: hotel.address || "",
+    city: hotel.city || "",
+    phoneNumber: hotel.phoneNumber || "",
+    whatsappNumber: hotel.whatsappNumber || "",
+    emailAddress: hotel.emailAddress || "",
+    website: hotel.website || "",
+    logoUrl: hotel.logoUrl || "",
+    gstNumber: hotel.gstNumber || "",
+    isGstEnabled: hotel.isGstEnabled,
+    defaultGstRate: hotel.defaultGstRate,
+    foodGstRate: hotel.foodGstRate,
+    roomRateIncludesGst: hotel.roomRateIncludesGst,
+    checkInTime: hotel.checkInTime,
+    checkOutTime: hotel.checkOutTime,
+    currency: hotel.currency || "INR",
+    status: hotel.status || "Approved",
+  };
 }
 
 function sanitizeStaffForResponse(staffItem: any): any {
@@ -1187,96 +1598,30 @@ async function startServer() {
 
   app.use(express.json({ limit: "25mb" }));
 
-  // Content-addressed in-memory media store: offloads multi-MB inline base64 images from /api/db/state JSON
-  // (~3.1MB -> ~25KB!) while transparently restoring original data: URIs on any incoming write/sync.
-  const mediaBlobStore = new Map<string, { mime: string; buf: Buffer }>();
-  const mediaDataUriStore = new Map<string, string>();
-
-  function offloadDataUrisToMediaUrls(val: any, depth = 0): any {
-    if (depth > 12 || val === null || val === undefined) return val;
-    if (typeof val === "string") {
-      if (val.length > 2048 && val.startsWith("data:")) {
-        const commaIdx = val.indexOf(";base64,");
-        if (commaIdx > 5 && commaIdx < 120) {
-          const mime = val.slice(5, commaIdx).split(";")[0] || "application/octet-stream";
-          const hash = crypto.createHash("sha1").update(val).digest("hex");
-          if (!mediaBlobStore.has(hash)) {
-            try {
-              const b64 = val.slice(commaIdx + 8);
-              mediaBlobStore.set(hash, { mime, buf: Buffer.from(b64, "base64") });
-              mediaDataUriStore.set(hash, val);
-            } catch {
-              return val;
-            }
-          }
-          return `/api/media/${hash}`;
-        }
-      }
-      return val;
-    }
-    if (Array.isArray(val)) {
-      let changed = false;
-      const mapped = val.map((item) => {
-        const next = offloadDataUrisToMediaUrls(item, depth + 1);
-        if (next !== item) changed = true;
-        return next;
-      });
-      return changed ? mapped : val;
-    }
-    if (typeof val === "object") {
-      let changed = false;
-      const out: Record<string, any> = {};
-      for (const [k, v] of Object.entries(val)) {
-        const next = offloadDataUrisToMediaUrls(v, depth + 1);
-        if (next !== v) changed = true;
-        out[k] = next;
-      }
-      return changed ? out : val;
-    }
-    return val;
+  // Content-addressed media: large inline base64 images are served as /api/media/<sha1> and stored durably in the
+  // media_blobs collection (src/server/mediaStore.ts). Responses use URLs; incoming URLs of blobs that are not
+  // durable yet are turned back into data URIs so state never stores a dangling URL.
+  function offloadDataUrisToMediaUrls(val: any): any {
+    return offloadForResponse(rawMongoDb, val);
   }
 
-  function rehydrateMediaUrlsToDataUris(val: any, depth = 0): any {
-    if (depth > 12 || val === null || val === undefined) return val;
-    if (typeof val === "string") {
-      if (val.startsWith("/api/media/")) {
-        const hash = val.slice("/api/media/".length).split("?")[0].trim();
-        const orig = mediaDataUriStore.get(hash);
-        if (orig) return orig;
-      }
-      return val;
-    }
-    if (Array.isArray(val)) {
-      let changed = false;
-      const mapped = val.map((item) => {
-        const next = rehydrateMediaUrlsToDataUris(item, depth + 1);
-        if (next !== item) changed = true;
-        return next;
-      });
-      return changed ? mapped : val;
-    }
-    if (typeof val === "object") {
-      let changed = false;
-      const out: Record<string, any> = {};
-      for (const [k, v] of Object.entries(val)) {
-        const next = rehydrateMediaUrlsToDataUris(v, depth + 1);
-        if (next !== v) changed = true;
-        out[k] = next;
-      }
-      return changed ? out : val;
-    }
-    return val;
+  function rehydrateMediaUrlsToDataUris(val: any): any {
+    return rehydrateNonDurable(val);
   }
 
-  app.get("/api/media/:hash", (req, res) => {
+  app.get("/api/media/:hash", async (req, res) => {
     const hash = String(req.params.hash || "").trim();
-    const entry = mediaBlobStore.get(hash);
-    if (!entry) {
-      return res.status(404).end();
+    try {
+      const entry = await loadBlob(rawMongoDb, hash);
+      if (!entry) {
+        return res.status(404).end();
+      }
+      res.setHeader("Content-Type", entry.mime);
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      return res.send(entry.buf);
+    } catch {
+      return res.status(503).end();
     }
-    res.setHeader("Content-Type", entry.mime);
-    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-    return res.send(entry.buf);
   });
 
   // Lightweight live build version endpoint so open browser tabs auto-load new frontend deployments without manual refresh
@@ -1299,7 +1644,7 @@ async function startServer() {
   });
 
   app.use((req, _res, next) => {
-    if (req.body && typeof req.body === "object" && mediaDataUriStore.size > 0) {
+    if (req.body && typeof req.body === "object" && hasNonDurableBlobs()) {
       req.body = rehydrateMediaUrlsToDataUris(req.body);
     }
     next();
@@ -1358,7 +1703,7 @@ async function startServer() {
         .then((doc) => {
           if (doc?.data) {
             offloadDataUrisToMediaUrls(doc.data);
-            console.log(`⚡ In-memory PMS state & media cache warmed (${(doc.data.hotels || []).length} hotels, ${mediaBlobStore.size} media blobs ready)`);
+            console.log(`⚡ In-memory PMS state & media cache warmed (${(doc.data.hotels || []).length} hotels, ${mediaBlobCount()} media blobs ready)`);
           }
         })
         .catch(() => {});
@@ -1903,52 +2248,42 @@ async function startServer() {
     requestId?: string;
     idPrefix?: string;
   }): Promise<any> {
-    return withStateWriteLock(async () => {
-      const db = await getMongoDatabase();
-      const doc = await db
-        .collection("pms_app_state")
-        .findOne({ _id: "FULL_PMS_BACKUP" as any });
-      const currentState = doc && doc.data ? doc.data : {};
-      const existingLogs: any[] = Array.isArray(currentState.auditLogs)
-        ? currentState.auditLogs
-        : [];
-
-      const candidate = {
-        id: generateServerAuditId(params.idPrefix || "AUD"),
+    const db = await getMongoDatabase();
+    const candidate = {
+      id: generateServerAuditId(params.idPrefix || "AUD"),
+      hotelId: params.hotelId,
+      action: params.action,
+      details: params.details,
+      entityType: params.entityType,
+      entityId: params.entityId,
+      outcome: params.outcome || "success",
+      requestId: params.requestId,
+      dateTime: new Date().toISOString(),
+    };
+    let recentLogs: any[] = [];
+    try {
+      recentLogs = await findRecentAuditLogsForDedupe(db, {
         hotelId: params.hotelId,
-        action: params.action,
-        details: params.details,
-        entityType: params.entityType,
-        entityId: params.entityId,
-        outcome: params.outcome || "success",
-        requestId: params.requestId,
-        dateTime: new Date().toISOString(),
-      };
-
-      const { mergedLogs, newlyAdded } = mergeAuditLogsAppendOnly({
-        existingLogs,
-        incomingLogs: [candidate],
-        caller: params.caller,
-        isSuperAdminCaller: params.caller.role === "SuperAdmin",
+        requestIds: params.requestId ? [params.requestId] : [],
+        sinceIso: new Date(Date.now() - 10_000).toISOString(),
       });
-
-      const persistedEntry = newlyAdded[0] || existingLogs[0] || candidate;
-      if (newlyAdded.length > 0) {
-        currentState.auditLogs = mergedLogs;
-        const nowIso = new Date().toISOString();
-        await db.collection("pms_app_state").replaceOne(
-          { _id: "FULL_PMS_BACKUP" as any },
-          {
-            _id: "FULL_PMS_BACKUP" as any,
-            data: currentState,
-            updatedAt: nowIso,
-          },
-          { upsert: true }
-        );
-        syncAuditLogsAppendOnly(db, newlyAdded).catch(() => {});
-      }
-      return persistedEntry;
+    } catch {}
+    const { newlyAdded } = mergeAuditLogsAppendOnly({
+      existingLogs: [...pendingStateAuditLogs(params.hotelId), ...recentLogs],
+      incomingLogs: [candidate],
+      caller: params.caller,
+      isSuperAdminCaller: params.caller.role === "SuperAdmin",
     });
+    const persistedEntry = newlyAdded[0] || recentLogs[0] || candidate;
+    if (newlyAdded.length > 0) {
+      try {
+        await appendAuditLogDocs(db, newlyAdded);
+      } catch (err: any) {
+        console.warn("[AuditLogs] append failed; parked in state for retry:", err?.message || err);
+        requeueAuditLogsIntoState(newlyAdded);
+      }
+    }
+    return persistedEntry;
   }
 
   // Public read-only endpoint to poll hotel approval & subscription status on the Pending Approval / Expired screen
@@ -2004,7 +2339,7 @@ async function startServer() {
         subscriptionStatus,
         subscriptionEndDate: targetHotel.subscriptionEndDate || null,
         isExpired,
-        hotel: sanitizeHotelForResponse(targetHotel),
+        hotel: offloadDataUrisToMediaUrls(sanitizeHotelForLoginResponse(targetHotel)),
       });
     } catch (err: any) {
       return res.status(500).json({
@@ -2023,7 +2358,7 @@ async function startServer() {
         .findOne({ _id: "FULL_PMS_BACKUP" as any });
       const rawData = doc && doc.data ? doc.data : {};
       const slimPublic = offloadDataUrisToMediaUrls({
-        systemWebsite: rawData.systemWebsite || null,
+        systemWebsite: sanitizeSystemWebsiteForResponse(rawData.systemWebsite || null),
         customPages: Array.isArray(rawData.customPages) ? rawData.customPages : [],
         packages: Array.isArray(rawData.packages) ? rawData.packages : [],
       });
@@ -2174,7 +2509,7 @@ async function startServer() {
       return res.json({
         success: true,
         data: {
-          hotel: sanitizeHotelForResponse(targetHotel),
+          hotel: offloadDataUrisToMediaUrls(sanitizeHotelForPublicBooking(targetHotel)),
           rooms: hotelRooms,
           bookings: hotelBookings,
         },
@@ -2330,6 +2665,27 @@ async function startServer() {
           }
         }
 
+        if (responseData.systemWebsite && typeof responseData.systemWebsite === "object") {
+          responseData.systemWebsite = sanitizeSystemWebsiteForResponse(responseData.systemWebsite);
+        }
+        // Audit logs now live in the audit_logs collection; include the latest 250 for screens that read them
+        // from state (anything still parked in state is merged in so nothing disappears).
+        try {
+          const logsHotelId = isSuperCaller
+            ? requestedHotelId || undefined
+            : caller.hotelId && caller.hotelId !== "SUPERADMIN"
+            ? caller.hotelId
+            : requestedHotelId || rawData.hotels?.[0]?.id || "hotel-1";
+          const { logs: recentAuditLogs } = await queryAuditLogs(db, { hotelId: logsHotelId, limit: 250 });
+          const seenAuditIds = new Set(recentAuditLogs.map((l: any) => String(l.id)));
+          const stateOnly = (Array.isArray(responseData.auditLogs) ? responseData.auditLogs : []).filter(
+            (l: any) => l && !seenAuditIds.has(String(l.id))
+          );
+          responseData.auditLogs = sortAuditLogsNewestFirst([...stateOnly, ...recentAuditLogs]);
+        } catch (auditErr: any) {
+          console.warn("[AuditLogs] state read fallback:", auditErr?.message || auditErr);
+        }
+
         if (Array.isArray(responseData.auditLogs) && responseData.auditLogs.length > 250) {
           responseData.auditLogs = responseData.auditLogs.slice(0, 250);
         }
@@ -2477,6 +2833,13 @@ async function startServer() {
   // EMAIL NOTIFICATION SERVICE (ENV-CONFIGURED, DEDUPLICATED, NON-BLOCKING)
   // =========================================================================
   const sentEmailDedupeKeys = new Set<string>();
+  // Back-off after SMTP failures so per-minute schedulers do not hammer the provider.
+  // A provider rate-limit (e.g. Hostinger 451 "ratelimit") pauses ALL SMTP sends for a while;
+  // any other failure only pauses retries of that same email key.
+  const SMTP_RATE_LIMIT_COOLDOWN_MS = 30 * 60 * 1000;
+  const SMTP_FAILED_KEY_COOLDOWN_MS = 30 * 60 * 1000;
+  let smtpRateLimitedUntil = 0;
+  const failedEmailKeyRetryAt = new Map<string, number>();
   const emailDispatchHistory: Array<{
     id: string;
     hotelId?: string;
@@ -2661,6 +3024,16 @@ async function startServer() {
       }
 
       if (cfg.smtpHost && cfg.smtpUser && cfg.smtpPass) {
+        const nowMs = Date.now();
+        const keyRetryAt = failedEmailKeyRetryAt.get(key) || 0;
+        if (nowMs < smtpRateLimitedUntil || (!params.forceResend && nowMs < keyRetryAt)) {
+          const retryAt = Math.max(smtpRateLimitedUntil, params.forceResend ? 0 : keyRetryAt);
+          return {
+            delivered: false,
+            status: "failed",
+            reason: `SMTP sending paused after a recent failure; next attempt after ${new Date(retryAt).toISOString()}`,
+          };
+        }
         const sendViaSmtp = async (port: number, secure: boolean) => {
           const transporter = nodemailer.createTransport({
             host: cfg.smtpHost,
@@ -2705,6 +3078,7 @@ async function startServer() {
           }
 
           sentEmailDedupeKeys.add(key);
+          failedEmailKeyRetryAt.delete(key);
           const entry = {
             id: `EML-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             hotelId: params.hotelId,
@@ -2728,7 +3102,25 @@ async function startServer() {
           if (emailDispatchHistory.length > 200) emailDispatchHistory.pop();
           return { delivered: true, status: "delivered", entry };
         } catch (smtpErr: any) {
-          console.warn("[Hostinger SMTP] Email notification dispatch error:", smtpErr.message);
+          const smtpErrMsg = String(smtpErr?.message || "");
+          const isRateLimited = /ratelimit|rate limit|too many|\b451\b|\b421\b/i.test(smtpErrMsg);
+          if (isRateLimited) {
+            const wasPaused = Date.now() < smtpRateLimitedUntil;
+            smtpRateLimitedUntil = Date.now() + SMTP_RATE_LIMIT_COOLDOWN_MS;
+            if (!wasPaused) {
+              console.warn(
+                `[Hostinger SMTP] Provider rate limit hit; pausing all SMTP sends for ${SMTP_RATE_LIMIT_COOLDOWN_MS / 60000} min:`,
+                smtpErrMsg
+              );
+            }
+          } else {
+            console.warn("[Hostinger SMTP] Email notification dispatch error:", smtpErrMsg);
+          }
+          failedEmailKeyRetryAt.set(key, Date.now() + SMTP_FAILED_KEY_COOLDOWN_MS);
+          if (failedEmailKeyRetryAt.size > 2000) {
+            const cutoff = Date.now();
+            for (const [k, t] of failedEmailKeyRetryAt) if (t <= cutoff) failedEmailKeyRetryAt.delete(k);
+          }
           const entry = {
             id: `EML-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             hotelId: params.hotelId,
@@ -2991,6 +3383,12 @@ async function startServer() {
     return Number.isFinite(v) && v < 100000000 ? v : 0;
   };
 
+  // Counters only ever grow ($max/$inc), so once this process has floored a counter to N, flooring it again to
+  // <= N is a no-op round trip we can skip. Uniqueness is still enforced by the unique registry inserts below.
+  const counterFloorCache = new Map<string, number>();
+  // Highest invoice_registry sequence seen per series (refreshed from MongoDB on any number collision)
+  const invoiceRegistryMaxCache = new Map<string, number>();
+
   const allocateAtomicGrcFromDb = async (
     db: any,
     opts: {
@@ -3013,32 +3411,37 @@ async function startServer() {
     const counterId = `${opts.hotelId}:GRC:${fyLabel}`;
     const floorSeq = Math.max(0, Number(opts.minSeq || 1) - 1, Number(opts.existingMaxSeq || 0));
 
-    // Atomically floor counter at >= floorSeq without ever decreasing an active counter
-    try {
-      await db.collection("grc_counters").updateOne(
-        { _id: counterId as any },
-        {
-          $max: { seq: floorSeq },
-          $setOnInsert: {
-            hotelId: opts.hotelId,
-            prefix: cleanPrefix,
-            financialYear: fyLabel,
-            yr2,
-            createdAt: new Date().toISOString(),
-          },
-        },
-        { upsert: true }
-      );
-    } catch (upsertErr: any) {
-      if (upsertErr?.code === 11000) {
+    // Atomically floor counter at >= floorSeq without ever decreasing an active counter (skipped when this
+    // process already floored it at least that high)
+    if (floorSeq > (counterFloorCache.get(counterId) ?? -1)) {
+      try {
         await db.collection("grc_counters").updateOne(
           { _id: counterId as any },
-          { $max: { seq: floorSeq } }
+          {
+            $max: { seq: floorSeq },
+            $setOnInsert: {
+              hotelId: opts.hotelId,
+              prefix: cleanPrefix,
+              financialYear: fyLabel,
+              yr2,
+              createdAt: new Date().toISOString(),
+            },
+          },
+          { upsert: true }
         );
-      } else {
-        throw upsertErr;
+      } catch (upsertErr: any) {
+        if (upsertErr?.code === 11000) {
+          await db.collection("grc_counters").updateOne(
+            { _id: counterId as any },
+            { $max: { seq: floorSeq } }
+          );
+        } else {
+          throw upsertErr;
+        }
       }
+      counterFloorCache.set(counterId, Math.max(counterFloorCache.get(counterId) ?? 0, floorSeq));
     }
+    let grcFloorRefreshed = false;
 
     for (let attempt = 0; attempt < 50; attempt++) {
       const updated = await db.collection("grc_counters").findOneAndUpdate(
@@ -3057,6 +3460,7 @@ async function startServer() {
       );
       const seqDoc = updated && typeof updated === "object" && "value" in updated ? (updated as any).value : updated;
       const seq = Number(seqDoc?.seq || floorSeq + 1);
+      counterFloorCache.set(counterId, Math.max(counterFloorCache.get(counterId) ?? 0, seq));
       const candidate = `${cleanPrefix}/${seq}/${yr2}`;
       const upper = candidate.toUpperCase();
 
@@ -3082,6 +3486,13 @@ async function startServer() {
         if (insErr?.code === 11000) {
           // Another concurrent request or historical record claimed this exact GRC — advance atomically
           opts.existingUsedSet?.add(upper);
+          if (!grcFloorRefreshed && floorSeq > seq) {
+            // The counter is behind our floor (e.g. counter doc was reset): re-apply the floor once, as the
+            // uncached code did on every call.
+            grcFloorRefreshed = true;
+            await db.collection("grc_counters").updateOne({ _id: counterId as any }, { $max: { seq: floorSeq } });
+            counterFloorCache.set(counterId, Math.max(counterFloorCache.get(counterId) ?? 0, floorSeq));
+          }
           continue;
         }
         throw insErr;
@@ -3301,45 +3712,58 @@ async function startServer() {
       hotelId: opts.hotelId,
       date: targetDate,
     });
-    const registryMaxSeq = await getRegistryMaxSeqForSeries(db, {
+    const registryQuery = {
       hotelId: opts.hotelId,
       series: opts.series,
       prefix: seriesPrefix,
       financialYear: fy.fyLabel,
       autoResetOnFinancialYear: opts.settings.autoResetOnFinancialYear,
-    });
+    };
+    const registryCacheKey = `${opts.hotelId}|${opts.series}|${seriesPrefix}|${
+      opts.settings.autoResetOnFinancialYear ? fy.fyLabel : "ALL"
+    }`;
+    let registryMaxSeq = invoiceRegistryMaxCache.get(registryCacheKey);
+    if (registryMaxSeq === undefined) {
+      registryMaxSeq = await getRegistryMaxSeqForSeries(db, registryQuery);
+      invoiceRegistryMaxCache.set(registryCacheKey, registryMaxSeq);
+    }
 
     const floorSeq = Math.max(0, startNum - 1, scanned.maxSequence, registryMaxSeq);
     const nowIso = new Date().toISOString();
 
-    // Atomically floor counter at >= floorSeq without ever decreasing an active counter
-    try {
-      await db.collection("invoice_counters").updateOne(
-        { _id: counterId as any },
-        {
-          $max: { seq: floorSeq },
-          $setOnInsert: {
-            hotelId: opts.hotelId,
-            series: opts.series,
-            financialYear: fy.fyLabel,
-            counterScope,
-            prefix: seriesPrefix,
-            padding: opts.settings.numberPadding,
-            createdAt: nowIso,
-          },
-        },
-        { upsert: true }
-      );
-    } catch (upsertErr: any) {
-      if (upsertErr?.code === 11000) {
+    // Atomically floor counter at >= floorSeq without ever decreasing an active counter (skipped when this
+    // process already floored it at least that high)
+    if (floorSeq > (counterFloorCache.get(counterId) ?? -1)) {
+      try {
         await db.collection("invoice_counters").updateOne(
           { _id: counterId as any },
-          { $max: { seq: floorSeq } }
+          {
+            $max: { seq: floorSeq },
+            $setOnInsert: {
+              hotelId: opts.hotelId,
+              series: opts.series,
+              financialYear: fy.fyLabel,
+              counterScope,
+              prefix: seriesPrefix,
+              padding: opts.settings.numberPadding,
+              createdAt: nowIso,
+            },
+          },
+          { upsert: true }
         );
-      } else {
-        throw upsertErr;
+      } catch (upsertErr: any) {
+        if (upsertErr?.code === 11000) {
+          await db.collection("invoice_counters").updateOne(
+            { _id: counterId as any },
+            { $max: { seq: floorSeq } }
+          );
+        } else {
+          throw upsertErr;
+        }
       }
+      counterFloorCache.set(counterId, Math.max(counterFloorCache.get(counterId) ?? 0, floorSeq));
     }
+    let refreshedAfterCollision = false;
 
     for (let attempt = 0; attempt < 100; attempt++) {
       const updated = await db.collection("invoice_counters").findOneAndUpdate(
@@ -3361,6 +3785,7 @@ async function startServer() {
       const seqDoc =
         updated && typeof updated === "object" && "value" in updated ? (updated as any).value : updated;
       const seq = Number(seqDoc?.seq || floorSeq + 1);
+      counterFloorCache.set(counterId, Math.max(counterFloorCache.get(counterId) ?? 0, seq));
       const formatted = formatDynamicInvoiceNumber({
         series: opts.series,
         sequence: seq,
@@ -3391,6 +3816,10 @@ async function startServer() {
           createdAt: new Date().toISOString(),
         });
         scanned.usedNumbers.add(upper);
+        invoiceRegistryMaxCache.set(
+          registryCacheKey,
+          Math.max(invoiceRegistryMaxCache.get(registryCacheKey) ?? 0, seq)
+        );
         return {
           invoiceNumber: formatted.invoiceNumber,
           sequence: seq,
@@ -3401,6 +3830,20 @@ async function startServer() {
         if (insErr?.code === 11000) {
           // Concurrent staff request or cancelled historical number claimed this slot — advance atomically
           scanned.usedNumbers.add(upper);
+          if (!refreshedAfterCollision) {
+            // Our cached registry max may be stale (numbers registered by another path): re-read it once and
+            // floor the counter past it, exactly like the uncached code did on every call.
+            refreshedAfterCollision = true;
+            const freshMax = await getRegistryMaxSeqForSeries(db, registryQuery);
+            invoiceRegistryMaxCache.set(registryCacheKey, freshMax);
+            if (freshMax > seq) {
+              await db.collection("invoice_counters").updateOne(
+                { _id: counterId as any },
+                { $max: { seq: freshMax } }
+              );
+              counterFloorCache.set(counterId, Math.max(counterFloorCache.get(counterId) ?? 0, freshMax));
+            }
+          }
           continue;
         }
         throw insErr;
@@ -4055,7 +4498,16 @@ async function startServer() {
                   pass: ph.emailSettings.pass,
                 };
               }
-              return mergedHotel;
+              if (Array.isArray(ph.paymentModes) && Array.isArray(nextOwnHotel.paymentModes)) {
+                mergedHotel.paymentModes = preserveGatewaySecretsFromPrev(ph.paymentModes, nextOwnHotel.paymentModes);
+              }
+              if (ph.paymentGateway && nextOwnHotel.paymentGateway) {
+                mergedHotel.paymentGateway = preserveGatewaySecretsFromPrev(ph.paymentGateway, nextOwnHotel.paymentGateway);
+              }
+              if (ph.gatewaySettings && nextOwnHotel.gatewaySettings) {
+                mergedHotel.gatewaySettings = preserveGatewaySecretsFromPrev(ph.gatewaySettings, nextOwnHotel.gatewaySettings);
+              }
+              return preserveGatewaySecretsFromPrev(ph, mergedHotel);
             });
           } else if (Array.isArray(prevData.hotels)) {
             data.hotels = prevData.hotels;
@@ -4136,7 +4588,16 @@ async function startServer() {
                   pass: ph.emailSettings.pass,
                 };
               }
-              return merged;
+              if (Array.isArray(ph.paymentModes) && Array.isArray(nh.paymentModes)) {
+                merged.paymentModes = preserveGatewaySecretsFromPrev(ph.paymentModes, nh.paymentModes);
+              }
+              if (ph.paymentGateway && nh.paymentGateway) {
+                merged.paymentGateway = preserveGatewaySecretsFromPrev(ph.paymentGateway, nh.paymentGateway);
+              }
+              if (ph.gatewaySettings && nh.gatewaySettings) {
+                merged.gatewaySettings = preserveGatewaySecretsFromPrev(ph.gatewaySettings, nh.gatewaySettings);
+              }
+              return preserveGatewaySecretsFromPrev(ph, merged);
             });
           }
           if (Array.isArray(data.staff) && Array.isArray(prevData.staff)) {
@@ -4284,6 +4745,10 @@ async function startServer() {
         changedKeys.delete("explicitDeletedBookingIds");
         const explicitDeletedInvSet = new Set<string>(isPrivilegedAdmin ? rawExplicitDelInvIds : []);
         const explicitDeletedBkgSet = new Set<string>(isPrivilegedAdmin ? rawExplicitDelBkgIds : []);
+
+        if (data.systemWebsite && typeof data.systemWebsite === "object" && prevData.systemWebsite) {
+          data.systemWebsite = preserveGatewaySecretsFromPrev(prevData.systemWebsite, data.systemWebsite);
+        }
 
         const mergedStateData: Record<string, any> = {
           ...prevData,
@@ -5109,81 +5574,42 @@ async function startServer() {
 
     try {
       const db = await getMongoDatabase();
-      const doc = await db
-        .collection("pms_app_state")
-        .findOne({ _id: "FULL_PMS_BACKUP" as any });
-      const stateLogs: any[] =
-        doc && doc.data && Array.isArray(doc.data.auditLogs) ? doc.data.auditLogs : [];
-
-      let filtered = effectiveHotelId
-        ? stateLogs.filter((l) => l && (l.hotelId || "hotel-1") === effectiveHotelId)
-        : stateLogs.filter((l) => l && l.id);
-
-      const search = String(req.query.search || "")
-        .trim()
-        .toLowerCase();
-      if (search) {
-        filtered = filtered.filter((l) => {
-          const action = String(l.action || "").toLowerCase();
-          const details = String(l.details || "").toLowerCase();
-          const performedBy = String(l.performedBy || "").toLowerCase();
-          const id = String(l.id || "").toLowerCase();
-          const dt = String(l.dateTime || "").toLowerCase();
-          return (
-            action.includes(search) ||
-            details.includes(search) ||
-            performedBy.includes(search) ||
-            id.includes(search) ||
-            dt.includes(search)
-          );
-        });
-      }
-
-      const actionFilter = String(req.query.action || "")
-        .trim()
-        .toLowerCase();
-      if (actionFilter && actionFilter !== "all") {
-        filtered = filtered.filter((l) =>
-          String(l.action || "")
-            .toLowerCase()
-            .includes(actionFilter)
-        );
-      }
-
-      const performerFilter = String(req.query.performedBy || "")
-        .trim()
-        .toLowerCase();
-      if (performerFilter && performerFilter !== "all") {
-        filtered = filtered.filter(
-          (l) =>
-            String(l.performedBy || "")
-              .toLowerCase()
-              .includes(performerFilter) ||
-            String(l.actorRole || "")
-              .toLowerCase()
-              .includes(performerFilter) ||
-            String(l.actorUsername || "")
-              .toLowerCase()
-              .includes(performerFilter)
-        );
-      }
-
-      const sorted = sortAuditLogsNewestFirst(filtered);
-      const total = sorted.length;
-      const page = Math.max(1, parseInt(String(req.query.page || "1"), 10) || 1);
       const limit = Math.max(1, Math.min(500, parseInt(String(req.query.limit || "100"), 10) || 100));
-      const totalPages = Math.max(1, Math.ceil(total / limit));
-      const startIdx = (page - 1) * limit;
-      const paginated = sorted.slice(startIdx, startIdx + limit);
+      const page = Math.max(1, parseInt(String(req.query.page || "1"), 10) || 1);
+      const skipParam = req.query.skip !== undefined ? parseInt(String(req.query.skip), 10) : NaN;
+      const skip = Number.isFinite(skipParam) && skipParam >= 0 ? skipParam : (page - 1) * limit;
+      const query = {
+        hotelId: effectiveHotelId || undefined,
+        limit,
+        skip,
+        before: req.query.before ? String(req.query.before) : undefined,
+        from: req.query.from ? String(req.query.from) : undefined,
+        to: req.query.to ? String(req.query.to) : undefined,
+        search: String(req.query.search || ""),
+        action: String(req.query.action || ""),
+        performedBy: String(req.query.performedBy || ""),
+      };
+      const { logs, total } = await queryAuditLogs(db, query);
+
+      // Entries still waiting to be written to the collection (rare retry case) are shown on the first page
+      let merged = logs;
+      let pendingCount = 0;
+      if (skip === 0 && !query.before) {
+        const seen = new Set(logs.map((l: any) => String(l.id)));
+        const pending = pendingStateAuditLogs(effectiveHotelId || undefined).filter((l) => !seen.has(String(l.id)));
+        pendingCount = pending.length;
+        if (pendingCount > 0) merged = sortAuditLogsNewestFirst([...pending, ...logs]).slice(0, limit);
+      }
 
       return res.status(200).json({
         success: true,
         hotelId: effectiveHotelId || "ALL",
-        total,
+        total: total + pendingCount,
         page,
+        skip,
         limit,
-        totalPages,
-        logs: paginated,
+        totalPages: Math.max(1, Math.ceil((total + pendingCount) / limit)),
+        logs: merged,
       });
     } catch (err: any) {
       return res.status(500).json({
@@ -5236,24 +5662,22 @@ async function startServer() {
         : caller.hotelId || requestedHotelId || "hotel-1";
 
     try {
-      const result = await withStateWriteLock(async () => {
-        const db = await getMongoDatabase();
-        const doc = await db
-          .collection("pms_app_state")
-          .findOne({ _id: "FULL_PMS_BACKUP" as any });
-        const currentState = doc && doc.data ? doc.data : {};
-        const existingLogs: any[] = Array.isArray(currentState.auditLogs)
-          ? currentState.auditLogs
-          : [];
-
-        if (id && existingLogs.some((l) => l && String(l.id) === String(id).trim())) {
-          return {
-            status: 403,
-            body: {
-              success: false,
-              error: `Forbidden: Audit log "${id}" already exists. Audit logs are strictly append-only and immutable.`,
-            },
-          };
+      const db = await getMongoDatabase();
+      const result = await (async () => {
+        if (id) {
+          const cleanId = String(id).trim();
+          const exists =
+            pendingStateAuditLogs().some((l) => String(l.id) === cleanId) ||
+            Boolean(await db.collection("audit_logs").findOne({ _id: cleanId as any }, { projection: { _id: 1 } }));
+          if (exists) {
+            return {
+              status: 403,
+              body: {
+                success: false,
+                error: `Forbidden: Audit log "${id}" already exists. Audit logs are strictly append-only and immutable.`,
+              },
+            };
+          }
         }
 
         const candidate = {
@@ -5268,7 +5692,19 @@ async function startServer() {
           dateTime: new Date().toISOString(),
         };
 
-        const { mergedLogs, newlyAdded } = mergeAuditLogsAppendOnly({
+        let existingLogs: any[] = pendingStateAuditLogs(effectiveHotelId);
+        try {
+          existingLogs = [
+            ...existingLogs,
+            ...(await findRecentAuditLogsForDedupe(db, {
+              hotelId: effectiveHotelId,
+              requestIds: requestId ? [String(requestId).trim()] : [],
+              sinceIso: new Date(Date.now() - 10_000).toISOString(),
+            })),
+          ];
+        } catch {}
+
+        const { newlyAdded } = mergeAuditLogsAppendOnly({
           existingLogs,
           incomingLogs: [candidate],
           caller,
@@ -5287,18 +5723,12 @@ async function startServer() {
           candidate;
 
         if (newlyAdded.length > 0) {
-          currentState.auditLogs = mergedLogs;
-          const nowIso = new Date().toISOString();
-          await db.collection("pms_app_state").replaceOne(
-            { _id: "FULL_PMS_BACKUP" as any },
-            {
-              _id: "FULL_PMS_BACKUP" as any,
-              data: currentState,
-              updatedAt: nowIso,
-            },
-            { upsert: true }
-          );
-          syncAuditLogsAppendOnly(db, newlyAdded).catch(() => {});
+          try {
+            await appendAuditLogDocs(db, newlyAdded);
+          } catch (appendErr: any) {
+            console.warn("[AuditLogs] append failed; parked in state for retry:", appendErr?.message || appendErr);
+            requeueAuditLogsIntoState(newlyAdded);
+          }
         }
 
         return {
@@ -5309,7 +5739,7 @@ async function startServer() {
             auditLog: persistedEntry,
           },
         };
-      });
+      })();
 
       return res.status(result.status).json(result.body);
     } catch (err: any) {
@@ -5330,6 +5760,83 @@ async function startServer() {
       });
     }
     return next();
+  });
+
+  // =========================================================================
+  // CUSTOM GUEST PROFILES API (/api/custom-guests) — stored in the custom_guests collection
+  // =========================================================================
+  /** Guests still sitting on the hotel record in RAM (not moved yet) — merged so nothing disappears. */
+  const pendingHotelCustomGuests = (hotelId: string): any[] => {
+    const hotel = (memStateDoc?.data?.hotels || []).find((h: any) => h && String(h.id) === hotelId);
+    return Array.isArray(hotel?.customGuests) ? hotel.customGuests : [];
+  };
+
+  app.get("/api/custom-guests", async (req, res) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const stored = await listCustomGuests(db, ctx.effectiveHotelId);
+      const seen = new Set(stored.map((g) => String(g.id)));
+      const pending = pendingHotelCustomGuests(ctx.effectiveHotelId).filter((g) => g && !seen.has(String(g.id)));
+      return res.json({ success: true, hotelId: ctx.effectiveHotelId, guests: [...pending, ...stored] });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to load guests" });
+    }
+  });
+
+  app.post("/api/custom-guests", async (req, res) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    const body = req.body || {};
+    const incoming: any[] = Array.isArray(body.guests) ? body.guests : body.guest ? [body.guest] : [];
+    if (incoming.length === 0 || incoming.some((g) => !g || !(String(g.name || "").trim() || String(g.mobile || "").trim()))) {
+      return res.status(400).json({ success: false, error: "Guest name or mobile is required." });
+    }
+    try {
+      const db = await getMongoDatabase();
+      const saved = await upsertCustomGuests(
+        db,
+        ctx.effectiveHotelId,
+        incoming.map((g) => ({ createdAt: new Date().toISOString().slice(0, 10), ...g })),
+        "replace"
+      );
+      return res.status(201).json({ success: true, guests: saved, guest: saved[0] || null });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to save guest" });
+    }
+  });
+
+  app.put("/api/custom-guests/:id", async (req, res) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const guestId = String(req.params.id || "").trim();
+      let updated = await updateCustomGuest(db, ctx.effectiveHotelId, guestId, req.body?.guest || req.body || {});
+      if (!updated) {
+        // Not migrated yet (still on the hotel record): store it now with the edits applied
+        const pending = pendingHotelCustomGuests(ctx.effectiveHotelId).find((g) => String(g?.id) === guestId);
+        if (!pending) return res.status(404).json({ success: false, error: "Guest not found." });
+        const { hotelId: _ignored, ...edits } = req.body?.guest || req.body || {};
+        updated = (await upsertCustomGuests(db, ctx.effectiveHotelId, [{ ...pending, ...edits, id: guestId }], "replace"))[0];
+      }
+      return res.json({ success: true, guest: updated });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to update guest" });
+    }
+  });
+
+  app.delete("/api/custom-guests/:id", async (req, res) => {
+    const ctx = resolveAuthorizedHotelRequest(req, res);
+    if (!ctx) return;
+    try {
+      const db = await getMongoDatabase();
+      const deleted = await deleteCustomGuest(db, ctx.effectiveHotelId, String(req.params.id || "").trim());
+      return res.json({ success: true, deleted });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to delete guest" });
+    }
   });
 
   // Validated Public Hotel Onboarding Endpoint (Trial & Paid Registration)
@@ -6690,12 +7197,11 @@ async function startServer() {
         const saPass: string = currentState.superAdminPass || "";
         let authenticatedMatch = false;
 
-        // 1. Check SuperAdmin
-        const validSuperAdminPasses = ["admin123", "admin", "superadmin", "password", "superadmin123"];
+        // 1. Check SuperAdmin (strictly against persisted currentState.superAdminPass — zero hardcoded fallbacks)
         if (
           cleanUsername.toLowerCase() === "superadmin" &&
-          ((saPass && checkPass(saPass)) ||
-            validSuperAdminPasses.includes(cleanPass.toLowerCase()))
+          Boolean(saPass) &&
+          checkPass(saPass)
         ) {
           resolvedRole = "SuperAdmin";
           resolvedRawRole = "SuperAdmin";
@@ -6814,7 +7320,7 @@ async function startServer() {
             return res.status(403).json({
               success: false,
               blockType: "Suspended",
-              blockedHotel: sanitizeHotelForResponse(matchedHotel),
+              blockedHotel: offloadDataUrisToMediaUrls(sanitizeHotelForLoginResponse(matchedHotel)),
               error: "This hotel account is currently suspended.",
             });
           }
@@ -6822,7 +7328,7 @@ async function startServer() {
             return res.status(403).json({
               success: false,
               blockType: "Pending",
-              blockedHotel: sanitizeHotelForResponse(matchedHotel),
+              blockedHotel: offloadDataUrisToMediaUrls(sanitizeHotelForLoginResponse(matchedHotel)),
               error: "This hotel registration is pending SuperAdmin approval.",
             });
           }
@@ -6830,7 +7336,7 @@ async function startServer() {
             return res.status(403).json({
               success: false,
               blockType: "Rejected",
-              blockedHotel: sanitizeHotelForResponse(matchedHotel),
+              blockedHotel: offloadDataUrisToMediaUrls(sanitizeHotelForLoginResponse(matchedHotel)),
               error: "This hotel registration was declined.",
             });
           }
@@ -6838,7 +7344,7 @@ async function startServer() {
             return res.status(403).json({
               success: false,
               blockType: "Expired",
-              blockedHotel: sanitizeHotelForResponse(matchedHotel),
+              blockedHotel: offloadDataUrisToMediaUrls(sanitizeHotelForLoginResponse(matchedHotel)),
               error: "This hotel subscription has expired.",
             });
           }
@@ -6939,7 +7445,7 @@ async function startServer() {
       role: resolvedRole,
       rawRole: resolvedRawRole,
       hotelId: resolvedHotelId,
-      hotel: matchedHotel ? sanitizeHotelForResponse(matchedHotel) : null,
+      hotel: matchedHotel ? offloadDataUrisToMediaUrls(sanitizeHotelForLoginResponse(matchedHotel)) : null,
       staff: matchedStaff ? sanitizeStaffForResponse(matchedStaff) : null,
       redirectTo:
         resolvedRole === "SuperAdmin"
@@ -8168,6 +8674,8 @@ async function startServer() {
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
+    // Tell reverse proxies (nginx/Apache with mod_proxy) not to buffer the event stream
+    res.setHeader("X-Accel-Buffering", "no");
     res.flushHeaders?.();
 
     const clientId = `sse-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -8202,6 +8710,30 @@ async function startServer() {
       clearInterval(heartbeat);
       sseClients.delete(clientId);
     });
+  });
+
+  // Live multi-device sync: after ANY write to the in-memory PMS state, push a tiny `state_changed`
+  // event to the open browsers of the affected hotel(s); they refetch /api/db/state.
+  startStateChangeWatcher({
+    getSnapshot: () => memStateDoc,
+    getRevision: (data) => getStateRevision(data),
+    emit: (evt) =>
+      broadcastSseEventToAuthorized(
+        "state_changed",
+        evt,
+        (client) =>
+          client.role === "SuperAdmin" || !evt.hotelIds || evt.hotelIds.includes(String(client.hotelId || ""))
+      ),
+  });
+
+  // Cheap revision probe used by browsers as a fallback when the event stream is down or buffered
+  app.get("/api/db/revision", (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const caller = resolveCallerIdentity(req);
+    if (!caller.authenticated) {
+      return res.status(401).json({ success: false, error: "Unauthorized" });
+    }
+    return res.json({ success: true, revision: getStateRevision(memStateDoc?.data) });
   });
 
   // Helper to load notifications from write-through FULL_PMS_BACKUP cache (with fallback to collection)
@@ -10197,6 +10729,8 @@ async function startServer() {
       const report = await buildAuthoritativeDailyCollectionReport(db, {
         hotelId: auth.effectiveHotelId,
         selectedDate: req.query.date ? String(req.query.date) : undefined,
+        fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
+        toDate: req.query.toDate ? String(req.query.toDate) : undefined,
         searchTerm: req.query.search ? String(req.query.search) : "",
       });
       return res.status(200).json({ success: true, ...report });
@@ -15138,7 +15672,10 @@ An error occurred while connecting to the Gemini engines: *"${err.message}"*.
   getMongoDatabase()
     .then((db) => db.collection("pms_app_state").findOne({ _id: "FULL_PMS_BACKUP" as any }))
     .then(() => console.log("Pre-warmed in-memory PMS state cache from MongoDB Atlas."))
-    .catch((err) => console.warn("Initial pre-warm warning:", err?.message || err));
+    .then(() => migrateAuditLogsOutOfState())
+    .then(() => migrateMediaOutOfState())
+    .then(() => migrateCustomGuestsOutOfState())
+    .catch((err) => console.warn("Initial pre-warm / migration warning:", err?.message || err));
 
   // Automated Daily Trial Expiry Warning (#4) & Subscription Expired (#5) Email Checker (Strictly Read-Only, Production Only)
   const runScheduledSubscriptionEmailAlerts = async () => {

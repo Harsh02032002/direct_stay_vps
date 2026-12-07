@@ -662,7 +662,7 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
           {dashboardFinanceNote}
         </div>
       )}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3">
+      <div className="ds-mobile-kpi-row grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3">
         {/* 1. Today's Revenue */}
         <div
           onClick={() => onNavigate('reports', 'daily_sales')}
@@ -790,7 +790,7 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
       {/* ==================================================================== */}
       {/* ROW 2: ROOM STATUS • HOUSEKEEPING • ALERTS & TASKS • SNAPSHOT        */}
       {/* ==================================================================== */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
+      <div className="ds-mobile-card-row grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
         {/* Card 1: ROOM STATUS */}
         <div className="bg-white rounded-2xl border border-[#E8DEC8] p-4 shadow-2xs flex flex-col justify-between">
           <div>

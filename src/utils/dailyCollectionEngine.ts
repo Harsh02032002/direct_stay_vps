@@ -49,6 +49,8 @@ const isLaundryDescription = (raw?: string): boolean => {
 
 export interface DailyCollectionReportInput {
   selectedDate: string;
+  fromDate?: string;
+  toDate?: string;
   searchTerm?: string;
   rooms?: Room[];
   bookings?: Booking[];
@@ -68,6 +70,8 @@ export interface DailyCollectionReportInput {
 export function computeDailyCollectionSheet(input: DailyCollectionReportInput) {
   const {
     selectedDate,
+    fromDate,
+    toDate,
     searchTerm = '',
     rooms = [],
     bookings = [],
@@ -84,30 +88,32 @@ export function computeDailyCollectionSheet(input: DailyCollectionReportInput) {
     todayYmdOverride,
   } = input;
 
+  const rawStart = toLocalYmd(fromDate || selectedDate) || selectedDate;
+  const rawEnd = toLocalYmd(toDate || selectedDate) || rawStart;
+  const startYmd = rawStart <= rawEnd ? rawStart : rawEnd;
+  const endYmd = rawStart <= rawEnd ? rawEnd : rawStart;
+  const inRange = (ymd?: string): boolean => Boolean(ymd && ymd >= startYmd && ymd <= endYmd);
+
   const billSettings = normalizeBillSettings(hotelSettings as any);
   const rowsMap = new Map<string, any>();
   const makeRowKey = (roomNum: any, guest: any) =>
     `${String(roomNum || '').trim()}_${String(guest || '').trim().toLowerCase()}`;
 
-  // 1. Check-ins active or settled on the selected date (including overdue active in-house guests)
-  const todayYmd = todayYmdOverride || localTodayStr();
+  // 1. Check-ins with actual activity inside [startYmd, endYmd] (check-in, scheduled checkout, actual checkout, or payment)
+  void todayYmdOverride;
   checkins.forEach((c) => {
     const inDate = toLocalYmd(c.checkInDate);
     const outDate = toLocalYmd(c.checkOutDate);
     const checkedOutLocal = toLocalYmd(c.checkedOutDateTime);
-    const isCurrentlyInHouse = !checkedOutLocal;
-    const hasPaymentOnDate = Array.isArray(c.payments)
-      ? c.payments.some((p: any) => toLocalYmd(p?.dateTime || p?.date) === selectedDate)
+    const hasPaymentInRange = Array.isArray(c.payments)
+      ? c.payments.some((p: any) => inRange(toLocalYmd(p?.dateTime || p?.date)))
       : false;
 
     const isActiveOnDate =
-      inDate === selectedDate ||
-      outDate === selectedDate ||
-      checkedOutLocal === selectedDate ||
-      hasPaymentOnDate ||
-      (!!inDate && !!outDate && inDate <= selectedDate && outDate >= selectedDate) ||
-      (!!inDate && !outDate && inDate <= selectedDate) ||
-      (isCurrentlyInHouse && !!inDate && inDate <= selectedDate && selectedDate <= todayYmd);
+      inRange(inDate) ||
+      inRange(outDate) ||
+      inRange(checkedOutLocal) ||
+      hasPaymentInRange;
 
     if (isActiveOnDate) {
       const key = makeRowKey(c.roomNumber, c.guestName);
@@ -148,16 +154,15 @@ export function computeDailyCollectionSheet(input: DailyCollectionReportInput) {
     const invDate = toLocalYmd(inv.dateCreated || (inv as any).createdAt || (inv as any).invoiceDate || '');
     const inDate = toLocalYmd(inv.checkInDate);
     const outDate = toLocalYmd(inv.checkOutDate);
-    const hasPayOnDate = Array.isArray(inv.paymentHistory)
-      ? inv.paymentHistory.some((p: any) => toLocalYmd(p?.date || p?.dateTime) === selectedDate)
+    const hasPayInRange = Array.isArray(inv.paymentHistory)
+      ? inv.paymentHistory.some((p: any) => inRange(toLocalYmd(p?.date || p?.dateTime)))
       : false;
 
     const isMatch =
-      invDate === selectedDate ||
-      inDate === selectedDate ||
-      outDate === selectedDate ||
-      hasPayOnDate ||
-      (!!inDate && !!outDate && inDate <= selectedDate && outDate >= selectedDate);
+      inRange(invDate) ||
+      inRange(inDate) ||
+      inRange(outDate) ||
+      hasPayInRange;
 
     if (isMatch) {
       const key = makeRowKey(inv.roomNumber, inv.guestName);
@@ -196,12 +201,14 @@ export function computeDailyCollectionSheet(input: DailyCollectionReportInput) {
     const inDate = toLocalYmd(b.checkInDate);
     const outDate = toLocalYmd(b.checkOutDate);
     const bookedOn = toLocalYmd(b.bookingDate);
+    const hasBookingPayInRange = Array.isArray((b as any).payments)
+      ? (b as any).payments.some((p: any) => inRange(toLocalYmd(p?.date || p?.dateTime)))
+      : false;
     const isActive =
-      inDate === selectedDate ||
-      outDate === selectedDate ||
-      (!!inDate && !!outDate && inDate <= selectedDate && outDate >= selectedDate) ||
-      (!!inDate && !outDate && inDate <= selectedDate) ||
-      (bookedOn === selectedDate && Number(b.advanceAmount || 0) > 0);
+      inRange(inDate) ||
+      inRange(outDate) ||
+      hasBookingPayInRange ||
+      (inRange(bookedOn) && Number(b.advanceAmount || 0) > 0);
 
     const stLower = String(b.status || '').toLowerCase().trim();
     const isNonBillableStatus =
@@ -243,7 +250,7 @@ export function computeDailyCollectionSheet(input: DailyCollectionReportInput) {
       return false;
     }
     const oDate = toLocalYmd((o as any).date || (o as any).createdAt || (o as any).orderTime || (o as any).timestamp || '');
-    return oDate === selectedDate;
+    return inRange(oDate);
   });
 
   const allMatchedOrderIds = new Set<string>();
@@ -500,11 +507,11 @@ export function computeDailyCollectionSheet(input: DailyCollectionReportInput) {
       if (amt === 0) return;
       const pYmd = toLocalYmd(payDateRaw || '') || fallbackPayDate;
       // Cumulative stay payment includes any payment (or explicit refund) made on or before selectedDate
-      if (!pYmd || pYmd <= selectedDate) {
+      if (!pYmd || pYmd <= endYmd) {
         cumulativeRoomPaid = r2(cumulativeRoomPaid + amt);
       }
-      // Daily collection inflow/refund ONLY counts transactions actually recorded on selectedDate
-      if (pYmd && pYmd !== selectedDate) return;
+      // Collection inflow/refund ONLY counts transactions actually recorded inside [startYmd, endYmd]
+      if (pYmd && !inRange(pYmd)) return;
       const bucket = normalizeModeBucket(modeRaw);
       if (bucket === 'cash') cashPay = r2(cashPay + amt);
       else if (bucket === 'upi') upiPay = r2(upiPay + amt);
@@ -702,7 +709,7 @@ export function computeDailyCollectionSheet(input: DailyCollectionReportInput) {
           },
         ]
       : [];
-    const todaySplits = rawSplits.filter((p) => toLocalYmd(p.date || adv.bookingDate) === selectedDate && Number(p.amount) > 0);
+    const todaySplits = rawSplits.filter((p) => inRange(toLocalYmd(p.date || adv.bookingDate)) && Number(p.amount) > 0);
     if (todaySplits.length === 0) return;
 
     let advCash = 0;
@@ -773,7 +780,7 @@ export function computeDailyCollectionSheet(input: DailyCollectionReportInput) {
   // Cash Expenses on selected date (only physical cash / petty cash leaves the drawer)
   const dailyExpenses = expenses.filter((e) => {
     const eDate = toLocalYmd(e.date || (e as any).createdAt || '');
-    if (eDate !== selectedDate) return false;
+    if (!inRange(eDate)) return false;
     if (String((e as any).approvalStatus || (e as any).status || '').toLowerCase() === 'rejected') return false;
     return isCashModeStr((e as any).paymentMethod || (e as any).paymentMode || (e as any).paymentSource);
   });
@@ -783,7 +790,7 @@ export function computeDailyCollectionSheet(input: DailyCollectionReportInput) {
   // Auto-calculated Cash Taken by Owner (strictly physical Cash from CashHandovers + Cash Owner Withdrawals on selectedDate)
   let handoverSum = 0;
   (handovers || []).forEach((h) => {
-    if (toLocalYmd(h.date) !== selectedDate) return;
+    if (!inRange(toLocalYmd(h.date))) return;
     const st = String((h as any).status || '').toLowerCase();
     if (st === 'cancelled' || st === 'rejected') return;
     // Never mix UPI / Card / Bank transfers into physical cash handovers
@@ -792,7 +799,7 @@ export function computeDailyCollectionSheet(input: DailyCollectionReportInput) {
     handoverSum += Number(h.amount) || 0;
   });
   (ownerPayments || []).forEach((op) => {
-    if (toLocalYmd(op.date) !== selectedDate) return;
+    if (!inRange(toLocalYmd(op.date))) return;
     if (op.status === 'Cancelled') return;
     if (isCapitalContributionPayment(op)) return;
     if (isCashModeStr(op.paymentMethod || (op as any).paymentMode)) {

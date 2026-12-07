@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { readFileAsCompressedDataUrl } from '../../utils/imageCompression';
 import { X, ZoomIn, ZoomOut, Download, ShieldCheck, Upload, CheckCircle2 } from 'lucide-react';
 import { GuestPerson } from '../types';
 import { SAMPLE_AADHAAR_SVG_URL } from '../mock-data/initialData';
@@ -67,18 +68,18 @@ export default function GuestDocumentPreviewModal({
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string' && onUpdateGuestDoc) {
-        onUpdateGuestDoc(bookingNo, guest.id, {
-          documentType: docType,
-          documentNumber: docNumber || guest.documentNumber,
-          documentImageUrl: reader.result,
-        });
-        setSavedNotice('Guest ID scan uploaded & saved to database!');
-      }
-    };
-    reader.readAsDataURL(file);
+    void readFileAsCompressedDataUrl(file)
+      .then((dataUrl) => {
+        if (dataUrl && onUpdateGuestDoc) {
+          onUpdateGuestDoc(bookingNo, guest.id, {
+            documentType: docType,
+            documentNumber: docNumber || guest.documentNumber,
+            documentImageUrl: dataUrl,
+          });
+          setSavedNotice('Guest ID scan uploaded & saved to database!');
+        }
+      })
+      .catch(() => {});
   };
 
   const handleSaveMetadata = () => {

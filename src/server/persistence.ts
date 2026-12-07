@@ -276,6 +276,51 @@ function cloneStateForMutation(
   return next;
 }
 
+/** True when two arrays hold exactly the same item references (a `slice()` copy nobody modified). */
+function isUnchangedArrayCopy(a: unknown, b: unknown): boolean {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Other write paths (/api/db/sync, audit logs…) bump `_stateRevision` in RAM first and upload the full
+ * document to Atlas in a background flush. A targeted delta issued meanwhile fails its revision precondition
+ * and used to fall back to uploading whole arrays (MBs). server.ts registers a waiter that resolves once that
+ * background flush is idle, so we can retry the tiny delta instead. Resolves `true` if the flush is idle.
+ */
+/**
+ * Audit logs are stored in the `audit_logs` collection, not in FULL_PMS_BACKUP. Mutations keep prepending entries
+ * to `stateData.auditLogs` (so API responses still return them); on commit we hand those entries to this sink and
+ * persist an empty array instead. If the append fails, `requeue` puts them back into RAM state so the background
+ * flush retries them — history is never dropped. With no sink registered (unit tests), logs stay in state.
+ */
+export interface AuditLogSink {
+  append: (entries: Record<string, any>[]) => Promise<unknown>;
+  requeue: (entries: Record<string, any>[]) => void;
+}
+let auditLogSink: AuditLogSink | null = null;
+export function registerAuditLogSink(sink: AuditLogSink | null): void {
+  auditLogSink = sink;
+}
+
+/**
+ * Optional async transform applied to every changed top-level state value before it is persisted (server.ts uses
+ * it to move inline base64 images to the durable media_blobs collection). Must return the original value if it
+ * cannot complete safely.
+ */
+let stateValueTransform: ((value: any, key: string) => Promise<any>) | null = null;
+export function registerStateValueTransform(fn: ((value: any, key: string) => Promise<any>) | null): void {
+  stateValueTransform = fn;
+}
+
+let pendingStateFlushWaiter: (() => Promise<boolean>) | null = null;
+export function registerPendingStateFlushWaiter(fn: (() => Promise<boolean>) | null): void {
+  pendingStateFlushWaiter = fn;
+}
+
 /**
  * Builds an atomic, tiny (~2–8 KB) MongoDB delta update against `pms_app_state` (`FULL_PMS_BACKUP`)
  * instead of uploading full 4–6 MB multi-hotel arrays on every Check-In, Payment, or Checkout.
@@ -326,9 +371,10 @@ function buildTargetedBackupUpdate(params: {
     if (!Object.prototype.hasOwnProperty.call(nextStateData, key)) continue;
     const baseVal = baseData[key];
     const nextVal = nextStateData[key];
+    // Keys are declared up-front and their arrays are slice()-copied before mutate(); skip the ones the
+    // mutation did not actually touch so neither the delta nor the fallback re-uploads them.
+    if (baseVal === nextVal || isUnchangedArrayCopy(baseVal, nextVal)) continue;
     fallbackSetDoc[`data.${key}`] = nextVal;
-
-    if (baseVal === nextVal) continue;
 
     if (!Array.isArray(baseVal) || !Array.isArray(nextVal)) {
       setDoc[`data.${key}`] = nextVal;
@@ -503,13 +549,45 @@ export async function commitAuthoritativeStateMutation<TResult>(
 
     nextStateData._stateRevision = nextRevision;
 
+    // Move audit entries out of the state document into the audit_logs collection (see AuditLogSink)
+    const effectiveChangedKeys = new Set<string>(opts.changedKeys || []);
+    const sink = auditLogSink;
+    let auditEntriesToAppend: Record<string, any>[] = [];
+    if (sink && Array.isArray(nextStateData.auditLogs) && nextStateData.auditLogs.length > 0) {
+      auditEntriesToAppend = nextStateData.auditLogs.filter((e: any) => e && e.id);
+      nextStateData.auditLogs = [];
+      effectiveChangedKeys.add('auditLogs');
+    }
+    if (stateValueTransform) {
+      for (const key of effectiveChangedKeys) {
+        if (key === 'auditLogs' || !Object.prototype.hasOwnProperty.call(nextStateData, key)) continue;
+        const before = nextStateData[key];
+        if (before === baseData[key] || isUnchangedArrayCopy(baseData[key], before)) continue;
+        try {
+          nextStateData[key] = await stateValueTransform(before, key);
+        } catch {
+          nextStateData[key] = before;
+        }
+      }
+    }
+    let auditAppendFailed = false;
+    const appendAudit = async () => {
+      if (!sink || auditEntriesToAppend.length === 0) return;
+      try {
+        await sink.append(auditEntriesToAppend);
+      } catch (err: any) {
+        auditAppendFailed = true;
+        console.warn('[AuditLogs] append failed; re-queued for background flush:', err?.message || err);
+      }
+    };
+
     const persistWrites = async () => {
       const target = !opts.isSandbox && rawDb ? rawDb : opts.db;
       const col = target.collection('pms_app_state');
       const targeted = buildTargetedBackupUpdate({
         baseData,
         nextStateData,
-        changedKeys: opts.changedKeys || new Set<string>(),
+        changedKeys: effectiveChangedKeys,
         currentRevision,
         nextRevision,
         nowIso,
@@ -536,6 +614,31 @@ export async function commitAuthoritativeStateMutation<TResult>(
         }
       };
 
+      const writeFullData = async () => {
+        await col.replaceOne(
+          { _id: 'FULL_PMS_BACKUP' as any },
+          { _id: 'FULL_PMS_BACKUP' as any, data: nextStateData, updatedAt: nowIso },
+          { upsert: true }
+        );
+      };
+
+      // Revision precondition failed: usually a background full-document flush from another write path has
+      // not reached Atlas yet. Wait for it and retry the tiny delta once. If the flush is still not idle, only
+      // a full write is safe (a partial $set would bump Atlas past changes still sitting in RAM).
+      const recoverFromMismatch = async (retryTargeted: () => Promise<boolean>) => {
+        if (pendingStateFlushWaiter) {
+          const idle = await pendingStateFlushWaiter().catch(() => false);
+          if (idle) {
+            if (await retryTargeted()) return;
+            await writeFullChangedKeys();
+            return;
+          }
+          await writeFullData();
+          return;
+        }
+        await writeFullChangedKeys();
+      };
+
       const writeBackupDoc = async () => {
         if (opts.isSandbox || !targeted.canUseTargeted) {
           await writeFullChangedKeys();
@@ -547,9 +650,9 @@ export async function commitAuthoritativeStateMutation<TResult>(
         if (!hasPreSet) {
           const updateSpec: Record<string, any> = { $set: targeted.setDoc };
           if (hasPush) updateSpec.$push = targeted.pushDoc;
-          const res = await col.updateOne(targeted.filter, updateSpec);
-          if (res.matchedCount === 1) return;
-          await writeFullChangedKeys();
+          const tryTargeted = async () => (await col.updateOne(targeted.filter, updateSpec)).matchedCount === 1;
+          if (await tryTargeted()) return;
+          await recoverFromMismatch(tryTargeted);
           return;
         }
 
@@ -559,38 +662,42 @@ export async function commitAuthoritativeStateMutation<TResult>(
           $unset: { 'data._pendingPatchRev': '' as const },
         };
         if (hasPush) step2Update.$push = targeted.pushDoc;
-        const bulkRes = await col.bulkWrite(
-          [
-            {
-              updateOne: {
-                filter: targeted.filter,
-                update: {
-                  $set: {
-                    ...targeted.preSetDoc,
-                    'data._pendingPatchRev': nextRevision,
+        const tryTargetedBulk = async () => {
+          const bulkRes = await col.bulkWrite(
+            [
+              {
+                updateOne: {
+                  filter: targeted.filter,
+                  update: {
+                    $set: {
+                      ...targeted.preSetDoc,
+                      'data._pendingPatchRev': nextRevision,
+                    },
                   },
                 },
               },
-            },
-            {
-              updateOne: {
-                filter: {
-                  _id: 'FULL_PMS_BACKUP' as any,
-                  'data._pendingPatchRev': nextRevision,
+              {
+                updateOne: {
+                  filter: {
+                    _id: 'FULL_PMS_BACKUP' as any,
+                    'data._pendingPatchRev': nextRevision,
+                  },
+                  update: step2Update as any,
                 },
-                update: step2Update as any,
               },
-            },
-          ],
-          { ordered: true }
-        );
-        if (bulkRes.matchedCount >= 2) return;
-        await writeFullChangedKeys();
+            ],
+            { ordered: true }
+          );
+          return bulkRes.matchedCount >= 2;
+        };
+        if (await tryTargetedBulk()) return;
+        await recoverFromMismatch(tryTargetedBulk);
       };
 
       await Promise.all([
         writeBackupDoc(),
-        opts.syncDomains(nextStateData, opts.changedKeys, baseData),
+        opts.syncDomains(nextStateData, effectiveChangedKeys, baseData),
+        appendAudit(),
       ]);
     };
 
@@ -598,6 +705,7 @@ export async function commitAuthoritativeStateMutation<TResult>(
 
     // Commit to RAM cache strictly after durable DB persistence succeeds
     opts.syncMemState(nextStateData, nowIso);
+    if (auditAppendFailed && sink) sink.requeue(auditEntriesToAppend);
 
     return {
       result: mutationOut.result,

@@ -22,6 +22,7 @@ import {
 import {
   buildStayBill,
   isActiveInvoice,
+  isProvisionalFolioInvoice,
   reconcileScopedStayInvoice,
   resolveConsistentInvoiceTotals,
   resolveInvoiceScope,
@@ -360,7 +361,7 @@ export default function InvoicePreviewModal({
   const [activeScope, setActiveScope] = useState<InvoiceScope>(invoiceScope);
   const [sendingEmail, setSendingEmail] = useState(false);
 
-  const isSavedIssuedInvoice = Boolean(invoiceRecord && !invoiceRecord.id.startsWith('FOLIO-'));
+  const isSavedIssuedInvoice = Boolean(invoiceRecord && !isProvisionalFolioInvoice(invoiceRecord));
   const isViewingSuperseded = Boolean(invoiceRecord && !isActiveInvoice(invoiceRecord));
 
   useEffect(() => {
@@ -382,7 +383,7 @@ export default function InvoicePreviewModal({
 
   // Locked GST status
   const isLockedWithGst = useMemo(() => {
-    if (isSavedIssuedInvoice && invoiceRecord) {
+    if (invoiceRecord) {
       return !(
         invoiceRecord.isWithoutGst === true ||
         (invoiceRecord.gstRate !== undefined && Number(invoiceRecord.gstRate) <= 0) ||
@@ -391,7 +392,7 @@ export default function InvoicePreviewModal({
     }
     if (!booking) return false;
     return Boolean(booking.gstInvoice && Number(booking.taxRate ?? settings.roomGstRate) > 0);
-  }, [isSavedIssuedInvoice, invoiceRecord, booking, settings.roomGstRate]);
+  }, [invoiceRecord, booking, settings.roomGstRate]);
 
   const previewData = useMemo(() => {
     if (!booking) return null;

@@ -1147,7 +1147,7 @@ export default function RoomManagementView({
       {(activeSubTab === 'dashboard' || (!['categories', 'availability', 'amenities', 'status', 'settings', 'blockAssets', 'priceHistory', 'buildingFloor'].includes(activeSubTab))) && (
         <div className="space-y-6">
           {/* Summary Metric Cards */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
+          <div className="ds-mobile-kpi-row grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
             <div className="bg-white border border-luxury-brown-200/60 rounded-xl p-3.5 shadow-xs text-center space-y-1">
               <span className="text-[10px] uppercase font-mono font-bold text-luxury-brown-400 block">Total Rooms</span>
               <span className="text-2xl font-serif font-black text-luxury-brown-950">{totalRooms}</span>

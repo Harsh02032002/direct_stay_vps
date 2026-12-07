@@ -2334,7 +2334,7 @@ export const FinanceModule: React.FC<FinanceModuleProps> = ({
             </div>
           )}
           {/* 5 BIG CRYSTAL-CLEAR HOTEL HISAAB CARDS */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5 gap-3.5">
+          <div className="ds-mobile-card-row grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5 gap-3.5">
             {/* 1. Total Billing (Invoices) */}
             <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-1.5 flex flex-col justify-between">
               <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-600">

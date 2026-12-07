@@ -24,8 +24,16 @@ export interface SidebarMenuNode {
   iconKey: string;
   /** RBAC module tab ID used for role permission checks */
   rbacTab: string;
+  /** Optional uppercase category heading used in the adjacent white Sub-Nav Panel */
+  sectionGroup?: string;
   target?: SidebarNavTarget;
   children?: SidebarMenuNode[];
+}
+
+export interface SidebarSubNavSection {
+  id: string;
+  title: string;
+  items: SidebarMenuNode[];
 }
 
 /**
@@ -68,6 +76,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Reservation List',
         iconKey: 'reservationList',
         rbacTab: 'frontDesk',
+        sectionGroup: 'Reservations',
         target: {
           activeTab: 'frontDesk',
           frontDeskSubTab: 'reservations',
@@ -79,6 +88,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'New Reservation',
         iconKey: 'newReservation',
         rbacTab: 'frontDesk',
+        sectionGroup: 'Reservations',
         target: {
           activeTab: 'frontDesk',
           frontDeskSubTab: 'checkin',
@@ -89,6 +99,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Inventory Management',
         iconKey: 'inventory',
         rbacTab: 'frontDesk',
+        sectionGroup: 'Reservations',
         target: { activeTab: 'inventory', inventorySubTab: 'products' },
       },
       {
@@ -96,6 +107,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Group Bookings',
         iconKey: 'groupBookings',
         rbacTab: 'frontDesk',
+        sectionGroup: 'Reservations',
         target: {
           activeTab: 'frontDesk',
           frontDeskSubTab: 'reservations',
@@ -107,6 +119,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Event Bookings',
         iconKey: 'eventBookings',
         rbacTab: 'frontDesk',
+        sectionGroup: 'Reservations',
         target: {
           activeTab: 'frontDesk',
           frontDeskSubTab: 'reservations',
@@ -118,6 +131,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Guest Profiles',
         iconKey: 'guestProfiles',
         rbacTab: 'frontDesk',
+        sectionGroup: 'Guests & Billing',
         target: { activeTab: 'userList' },
       },
       {
@@ -125,6 +139,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Guest Self Service',
         iconKey: 'guestSelfService',
         rbacTab: 'frontDesk',
+        sectionGroup: 'Guests & Billing',
         target: { activeTab: 'frontDesk', frontDeskSubTab: 'prearrival' },
       },
       {
@@ -132,6 +147,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Invoices & Billing',
         iconKey: 'invoicesBilling',
         rbacTab: 'invoice',
+        sectionGroup: 'Guests & Billing',
         target: { activeTab: 'invoice', invoiceSubTab: 'all' },
       },
       {
@@ -139,6 +155,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Guest Services',
         iconKey: 'guestServices',
         rbacTab: 'frontDesk',
+        sectionGroup: 'Guests & Billing',
         target: { activeTab: 'frontDesk', frontDeskSubTab: 'services' },
       },
       {
@@ -146,6 +163,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Lost & Found',
         iconKey: 'lostFound',
         rbacTab: 'housekeeping',
+        sectionGroup: 'Guests & Billing',
         target: { activeTab: 'housekeeping', housekeepingSubTab: 'lost_found' },
       },
       {
@@ -296,6 +314,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Finance Overview',
         iconKey: 'none',
         rbacTab: 'finance',
+        sectionGroup: 'Ledgers & Cash',
         target: { activeTab: 'finance', financeSubTab: 'dashboard' },
       },
       {
@@ -303,6 +322,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Income Ledger',
         iconKey: 'none',
         rbacTab: 'finance',
+        sectionGroup: 'Ledgers & Cash',
         target: { activeTab: 'finance', financeSubTab: 'income' },
       },
       {
@@ -310,6 +330,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Expense Register',
         iconKey: 'none',
         rbacTab: 'finance',
+        sectionGroup: 'Ledgers & Cash',
         target: { activeTab: 'finance', financeSubTab: 'expenses' },
       },
       {
@@ -317,6 +338,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Petty Cash Drawer',
         iconKey: 'none',
         rbacTab: 'finance',
+        sectionGroup: 'Ledgers & Cash',
         target: { activeTab: 'finance', financeSubTab: 'petty_cash' },
       },
       {
@@ -324,6 +346,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Cash & Bank A/c',
         iconKey: 'none',
         rbacTab: 'finance',
+        sectionGroup: 'Ledgers & Cash',
         target: { activeTab: 'finance', financeSubTab: 'cash_bank' },
       },
       {
@@ -353,6 +376,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Vendor Payments',
         iconKey: 'none',
         rbacTab: 'finance',
+        sectionGroup: 'Payments & Closing',
         target: { activeTab: 'finance', financeSubTab: 'vendors' },
       },
       {
@@ -360,6 +384,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Owner/Director Payments',
         iconKey: 'none',
         rbacTab: 'finance',
+        sectionGroup: 'Payments & Closing',
         target: { activeTab: 'finance', financeSubTab: 'owner_payments' },
       },
       {
@@ -367,6 +392,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Staff Reimbursements',
         iconKey: 'none',
         rbacTab: 'finance',
+        sectionGroup: 'Payments & Closing',
         target: { activeTab: 'finance', financeSubTab: 'reimbursements' },
       },
       {
@@ -374,6 +400,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Daily Shift Closing',
         iconKey: 'none',
         rbacTab: 'finance',
+        sectionGroup: 'Payments & Closing',
         target: { activeTab: 'finance', financeSubTab: 'daily_closing' },
       },
       {
@@ -381,6 +408,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'P&L & 5% GST Summary',
         iconKey: 'none',
         rbacTab: 'finance',
+        sectionGroup: 'Payments & Closing',
         target: { activeTab: 'finance', financeSubTab: 'pl_reports' },
       },
     ],
@@ -396,6 +424,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Staff Directory & Onboarding',
         iconKey: 'dot',
         rbacTab: 'staff',
+        sectionGroup: 'Team & Roles',
         target: { activeTab: 'staff', staffSubTab: 'directory' },
       },
       {
@@ -403,6 +432,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Staff Roles & RBAC',
         iconKey: 'dot',
         rbacTab: 'staff',
+        sectionGroup: 'Team & Roles',
         target: { activeTab: 'staff', staffSubTab: 'roles' },
       },
       {
@@ -410,6 +440,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Staff Attendance & Daily Logs',
         iconKey: 'dot',
         rbacTab: 'staff',
+        sectionGroup: 'Attendance & Payroll',
         target: { activeTab: 'staff', staffSubTab: 'attendance' },
       },
       {
@@ -417,6 +448,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Monthly Payroll & Salaries',
         iconKey: 'dot',
         rbacTab: 'staff',
+        sectionGroup: 'Attendance & Payroll',
         target: { activeTab: 'staff', staffSubTab: 'payroll' },
       },
       {
@@ -424,6 +456,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Shift Roster & Timings',
         iconKey: 'dot',
         rbacTab: 'staff',
+        sectionGroup: 'Attendance & Payroll',
         target: { activeTab: 'staff', staffSubTab: 'roster' },
       },
       {
@@ -431,6 +464,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Leave Management',
         iconKey: 'dot',
         rbacTab: 'staff',
+        sectionGroup: 'Attendance & Payroll',
         target: { activeTab: 'staff', staffSubTab: 'leaves' },
       },
     ],
@@ -453,6 +487,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Rooms & Category',
         iconKey: 'dot',
         rbacTab: 'rooms',
+        sectionGroup: 'Rooms & Services',
         target: { activeTab: 'rooms', roomSubTab: 'dashboard' },
       },
       {
@@ -460,6 +495,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Room Rate Plan',
         iconKey: 'dot',
         rbacTab: 'rooms',
+        sectionGroup: 'Rooms & Services',
         target: { activeTab: 'rooms', roomSubTab: 'categories' },
       },
       {
@@ -467,6 +503,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Amenities',
         iconKey: 'dot',
         rbacTab: 'rooms',
+        sectionGroup: 'Rooms & Services',
         target: { activeTab: 'rooms', roomSubTab: 'amenities' },
       },
       {
@@ -474,6 +511,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Packages',
         iconKey: 'dot',
         rbacTab: 'rooms',
+        sectionGroup: 'Rooms & Services',
         target: { activeTab: 'rooms', roomSubTab: 'settings' },
       },
       {
@@ -481,6 +519,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Services',
         iconKey: 'dot',
         rbacTab: 'frontDesk',
+        sectionGroup: 'Rooms & Services',
         target: { activeTab: 'frontDesk', frontDeskSubTab: 'services' },
       },
       {
@@ -488,6 +527,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Corporate Client',
         iconKey: 'dot',
         rbacTab: 'frontDesk',
+        sectionGroup: 'Partners & Sources',
         target: {
           activeTab: 'frontDesk',
           frontDeskSubTab: 'reservations',
@@ -499,6 +539,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Travel Agent',
         iconKey: 'dot',
         rbacTab: 'frontDesk',
+        sectionGroup: 'Partners & Sources',
         target: { activeTab: 'frontDesk', frontDeskSubTab: 'agents' },
       },
       {
@@ -506,6 +547,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Business Source',
         iconKey: 'dot',
         rbacTab: 'otaManager',
+        sectionGroup: 'Partners & Sources',
         target: { activeTab: 'otaManager', otaSubTab: 'channels' },
       },
     ],
@@ -521,6 +563,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Tax Setup',
         iconKey: 'dot',
         rbacTab: 'profile',
+        sectionGroup: 'Billing & Channels',
         target: { activeTab: 'profile', profileSection: 'tax' },
       },
       {
@@ -528,6 +571,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Payment Mode',
         iconKey: 'dot',
         rbacTab: 'profile',
+        sectionGroup: 'Billing & Channels',
         target: { activeTab: 'profile', profileSection: 'payment_mode' },
       },
       {
@@ -535,6 +579,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'WhatsApp',
         iconKey: 'dot',
         rbacTab: 'profile',
+        sectionGroup: 'Billing & Channels',
         target: { activeTab: 'profile', profileSection: 'whatsapp' },
       },
       {
@@ -542,6 +587,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Department Setup',
         iconKey: 'dot',
         rbacTab: 'staff',
+        sectionGroup: 'Operations & Master',
         target: { activeTab: 'staff', staffSubTab: 'directory' },
       },
       {
@@ -549,6 +595,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Shift Setup',
         iconKey: 'dot',
         rbacTab: 'profile',
+        sectionGroup: 'Operations & Master',
         target: { activeTab: 'profile', profileSection: 'shift' },
       },
       {
@@ -556,6 +603,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Coupons',
         iconKey: 'dot',
         rbacTab: 'profile',
+        sectionGroup: 'Billing & Channels',
         target: { activeTab: 'profile', profileSection: 'coupons' },
       },
       {
@@ -563,6 +611,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Master Setup',
         iconKey: 'dot',
         rbacTab: 'profile',
+        sectionGroup: 'Operations & Master',
         target: { activeTab: 'profile', profileSection: 'master' },
       },
     ],
@@ -578,6 +627,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Properties',
         iconKey: 'dot',
         rbacTab: 'profile',
+        sectionGroup: 'Property & Access',
         target: { activeTab: 'profile', profileSection: 'properties' },
       },
       {
@@ -585,6 +635,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Building & Floor',
         iconKey: 'dot',
         rbacTab: 'rooms',
+        sectionGroup: 'Property & Access',
         target: { activeTab: 'rooms', roomSubTab: 'buildingFloor' },
       },
       {
@@ -592,6 +643,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Users',
         iconKey: 'dot',
         rbacTab: 'staff',
+        sectionGroup: 'Property & Access',
         target: { activeTab: 'staff', staffSubTab: 'allUsers' },
       },
       {
@@ -599,6 +651,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Audit Logs',
         iconKey: 'dot',
         rbacTab: 'auditLogs',
+        sectionGroup: 'Security & Profile',
         target: { activeTab: 'auditLogs' },
       },
       {
@@ -606,6 +659,7 @@ export const DIRECTSTAY_PMS_SIDEBAR_TREE: SidebarMenuNode[] = [
         label: 'Profile Setup',
         iconKey: 'dot',
         rbacTab: 'profile',
+        sectionGroup: 'Security & Profile',
         target: { activeTab: 'profile', profileSection: 'master' },
       },
     ],
@@ -744,4 +798,57 @@ export function isSidebarBranchActive(
   if (isSidebarLeafActive(node, state)) return true;
   if (!node.children) return false;
   return node.children.some((child) => isSidebarBranchActive(child, state));
+}
+
+/**
+ * Returns the first navigable leaf node inside a parent module (used when switching
+ * primary modules in the dual-sidebar Sub-Nav Panel).
+ */
+export function getFirstSidebarLeafNode(node: SidebarMenuNode): SidebarMenuNode | null {
+  if (node.target) return node;
+  if (!node.children?.length) return null;
+  for (const child of node.children) {
+    const found = getFirstSidebarLeafNode(child);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * Builds categorized sections for the adjacent white Sub-Nav Panel from an RBAC-filtered
+ * top-level module node. Direct leaf children are grouped by `sectionGroup` (preserving
+ * first-seen group order), and nested branches (e.g. Availability, Guest Status, Vouchers)
+ * become clean uppercase section headings with their leaf items underneath.
+ */
+export function buildSidebarSubNavSections(parentNode: SidebarMenuNode): SidebarSubNavSection[] {
+  if (!parentNode.children?.length) return [];
+
+  const sections: SidebarSubNavSection[] = [];
+  const sectionMap = new Map<string, SidebarSubNavSection>();
+
+  const ensureSection = (key: string, title: string): SidebarSubNavSection => {
+    const existing = sectionMap.get(key);
+    if (existing) return existing;
+    const created: SidebarSubNavSection = { id: key, title, items: [] };
+    sectionMap.set(key, created);
+    sections.push(created);
+    return created;
+  };
+
+  for (const child of parentNode.children) {
+    if (child.children && child.children.length > 0) {
+      const nestedLeaves = flattenSidebarLeafNodes(child.children);
+      if (nestedLeaves.length > 0) {
+        const sec = ensureSection(`branch-${child.id}`, child.label);
+        sec.items.push(...nestedLeaves);
+      }
+    } else if (child.target) {
+      const groupTitle = child.sectionGroup || parentNode.label;
+      const groupKey = `group-${groupTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+      const sec = ensureSection(groupKey, groupTitle);
+      sec.items.push(child);
+    }
+  }
+
+  return sections.filter((s) => s.items.length > 0);
 }

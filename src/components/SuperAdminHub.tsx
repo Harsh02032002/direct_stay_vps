@@ -6746,8 +6746,8 @@ export default function SuperAdminHub({
 
       {activeSubTab === 'dashboard' && (
         <div className="space-y-6 sm:space-y-8 animate-fade-in" id="saas-dashboard-tab">
-            {/* 3x3 Grid of 9 KPI Cards */}
-            <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-5">
+            {/* 3x3 Grid of 9 KPI Cards (1-row horizontal swipeable on mobile) */}
+            <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-5 ds-mobile-kpi-row">
               {/* Card 1: Total Hotels */}
               <div
                 onClick={() => { setActiveSubTab('hotels'); setHotelFilter('All'); }}

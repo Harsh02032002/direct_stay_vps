@@ -363,13 +363,37 @@ const DEV_INDEX_HTML = `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#17120F" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <title>${homeRoute.title}</title>
     <meta name="description" content="${homeRoute.description}" />
     <meta name="keywords" content="${homeRoute.keywords}" />
   </head>
   <body>
-    <div id="root"><div style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F7F1E6;color:#6E5011;font-family:sans-serif;">Loading DirectStay…</div></div>
+    <div id="root"></div>
+    <script>
+      // Boot watchdog: if the main JS bundle never runs (failed/blocked download, stale cache during a deploy),
+      // reload once; if it still does not start, show a retry button instead of an endless blank screen.
+      setTimeout(function () {
+        if (window.__DS_BOOTED__) return;
+        var key = 'ds_boot_watchdog_reload';
+        var last = 0;
+        try { last = Number(sessionStorage.getItem(key) || '0'); } catch (e) {}
+        if (Date.now() - last > 60000) {
+          try { sessionStorage.setItem(key, String(Date.now())); } catch (e) {}
+          window.location.reload();
+          return;
+        }
+        var root = document.getElementById('root');
+        if (root && !window.__DS_BOOTED__) {
+          root.innerHTML = '<div style="min-height:100vh;display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;background:#F7F1E6;color:#6E5011;font-family:sans-serif;text-align:center;padding:16px;">'
+            + '<div>DirectStay is taking longer than usual to load.</div>'
+            + '<button onclick="location.reload()" style="padding:8px 18px;border-radius:10px;border:0;background:#C49A3A;color:#2B1D0E;font-weight:bold;cursor:pointer;">Retry</button></div>';
+        }
+      }, 20000);
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

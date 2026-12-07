@@ -17,9 +17,15 @@ import { FrontDeskModule } from './modules/FrontDeskModule';
 import { InvoiceModule } from './modules/InvoiceModule';
 import { RoomManagementModule } from './modules/RoomManagementModule';
 import { HousekeepingModule, RoomHousekeepingPatch } from './modules/HousekeepingModule';
+import { PosModule } from './modules/PosModule';
 import { InventoryModule } from './modules/InventoryModule';
 import InventoryView from '../components/InventoryView';
+import { OtaManagerModule } from './modules/OtaManagerModule';
+import { FinanceModule } from './modules/FinanceModule';
+import { ReportsModule } from './modules/ReportsModule';
+import { StaffModule } from './modules/StaffModule';
 import { AuditLogsModule } from './modules/AuditLogsModule';
+import { ServerAuditLogsPanel } from './components/ServerAuditLogsPanel';
 import { PublicBookingModule } from './modules/PublicBookingModule';
 import CalendarBookingView from '../components/CalendarBookingView';
 import { openStandalonePosInNewTab } from '../utils/posConfigHelpers';
@@ -1071,12 +1077,6 @@ export function mapStandaloneCheckinToRecord(
   };
 }
 
-const PosModule = React.lazy(() => import('./modules/PosModule').then(({ PosModule }) => ({ default: PosModule })));
-const OtaManagerModule = React.lazy(() => import('./modules/OtaManagerModule').then(({ OtaManagerModule }) => ({ default: OtaManagerModule })));
-const FinanceModule = React.lazy(() => import('./modules/FinanceModule').then(({ FinanceModule }) => ({ default: FinanceModule })));
-const ReportsModule = React.lazy(() => import('./modules/ReportsModule').then(({ ReportsModule }) => ({ default: ReportsModule })));
-const StaffModule = React.lazy(() => import('./modules/StaffModule').then(({ StaffModule }) => ({ default: StaffModule })));
-
 type DeferredCollection = 'assetGroups' | 'roomBlocks' | 'priceHistory' | 'otaChannels' |
   'vendorBills' | 'miscIncome' | 'otaSettlements' | 'rbacMatrix';
 
@@ -1922,6 +1922,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
             (resolveInvoiceScope(anyInv) === 'Only Other Services' && foodCharges > 0)
         ),
         parentInvoiceId: anyInv.parentInvoiceId,
+        isFinalInvoice: anyInv.isFinalInvoice,
         invoiceStatus: anyInv.invoiceStatus,
         invoiceType: anyInv.invoiceType,
         invoiceSeries: anyInv.invoiceSeries,
@@ -5400,6 +5401,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         itemCode: it.itemId.slice(-5).toUpperCase(),
         quantity: it.qty,
         price: it.price,
+        unitPrice: it.price,
         taxRate: enrichedOrder.isWithoutGst ? 0 : (enrichedOrder.gstRate ?? billSettings.foodGstRate),
         total: it.total,
         ...({
@@ -5407,6 +5409,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           overrideReason: it.overrideReason,
           selectedVariant: it.variant,
           variant: it.variant,
+          variantName: it.variant,
           selectedAddons: it.addons,
           addons: it.addons,
           addonPriceTotal: it.addonPriceTotal,
@@ -5493,6 +5496,25 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
             checkins: authRes.checkins,
             auditLogs: authRes.auditLogs,
           });
+          // POST /api/pos/orders returns the re-totalled room stay as singular `booking` / `checkin`
+          // (not `bookings` / `checkins` arrays). Without this the room folio totals for a
+          // room-posted food bill stayed stale in the browser until the next login reloaded state.
+          const stayBookings =
+            !Array.isArray(authRes.bookings) && authRes.booking ? [authRes.booking] : undefined;
+          const stayCheckins =
+            !Array.isArray(authRes.checkins) && authRes.checkin ? [authRes.checkin] : undefined;
+          const stayInvoices =
+            !Array.isArray(authRes.invoices) && authRes.invoice ? [authRes.invoice] : undefined;
+          if (stayBookings || stayCheckins || stayInvoices) {
+            publishAuthoritativeStatePatch({
+              hotelId: selectedHotelId,
+              stateRevision: authRes.stateRevision,
+              mergeMode: 'upsert',
+              bookings: stayBookings,
+              checkins: stayCheckins,
+              invoices: stayInvoices,
+            });
+          }
         })
         .catch((err: any) => {
           showToast(err?.message || 'Failed to save POS order to server.', 'error');
@@ -5822,7 +5844,6 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       onClickCapture={handleRbacActionGuardCapture}
       onSubmitCapture={handleRbacActionGuardCapture}
     >
-      <React.Suspense fallback={<div role="status" className="py-8 text-center text-sm text-luxury-brown-600">Loading module…</div>}>
       {normalizedStaffRole &&
         (!activeModulePerm.createEdit ||
           !activeModulePerm.deleteCancel ||
@@ -7539,7 +7560,9 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
         />
       )}
 
-      {activeTab === 'auditLogs' && <AuditLogsModule logs={auditLogs} />}
+      {activeTab === 'auditLogs' && (
+        <ServerAuditLogsPanel appAuditLogs={appAuditLogs} currentRole={String(currentRole || '')} />
+      )}
 
       {activeTab === 'bookingEngine' && (
         <PublicBookingModule
@@ -7885,7 +7908,6 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
           setPosSubTab('terminal');
         }}
       />
-      </React.Suspense>
     </div>
   );
 };

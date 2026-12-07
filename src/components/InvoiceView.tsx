@@ -266,6 +266,7 @@ export default function InvoiceView({
             booking: matchedBooking || selectedBookingForInvoice,
             checkin: matchedCheckin,
             rooms,
+            posOrders,
             settings: billSettings,
           });
           const liveFolioInvoice = buildInvoiceRecord({

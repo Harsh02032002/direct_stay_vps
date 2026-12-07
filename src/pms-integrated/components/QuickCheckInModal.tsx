@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { readFileAsCompressedDataUrl } from '../../utils/imageCompression';
 import { X, Plus, Upload, UserCheck, Trash2, CheckCircle2, Lock, AlertTriangle, Clock } from 'lucide-react';
 import { BookingRecord, GuestPerson, RoomAsset } from '../types';
 import { showToast } from '../../utils/toast';
@@ -487,13 +488,11 @@ export default function QuickCheckInModal({
                       onChange={(e) => {
                         const file = e.target.files?.[0];
                         if (!file) return;
-                        const reader = new FileReader();
-                        reader.onload = () => {
-                          if (typeof reader.result === 'string') {
-                            handleUpdateGuest(idx, { documentImageUrl: reader.result });
-                          }
-                        };
-                        reader.readAsDataURL(file);
+                        void readFileAsCompressedDataUrl(file)
+                          .then((dataUrl) => {
+                            if (dataUrl) handleUpdateGuest(idx, { documentImageUrl: dataUrl });
+                          })
+                          .catch(() => {});
                       }}
                     />
                   </label>

@@ -1010,6 +1010,8 @@ export default function ReportsView({
           waterBottles={waterBottles}
           staff={staff}
           hotelSettings={hotelSettings}
+          externalFromDate={computedRangeStart}
+          externalToDate={computedRangeEnd}
           onEditCheckout={onEditCheckout}
         />
       )}
