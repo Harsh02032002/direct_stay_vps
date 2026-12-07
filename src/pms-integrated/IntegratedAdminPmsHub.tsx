@@ -2547,6 +2547,11 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
   const [roomTasksDrawerRoom, setRoomTasksDrawerRoom] = useState<RoomAsset | null>(null);
   const [isRoomTasksOpen, setIsRoomTasksOpen] = useState(false);
   const [roomOrderBooking, setRoomOrderBooking] = useState<BookingRecord | null>(null);
+  const [posRoomServiceTarget, setPosRoomServiceTarget] = useState<{
+    bookingId: string;
+    roomNumber?: string;
+    nonce: number;
+  } | null>(null);
 
   const handleRedirectToFullCheckInPage = (b: BookingRecord) => {
     const matchedExisting = appBookings.find(
@@ -5838,6 +5843,16 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
     );
   }
 
+  // The drawer and checkout popup keep the booking they were opened with; show its LATEST version instead, so a
+  // food bill / payment posted while they are open (e.g. via POS room service) appears without logging out.
+  // (RecordPaymentDrawer is left on its snapshot: it resets the typed amount whenever its booking object changes.)
+  const liveDrawerBooking = selectedBookingForDrawer
+    ? bookings.find((b) => b.id === selectedBookingForDrawer.id) || selectedBookingForDrawer
+    : null;
+  const liveCheckoutClearanceBooking = checkoutClearanceBooking
+    ? bookings.find((b) => b.id === checkoutClearanceBooking.id) || checkoutClearanceBooking
+    : null;
+
   return (
     <div
       className="space-y-6"
@@ -6414,6 +6429,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       {activeTab === 'pos' && (
         <PosModule
           activeSubTab={posSubTab}
+          roomServiceTarget={posRoomServiceTarget}
           onSubTabChange={setPosSubTab}
           menuItems={posMenu}
           orders={posOrders}
@@ -7621,7 +7637,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       />
 
       <BookingDetailsDrawer
-        booking={selectedBookingForDrawer}
+        booking={liveDrawerBooking}
         onClose={() => setSelectedBookingForDrawer(null)}
         onOpenCheckInModal={(b) => handleRedirectToFullCheckInPage(b)}
         onCheckoutBooking={(b) => setCheckoutClearanceBooking(b)}
@@ -7697,7 +7713,7 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
 
       {checkoutClearanceBooking && (
       <CheckoutClearanceModal
-        booking={checkoutClearanceBooking}
+        booking={liveCheckoutClearanceBooking}
         hotelId={(hotelSettings as any)?.id}
         paymentModes={(hotelSettings as any)?.paymentModes}
         existingInvoice={findPrimaryInvoiceForBooking(checkoutClearanceBooking) || null}
@@ -7902,8 +7918,15 @@ export const IntegratedAdminPmsHub: React.FC<IntegratedAdminPmsHubProps> = ({
       <AddRoomOrderModal
         booking={roomOrderBooking}
         onClose={() => setRoomOrderBooking(null)}
-        onProceedToPos={() => {
+        onProceedToPos={(booking, selectedRoomNumber) => {
           setRoomOrderBooking(null);
+          // Tell POS which stay/room this food order is for (it used to open on Dine In / the first in-house room,
+          // so food got posted to the wrong room's folio)
+          setPosRoomServiceTarget({
+            bookingId: booking.id,
+            roomNumber: selectedRoomNumber || booking.roomNumbers?.[0],
+            nonce: Date.now(),
+          });
           setActiveTab('pos');
           setPosSubTab('terminal');
         }}

@@ -15,6 +15,8 @@ npx tsx scripts/backup-state.ts            # one backup now
 Creates `/root/db-backups/<timestamp>/` with one `<collection>.ejson.gz` per collection (FULL_PMS_BACKUP, bookings,
 audit_logs, media_blobs, custom_guests, …) and `manifest.json`. Backups older than 30 days are deleted
 (`BACKUP_KEEP_DAYS`, `BACKUP_DIR` env vars change this).
+`idempotency_keys` (temporary, auto-expiring API response copies) and `pms_sessions` (login tokens) are skipped
+by default; set `BACKUP_SKIP=` (empty) to include everything.
 
 Run it every night (`crontab -e` on the VPS):
 

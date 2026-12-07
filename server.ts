@@ -5795,10 +5795,13 @@ async function startServer() {
     }
     try {
       const db = await getMongoDatabase();
+      // ID proof photos go to the durable media store; the profile keeps only /api/media URLs (keeps lists light).
+      // If storing a photo fails, the original data is kept so nothing is lost.
+      const withMediaUrls = (await offloadAndPersist(db, incoming)).value;
       const saved = await upsertCustomGuests(
         db,
         ctx.effectiveHotelId,
-        incoming.map((g) => ({ createdAt: new Date().toISOString().slice(0, 10), ...g })),
+        withMediaUrls.map((g: any) => ({ createdAt: new Date().toISOString().slice(0, 10), ...g })),
         "replace"
       );
       return res.status(201).json({ success: true, guests: saved, guest: saved[0] || null });

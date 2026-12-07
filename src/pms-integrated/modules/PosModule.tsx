@@ -71,6 +71,11 @@ import {
 
 interface PosModuleProps {
   activeSubTab: string;
+  /**
+   * Set when POS is opened from a room's "Food" button: preselect Room Service for exactly this stay (and room),
+   * instead of defaulting to Dine In / the first in-house room. `nonce` changes on every open.
+   */
+  roomServiceTarget?: { bookingId: string; roomNumber?: string; nonce: number } | null;
   onSubTabChange: (subTab: string) => void;
   menuItems: PosMenuItem[];
   orders: PosOrderRecord[];
@@ -332,6 +337,7 @@ interface CartLine {
 
 export const PosModule: React.FC<PosModuleProps> = ({
   activeSubTab,
+  roomServiceTarget,
   onSubTabChange,
   menuItems,
   orders,
@@ -685,6 +691,30 @@ export const PosModule: React.FC<PosModuleProps> = ({
   const activeBooking =
     inHouseBookings.find((b) => b.id === selectedBookingId) ||
     inHouseBookings[0];
+  // Room chosen for this room-service order (multi-room stays); falls back to the stay's first room
+  const [roomServiceRoomNumber, setRoomServiceRoomNumber] = useState<string>('');
+  const activeRoomNumber =
+    roomServiceRoomNumber && activeBooking?.roomNumbers?.includes(roomServiceRoomNumber)
+      ? roomServiceRoomNumber
+      : activeBooking?.roomNumbers?.[0];
+
+  // Opened from a room's "Food" button: switch to Room Service for exactly that stay/room
+  useEffect(() => {
+    if (!roomServiceTarget?.bookingId) return;
+    const target = inHouseBookings.find((b) => b.id === roomServiceTarget.bookingId);
+    if (!target) {
+      showToast('This guest is not checked in any more, so food cannot be posted to the room.', 'warning');
+      return;
+    }
+    setOrderType('Room Service');
+    setSelectedBookingId(target.id);
+    setRoomServiceRoomNumber(
+      roomServiceTarget.roomNumber && target.roomNumbers.includes(roomServiceTarget.roomNumber)
+        ? roomServiceTarget.roomNumber
+        : target.roomNumbers[0] || ''
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roomServiceTarget?.nonce]);
 
   useEffect(() => {
     if (!selectedBookingId && inHouseBookings[0]) {
@@ -1458,7 +1488,7 @@ export const PosModule: React.FC<PosModuleProps> = ({
       orderNumber: orderNum,
       orderType,
       tableNumber: orderType === 'Dine In' ? tableNumber : undefined,
-      roomNumber: orderType === 'Room Service' ? activeBooking?.roomNumbers[0] : undefined,
+      roomNumber: orderType === 'Room Service' ? activeRoomNumber : undefined,
       pax: orderType === 'Dine In' ? dineInPax : undefined,
       waiterName: waiterName.trim() || undefined,
       customerName:
@@ -1837,8 +1867,8 @@ export const PosModule: React.FC<PosModuleProps> = ({
         const updatedOrder: PosOrderRecord = {
           ...editingOrder,
           orderType,
-          roomNumber: isRoomService ? activeBooking?.roomNumbers[0] : undefined,
-          roomName: isRoomService ? `Room ${activeBooking?.roomNumbers[0]}` : undefined,
+          roomNumber: isRoomService ? activeRoomNumber : undefined,
+          roomName: isRoomService ? `Room ${activeRoomNumber}` : undefined,
           bookingId: isRoomPostEdit ? activeBooking?.id : undefined,
           tableNumber: orderType === 'Dine In' ? tableNumber : undefined,
           pax: orderType === 'Dine In' ? dineInPax : undefined,
@@ -2120,8 +2150,8 @@ export const PosModule: React.FC<PosModuleProps> = ({
         id: orderId,
         orderNumber: orderNum,
         orderType,
-        roomNumber: isRoomService ? activeBooking?.roomNumbers[0] : undefined,
-        roomName: isRoomService ? `Room ${activeBooking?.roomNumbers[0]}` : undefined,
+        roomNumber: isRoomService ? activeRoomNumber : undefined,
+        roomName: isRoomService ? `Room ${activeRoomNumber}` : undefined,
         bookingId: isRoomPost ? activeBooking?.id : undefined,
         tableNumber: orderType === 'Dine In' ? tableNumber : undefined,
         pax: orderType === 'Dine In' ? dineInPax : undefined,
@@ -2298,7 +2328,7 @@ export const PosModule: React.FC<PosModuleProps> = ({
 
       showToast(
         isRoomPost
-          ? `Order ${orderNum} posted to Room ${activeBooking?.roomNumbers[0]} folio.`
+          ? `Order ${orderNum} posted to Room ${activeRoomNumber} folio.`
           : isOpenCheck
           ? `${isSupplementary ? 'Supplementary ' : ''}${kotNumber} sent to Kitchen! Table ${tableNumber} check stays open (due ₹${balanceDue}).`
           : payStatus === 'Partially Paid'
@@ -3519,6 +3549,7 @@ export const PosModule: React.FC<PosModuleProps> = ({
                           onClick={() => {
                             setOrderType('Room Service');
                             setSelectedBookingId(bk.id);
+                            setRoomServiceRoomNumber('');
                           }}
                           className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
                             active
